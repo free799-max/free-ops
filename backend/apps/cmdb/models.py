@@ -1,0 +1,466 @@
+import json
+from datetime import datetime, time
+
+from django.conf import settings
+from django.contrib.postgres.indexes import GinIndex, OpClass
+from django.db import models
+from django.db.models.functions import Upper
+from django.utils import timezone
+
+
+class ModelGroup(models.Model):
+    """资产模型分组，如「云资源」「基础设施」。"""
+
+    code = models.SlugField("分组编码", max_length=64, unique=True)
+    name = models.CharField("分组名称", max_length=64)
+    order = models.PositiveIntegerField("排序", default=0)
+
+    class Meta:
+        ordering = ["order", "id"]
+
+    def __str__(self):
+        return self.name
+
+
+class AssetModel(models.Model):
+    """资产模型（元数据），如 虚拟机 / 物理机 / 项目 / 系统。"""
+
+    code = models.SlugField("模型编码", max_length=64, unique=True)
+    name = models.CharField("模型名称", max_length=64)
+    icon = models.CharField("图标", max_length=64, blank=True, default="")
+    group = models.ForeignKey(
+        ModelGroup, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="models", verbose_name="分组",
+    )
+    description = models.CharField("描述", max_length=255, blank=True, default="")
+    display_field = models.ForeignKey(
+        "ModelField", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="+", verbose_name="展示字段",
+        help_text="实例对外展示名（引用、关系图等）取该字段的值；未设置时回退为唯一字段",
+    )
+    order = models.PositiveIntegerField("排序", default=0)
+    is_active = models.BooleanField("启用", default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["id"]
+
+    def __str__(self):
+        return self.name
+
+
+class ModelFieldGroup(models.Model):
+    """模型内字段分组（字段卡片分节，不支持折叠）。"""
+
+    model = models.ForeignKey(
+        AssetModel, on_delete=models.CASCADE, related_name="field_groups",
+        verbose_name="所属模型",
+    )
+    name = models.CharField("分组名称", max_length=64)
+    order = models.PositiveIntegerField("排序", default=0)
+
+    class Meta:
+        ordering = ["order", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["model", "name"], name="uniq_field_group_name_per_model"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.model.code}.{self.name}"
+
+
+class ModelField(models.Model):
+    """模型字段定义（EAV 的属性元数据）。"""
+
+    class FieldType(models.TextChoices):
+        CHAR = "char", "短文本"
+        TEXT = "text", "长文本"
+        INT = "int", "整数"
+        FLOAT = "float", "浮点数"
+        BOOL = "bool", "布尔"
+        DATE = "date", "日期"
+        DATETIME = "datetime", "日期时间"
+        TIME = "time", "时间"
+        JSON = "json", "JSON"
+        PASSWORD = "password", "密码"
+        URL = "url", "链接"
+        REF = "ref", "引用"
+        ENUM = "enum", "单选枚举"
+        ENUM_MULTI = "enum_multi", "多选枚举"
+
+    model = models.ForeignKey(
+        AssetModel, on_delete=models.CASCADE, related_name="fields", verbose_name="所属模型"
+    )
+    group = models.ForeignKey(
+        ModelFieldGroup, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="fields", verbose_name="字段分组",
+    )
+    code = models.SlugField("字段编码", max_length=64)
+    name = models.CharField("字段名称", max_length=64)
+    field_type = models.CharField("字段类型", max_length=20, choices=FieldType.choices)
+    required = models.BooleanField("必填", default=False)
+    unique_in_model = models.BooleanField("模型内唯一", default=False)
+    default = models.JSONField("默认值", null=True, blank=True)
+    options = models.JSONField("枚举选项", null=True, blank=True,
+                               help_text='如 [{"label": "运行中", "value": "running"}]')
+    ref_model = models.ForeignKey(
+        AssetModel, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="referencing_fields", verbose_name="引用模型",
+        help_text="field_type=ref 时指向的目标模型",
+    )
+    order = models.PositiveIntegerField("排序", default=0)
+    is_active = models.BooleanField("启用", default=True)
+
+    class Meta:
+        ordering = ["order", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["model", "code"], name="uniq_field_code_per_model"
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.model.code}.{self.code}"
+
+    # 该字段类型的值落在 InstanceValue 的哪一列
+    VALUE_COLUMN = {
+        "char": "value_char", "text": "value_char",
+        "int": "value_int", "float": "value_float",
+        "bool": "value_bool", "date": "value_datetime",
+        "datetime": "value_datetime",
+        "time": "value_char", "json": "value_json",
+        "password": "value_char", "url": "value_char",
+        "enum": "value_char", "enum_multi": "value_json",
+        "ref": "value_int",
+    }
+
+    @property
+    def value_column(self):
+        return self.VALUE_COLUMN[self.field_type]
+
+
+class FieldTemplate(models.Model):
+    """公共字段库：与任何模型无关的常用字段模板。
+
+    新增模型字段时可从库中选取，选中后复制为模型的普通字段，
+    之后模板与字段互不影响。
+    """
+
+    code = models.SlugField("字段编码", max_length=64, unique=True)
+    name = models.CharField("字段名称", max_length=64)
+    field_type = models.CharField(
+        "字段类型", max_length=20, choices=ModelField.FieldType.choices
+    )
+    required = models.BooleanField("必填", default=False)
+    unique_in_model = models.BooleanField("模型内唯一", default=False)
+    default = models.JSONField("默认值", null=True, blank=True)
+    options = models.JSONField("枚举选项", null=True, blank=True,
+                               help_text='如 [{"label": "运行中", "value": "running"}]')
+    ref_model = models.ForeignKey(
+        AssetModel, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="+", verbose_name="引用模型",
+        help_text="field_type=ref 时指向的目标模型",
+    )
+    description = models.CharField("说明", max_length=255, blank=True, default="")
+    order = models.PositiveIntegerField("排序", default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["order", "id"]
+
+    def __str__(self):
+        return f"模板.{self.code}"
+
+
+class ModelRelation(models.Model):
+    """通用关系类型定义，如 contain(包含) / connect(连接) / depend(依赖)。
+
+    纯类型字典，不绑定任何模型；模型间的可用关系由 ModelRelationBinding 定义。
+    """
+
+    code = models.SlugField("关系编码", max_length=64, unique=True)
+    name = models.CharField("关系名称", max_length=64)
+    inverse_name = models.CharField(
+        "反向名称", max_length=64, blank=True, default="",
+        help_text="从目标视角看的关系名（如 contain 的反向是「被包含」），留空则展示回退为关系名称",
+    )
+    is_symmetric = models.BooleanField(
+        "对称关系", default=False,
+        help_text="无方向关系（如「连接」），两个方向展示同一名称",
+    )
+    color = models.CharField(
+        "边颜色", max_length=20, blank=True, default="",
+        help_text="关系图中该类型边的颜色，如 #5470c6",
+    )
+    description = models.CharField("描述", max_length=255, blank=True, default="")
+
+    class Meta:
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.code}({self.name})"
+
+
+class ModelRelationBinding(models.Model):
+    """模型关联：把通用关系类型绑定到具体的 源模型 -> 目标模型。
+
+    创建实例关系时要求存在对应绑定，并按 cardinality 校验基数约束。
+    """
+
+    class Cardinality(models.TextChoices):
+        ONE_TO_ONE = "one_to_one", "一对一"
+        ONE_TO_MANY = "one_to_many", "一对多"
+        MANY_TO_ONE = "many_to_one", "多对一"
+        MANY_TO_MANY = "many_to_many", "多对多"
+
+    relation = models.ForeignKey(
+        ModelRelation, on_delete=models.CASCADE, related_name="bindings",
+        verbose_name="关系类型",
+    )
+    source_model = models.ForeignKey(
+        AssetModel, on_delete=models.CASCADE, related_name="outgoing_bindings",
+        verbose_name="源模型",
+    )
+    target_model = models.ForeignKey(
+        AssetModel, on_delete=models.CASCADE, related_name="incoming_bindings",
+        verbose_name="目标模型",
+    )
+    cardinality = models.CharField(
+        "基数约束", max_length=20,
+        choices=Cardinality.choices, default=Cardinality.MANY_TO_MANY,
+        help_text="相对 源 -> 目标：一对多=一个源实例可关联多个目标，"
+                  "每个目标只能关联一个源",
+    )
+
+    class Meta:
+        ordering = ["id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["relation", "source_model", "target_model"],
+                name="uniq_relation_binding",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.source_model.code} -{self.relation.code}-> {self.target_model.code}"
+
+
+class AssetInstance(models.Model):
+    """资产实例。字段值存放在 InstanceValue（EAV）。"""
+
+    model = models.ForeignKey(
+        AssetModel, on_delete=models.CASCADE, related_name="instances", verbose_name="模型"
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="+", verbose_name="创建人",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="+", verbose_name="更新人",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-id"]
+
+    def __str__(self):
+        return f"{self.model.code}#{self.pk}"
+
+    @property
+    def display_name(self):
+        """展示名优先级：模型指定的展示字段 > 唯一字段 > name 字段 > str()。
+
+        列表接口已 prefetch values__field，优先走 prefetch 缓存避免逐实例查库；
+        无缓存时（详情接口）退化为一次定向查询。
+        """
+        if "values" in getattr(self, "_prefetched_objects_cache", {}):
+            values = self.values.all()
+        else:
+            values = self.values.select_related("field").all()
+        picked = self._pick_display(values)
+        return picked if picked is not None else str(self)
+
+    def _pick_display(self, values):
+        display_field_id = self.model.display_field_id
+        uniq_val = name_val = None
+        for v in values:
+            val = v.value
+            if val is None or val == "":
+                continue
+            if display_field_id and v.field_id == display_field_id:
+                return self._fmt_display(val)
+            if v.field.unique_in_model and uniq_val is None:
+                uniq_val = val
+            if v.field.code == "name" and name_val is None:
+                name_val = val
+        for val in (uniq_val, name_val):
+            if val is not None:
+                return self._fmt_display(val)
+        return None
+
+    @staticmethod
+    def _fmt_display(val):
+        """展示字段可能是任意类型，统一转成可读文本。"""
+        if isinstance(val, bool):
+            return "是" if val else "否"
+        if isinstance(val, datetime):
+            local = timezone.localtime(val)
+            if local.time() == time(0, 0):
+                return local.strftime("%Y-%m-%d")
+            return local.strftime("%Y-%m-%d %H:%M:%S")
+        if isinstance(val, (dict, list)):
+            return json.dumps(val, ensure_ascii=False)
+        return str(val)
+
+
+class InstanceValue(models.Model):
+    """EAV 值表：一个实例一个字段一行，按字段类型写入对应的值列。"""
+
+    instance = models.ForeignKey(
+        AssetInstance, on_delete=models.CASCADE, related_name="values", verbose_name="实例"
+    )
+    field = models.ForeignKey(
+        ModelField, on_delete=models.CASCADE, related_name="values", verbose_name="字段"
+    )
+    value_char = models.TextField(null=True, blank=True)
+    value_int = models.BigIntegerField(null=True, blank=True)
+    value_float = models.FloatField(null=True, blank=True)
+    value_bool = models.BooleanField(null=True, blank=True)
+    value_datetime = models.DateTimeField(null=True, blank=True)
+    value_json = models.JSONField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["instance", "field"], name="uniq_value_per_instance_field"
+            )
+        ]
+        indexes = [
+            models.Index(fields=["field", "value_char"]),
+            models.Index(fields=["field", "value_int"]),
+            models.Index(fields=["field", "value_float"]),
+            models.Index(fields=["field", "value_bool"]),
+            models.Index(fields=["field", "value_datetime"]),
+            # pg_trgm：Django icontains 生成 UPPER(col) LIKE ...，
+            # 因此索引建在 upper(value_char) 上，模糊匹配才能走索引
+            GinIndex(
+                OpClass(Upper("value_char"), name="gin_trgm_ops"),
+                name="idx_value_char_trgm",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.instance_id}.{self.field_id}"
+
+    @property
+    def value(self):
+        return getattr(self, self.field.value_column)
+
+    @value.setter
+    def value(self, v):
+        for col in ("value_char", "value_int", "value_float", "value_bool",
+                    "value_datetime", "value_json"):
+            setattr(self, col, None)
+        setattr(self, self.field.value_column, v)
+
+
+class InstanceRelation(models.Model):
+    """实例间的关系。"""
+
+    relation = models.ForeignKey(
+        ModelRelation, on_delete=models.CASCADE, related_name="instances",
+        verbose_name="关系类型",
+    )
+    source = models.ForeignKey(
+        AssetInstance, on_delete=models.CASCADE, related_name="outgoing",
+        verbose_name="源实例",
+    )
+    target = models.ForeignKey(
+        AssetInstance, on_delete=models.CASCADE, related_name="incoming",
+        verbose_name="目标实例",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["relation", "source", "target"], name="uniq_instance_relation"
+            )
+        ]
+
+
+class ModelSubscription(models.Model):
+    """订阅：用户或角色订阅模型后，才能查看该模型的实例数据。"""
+
+    model = models.ForeignKey(
+        AssetModel, on_delete=models.CASCADE, related_name="subscriptions",
+        verbose_name="模型",
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.CASCADE, related_name="model_subscriptions",
+        verbose_name="用户",
+    )
+    role = models.ForeignKey(
+        "users.Role", null=True, blank=True,
+        on_delete=models.CASCADE, related_name="model_subscriptions",
+        verbose_name="角色",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["model", "user"], name="uniq_sub_model_user"
+            ),
+            models.UniqueConstraint(
+                fields=["model", "role"], name="uniq_sub_model_role"
+            ),
+        ]
+
+
+class ModelPermission(models.Model):
+    """角色对模型的操作权限。"""
+
+    role = models.ForeignKey(
+        "users.Role", on_delete=models.CASCADE, related_name="model_permissions",
+        verbose_name="角色",
+    )
+    model = models.ForeignKey(
+        AssetModel, on_delete=models.CASCADE, related_name="role_permissions",
+        verbose_name="模型",
+    )
+    can_view = models.BooleanField("可查看", default=False)
+    can_add = models.BooleanField("可新增", default=False)
+    can_change = models.BooleanField("可编辑", default=False)
+    can_delete = models.BooleanField("可删除", default=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["role", "model"], name="uniq_perm_role_model")
+        ]
+
+
+class FieldPermission(models.Model):
+    """角色对字段的读写权限（粒度：可读 / 可写）。"""
+
+    role = models.ForeignKey(
+        "users.Role", on_delete=models.CASCADE, related_name="field_permissions",
+        verbose_name="角色",
+    )
+    field = models.ForeignKey(
+        ModelField, on_delete=models.CASCADE, related_name="role_permissions",
+        verbose_name="字段",
+    )
+    can_read = models.BooleanField("可读", default=True)
+    can_write = models.BooleanField("可写", default=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["role", "field"], name="uniq_perm_role_field")
+        ]

@@ -1,0 +1,767 @@
+import json
+
+from django.db import transaction
+from django.db.models import Count, Q
+from rest_framework import status, viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import IsAdminUser
+from rest_framework.response import Response
+
+from .models import (
+    AssetInstance,
+    AssetModel,
+    FieldPermission,
+    FieldTemplate,
+    InstanceRelation,
+    InstanceValue,
+    ModelField,
+    ModelFieldGroup,
+    ModelGroup,
+    ModelPermission,
+    ModelRelation,
+    ModelRelationBinding,
+    ModelSubscription,
+)
+from .serializers import (
+    AssetModelSerializer,
+    FieldPermissionSerializer,
+    FieldTemplateSerializer,
+    InstanceRelationSerializer,
+    ModelFieldGroupSerializer,
+    ModelFieldSerializer,
+    ModelGroupSerializer,
+    ModelPermissionSerializer,
+    ModelRelationBindingSerializer,
+    ModelRelationSerializer,
+    ModelSubscriptionSerializer,
+    read_instance_values,
+    validate_instance_data,
+    write_instance_values,
+)
+from .services import permissions as perms_svc
+from .services import query as query_svc
+
+
+def ok(data, message="success", status_code=200):
+    return Response({"code": 0, "message": message, "data": data}, status=status_code)
+
+
+def fail(message, status_code=400, data=None):
+    return Response({"code": status_code, "message": message, "data": data},
+                    status=status_code)
+
+
+class ModelGroupViewSet(viewsets.ModelViewSet):
+    queryset = ModelGroup.objects.all()
+    serializer_class = ModelGroupSerializer
+    pagination_class = None
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    @action(detail=False, methods=["post"], url_path="reorder")
+    def reorder(self, request):
+        """分组拖拽落点后整体提交：{items: [{id, order}]}。"""
+        items = request.data.get("items")
+        if not isinstance(items, list):
+            return fail("缺少 items 参数")
+        groups = {g.id: g for g in ModelGroup.objects.all()}
+        updates = []
+        for item in items:
+            group = groups.get(item.get("id"))
+            if group is None:
+                return fail(f"分组不存在: {item.get('id')}")
+            group.order = item.get("order", 0)
+            updates.append(group)
+        with transaction.atomic():
+            ModelGroup.objects.bulk_update(updates, ["order"])
+        return ok(None)
+
+
+class AssetModelViewSet(viewsets.ModelViewSet):
+    serializer_class = AssetModelSerializer
+    pagination_class = None
+
+    def get_queryset(self):
+        qs = (
+            AssetModel.objects.select_related("group")
+            .prefetch_related("fields__ref_model", "field_groups")
+            .annotate(instance_count=Count("instances"))
+        )
+        if self.action == "list":
+            qs = qs.order_by("group__order", "order", "id")
+        return qs
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    def list(self, request, *args, **kwargs):
+        serializer = self.get_serializer(self.get_queryset(), many=True)
+        user = request.user
+        subscribed = perms_svc.subscribed_model_ids(user)
+        view_grants = perms_svc.view_grant_model_ids(user)
+        self_sub = set(
+            ModelSubscription.objects.filter(user=user)
+            .values_list("model_id", flat=True)
+        )
+        is_super = perms_svc.is_super(user)
+        data = serializer.data
+        for item in data:
+            mid = item["id"]
+            item["subscribed"] = subscribed is None or mid in subscribed
+            item["view_grant"] = view_grants is None or mid in view_grants
+            item["self_subscribed"] = mid in self_sub
+            # 可见来源：本人订阅 / 角色订阅 / 超管豁免，未订阅为 None
+            if mid in self_sub:
+                item["subscribe_source"] = "self"
+            elif is_super:
+                item["subscribe_source"] = "super"
+            elif item["subscribed"]:
+                item["subscribe_source"] = "role"
+            else:
+                item["subscribe_source"] = None
+        return ok(data)
+
+    @action(detail=False, methods=["post"], url_path="reorder")
+    def reorder(self, request):
+        """模型拖拽落点后整体提交：{items: [{id, group, order}]}。
+
+        group 为模型所属分组 id（null 表示未分组），order 为组内排序。
+        """
+        items = request.data.get("items")
+        if not isinstance(items, list):
+            return fail("缺少 items 参数")
+        models = {m.id: m for m in AssetModel.objects.all()}
+        valid_groups = set(ModelGroup.objects.values_list("id", flat=True))
+        updates = []
+        for item in items:
+            model = models.get(item.get("id"))
+            if model is None:
+                return fail(f"模型不存在: {item.get('id')}")
+            group_id = item.get("group")
+            if group_id is not None and group_id not in valid_groups:
+                return fail(f"分组不存在: {group_id}")
+            model.group_id = group_id
+            model.order = item.get("order", 0)
+            updates.append(model)
+        with transaction.atomic():
+            AssetModel.objects.bulk_update(updates, ["group", "order"])
+        return ok(None)
+
+    def destroy(self, request, *args, **kwargs):
+        model = self.get_object()
+        force = request.query_params.get("force") == "true"
+        if not force:
+            field_count = model.fields.count()
+            instance_count = model.instances.count()
+            if field_count or instance_count:
+                return fail(
+                    f"模型包含 {field_count} 个字段、{instance_count} 个实例，"
+                    "需确认后强制删除",
+                    409,
+                    data={"field_count": field_count,
+                          "instance_count": instance_count},
+                )
+        return super().destroy(request, *args, **kwargs)
+
+
+class ModelFieldGroupViewSet(viewsets.ModelViewSet):
+    serializer_class = ModelFieldGroupSerializer
+    pagination_class = None
+    filterset_fields = ["model"]
+
+    def get_queryset(self):
+        return ModelFieldGroup.objects.select_related("model")
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    @action(detail=False, methods=["post"], url_path="reorder")
+    def reorder(self, request):
+        """分组拖拽落点后整体提交：{model: <id>, items: [{id, order}]}。"""
+        model_id = request.data.get("model")
+        items = request.data.get("items")
+        if not model_id or not isinstance(items, list):
+            return fail("缺少 model 或 items 参数")
+        groups = {g.id: g for g in ModelFieldGroup.objects.filter(model_id=model_id)}
+        updates = []
+        for item in items:
+            group = groups.get(item.get("id"))
+            if group is None:
+                return fail(f"分组不属于该模型: {item.get('id')}")
+            group.order = item.get("order", 0)
+            updates.append(group)
+        with transaction.atomic():
+            ModelFieldGroup.objects.bulk_update(updates, ["order"])
+        return ok(None)
+
+
+class ModelFieldViewSet(viewsets.ModelViewSet):
+    serializer_class = ModelFieldSerializer
+    pagination_class = None
+    filterset_fields = ["model", "group"]
+
+    def get_queryset(self):
+        return ModelField.objects.select_related("model", "group", "ref_model")
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    def destroy(self, request, *args, **kwargs):
+        field = self.get_object()
+        field.values.all().delete()
+        field.delete()
+        return ok(None)
+
+    @action(detail=False, methods=["post"], url_path="reorder")
+    def reorder(self, request):
+        """拖拽落点后整体提交：{model: <id>, items: [{id, group, order}]}。"""
+        model_id = request.data.get("model")
+        items = request.data.get("items")
+        if not model_id or not isinstance(items, list):
+            return fail("缺少 model 或 items 参数")
+        fields = {f.id: f for f in ModelField.objects.filter(model_id=model_id)}
+        valid_groups = set(
+            ModelFieldGroup.objects.filter(model_id=model_id).values_list("id", flat=True)
+        )
+        updates = []
+        for item in items:
+            field = fields.get(item.get("id"))
+            if field is None:
+                return fail(f"字段不属于该模型: {item.get('id')}")
+            group_id = item.get("group")
+            if group_id is not None and group_id not in valid_groups:
+                return fail(f"分组不属于该模型: {group_id}")
+            field.group_id = group_id
+            field.order = item.get("order", 0)
+            updates.append(field)
+        with transaction.atomic():
+            ModelField.objects.bulk_update(updates, ["group", "order"])
+        return ok(None)
+
+
+class FieldTemplateViewSet(viewsets.ModelViewSet):
+    """公共字段库：模板的增删改查，与模型无关。"""
+    serializer_class = FieldTemplateSerializer
+    pagination_class = None
+
+    def get_queryset(self):
+        return FieldTemplate.objects.select_related("ref_model")
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+
+class ModelRelationViewSet(viewsets.ModelViewSet):
+    """通用关系类型：纯类型字典的增删改查。"""
+    serializer_class = ModelRelationSerializer
+    pagination_class = None
+    queryset = ModelRelation.objects.all()
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+
+class ModelRelationBindingViewSet(viewsets.ModelViewSet):
+    """模型关联：关系类型在具体模型对之间的绑定。"""
+    serializer_class = ModelRelationBindingSerializer
+    pagination_class = None
+    filterset_fields = ["relation", "source_model", "target_model"]
+
+    def get_queryset(self):
+        qs = ModelRelationBinding.objects.select_related(
+            "relation", "source_model", "target_model"
+        )
+        # ?model=<id或code>：与该模型相关的绑定（作为源或目标）
+        model_key = self.request.query_params.get("model")
+        if model_key:
+            if str(model_key).isdigit():
+                qs = qs.filter(Q(source_model_id=model_key) |
+                               Q(target_model_id=model_key))
+            else:
+                qs = qs.filter(Q(source_model__code=model_key) |
+                               Q(target_model__code=model_key))
+        return qs
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+
+class InstanceViewSet(viewsets.ViewSet):
+    """资产实例：动态列 + EAV 读写 + 订阅/字段权限。"""
+
+    def _get_model(self, request):
+        code = request.query_params.get("model") or request.data.get("model")
+        if not code:
+            return None, fail("缺少 model 参数")
+        try:
+            model = AssetModel.objects.prefetch_related("fields").get(code=code)
+        except AssetModel.DoesNotExist:
+            return None, fail(f"模型不存在: {code}", 404)
+        return model, None
+
+    def _check_view(self, request, model):
+        if not perms_svc.has_subscription(request.user, model):
+            return fail(f"未订阅模型 {model.name}，无法查看数据", 403)
+        return None
+
+    def _serialize(self, instance, readable):
+        row = {
+            "id": instance.id,
+            "model": instance.model.code,
+            "display_name": instance.display_name,
+            "created_at": instance.created_at,
+            "updated_at": instance.updated_at,
+        }
+        row.update(read_instance_values(instance, readable))
+        return row
+
+    def _attach_ref_display(self, model, rows):
+        """为 ref 字段批量解析目标实例展示名，写入 row["ref_display"][code]。
+
+        一次查询取回所有被引用实例（prefetch 字段值），避免逐字段逐行查库。
+        """
+        ref_fields = [
+            f for f in model.fields.all()
+            if f.field_type == "ref" and f.is_active
+        ]
+        if not ref_fields or not rows:
+            return
+        ids = {
+            row[f.code]
+            for row in rows for f in ref_fields
+            if row.get(f.code) is not None
+        }
+        if not ids:
+            return
+        targets = (
+            AssetInstance.objects.filter(id__in=ids)
+            .select_related("model")
+            .prefetch_related("values__field")
+        )
+        names = {t.id: t.display_name for t in targets}
+        for row in rows:
+            ref_display = {}
+            for f in ref_fields:
+                v = row.get(f.code)
+                if v is not None:
+                    ref_display[f.code] = names.get(v, f"#{v}")
+            if ref_display:
+                row["ref_display"] = ref_display
+
+    def _serialize_many(self, model, instances, readable):
+        rows = [self._serialize(inst, readable) for inst in instances]
+        self._attach_ref_display(model, rows)
+        return rows
+
+    def list(self, request):
+        model, err = self._get_model(request)
+        if err:
+            return err
+        if (err := self._check_view(request, model)) is not None:
+            return err
+
+        qs = model.instances.prefetch_related("values__field")
+
+        readable = perms_svc.readable_field_ids(request.user, model)
+
+        # 动态过滤：?<field_code>=值（精确），search=关键字（模糊匹配 name 字段）
+        filters = {
+            k: v for k, v in request.query_params.items()
+            if k not in ("model", "page", "page_size", "search", "ordering", "query")
+        }
+        for code, raw in filters.items():
+            field = model.fields.filter(code=code, is_active=True).first()
+            if field is None:
+                continue
+            col = field.value_column
+            lookup = f"{col}__icontains" if col == "value_char" else col
+            try:
+                value = int(raw) if col == "value_int" else raw
+            except ValueError:
+                value = raw
+            ids = InstanceValue.objects.filter(
+                field=field, **{lookup: value}
+            ).values("instance_id")
+            qs = qs.filter(id__in=ids)
+
+        search = request.query_params.get("search")
+        if search:
+            name_ids = InstanceValue.objects.filter(
+                field__model=model, field__code="name", value_char__icontains=search
+            ).values("instance_id")
+            qs = qs.filter(id__in=name_ids)
+
+        # 组合查询：?query={"logic": "and"|"or", "conditions": [...]}
+        query_raw = request.query_params.get("query")
+        if query_raw:
+            try:
+                spec = json.loads(query_raw)
+            except json.JSONDecodeError:
+                return fail("query 参数不是合法 JSON")
+            try:
+                qs = qs.filter(query_svc.build_filter_q(model, spec, readable))
+            except query_svc.QueryError as e:
+                return fail(str(e))
+
+        # 手动分页（与 StandardPagination 格式一致）
+        try:
+            page = max(int(request.query_params.get("page", 1)), 1)
+            page_size = min(max(int(request.query_params.get("page_size", 20)), 1), 500)
+        except ValueError:
+            page, page_size = 1, 20
+        total = qs.count()
+        items = qs[(page - 1) * page_size: page * page_size]
+
+        return ok({
+            "total": total,
+            "list": self._serialize_many(model, items, readable),
+        })
+
+    def retrieve(self, request, pk=None):
+        try:
+            instance = AssetInstance.objects.select_related("model").get(pk=pk)
+        except AssetInstance.DoesNotExist:
+            return fail("实例不存在", 404)
+        if (err := self._check_view(request, instance.model)) is not None:
+            return err
+        readable = perms_svc.readable_field_ids(request.user, instance.model)
+        return ok(self._serialize_many(instance.model, [instance], readable)[0])
+
+    def create(self, request):
+        model, err = self._get_model(request)
+        if err:
+            return err
+        if not perms_svc.get_model_permission(request.user, model)["can_add"]:
+            return fail(f"无模型 {model.name} 的新增权限", 403)
+        writable = perms_svc.writable_field_ids(request.user, model)
+        data = {k: v for k, v in request.data.items() if k != "model"}
+        try:
+            cleaned = validate_instance_data(model, data, writable_fields=writable)
+        except Exception as e:
+            detail = getattr(e, "detail", str(e))
+            return fail("校验失败", 400, detail)
+
+        with transaction.atomic():
+            instance = AssetInstance.objects.create(model=model, created_by=request.user,
+                                                    updated_by=request.user)
+            write_instance_values(instance, cleaned)
+        readable = perms_svc.readable_field_ids(request.user, model)
+        return ok(self._serialize_many(model, [instance], readable)[0], status_code=201)
+
+    @action(detail=False, methods=["post"], url_path="bulk-create")
+    def bulk_create(self, request):
+        """批量导入：{model: <code>, rows: [{field_code: value, ...}]}，全量校验，任一失败整体回滚。"""
+        model, err = self._get_model(request)
+        if err:
+            return err
+        if not perms_svc.get_model_permission(request.user, model)["can_add"]:
+            return fail(f"无模型 {model.name} 的新增权限", 403)
+        writable = perms_svc.writable_field_ids(request.user, model)
+        rows = request.data.get("rows")
+        if not isinstance(rows, list) or not rows:
+            return fail("缺少 rows 参数（数组，每行一个实例的字段键值对）")
+        if len(rows) > 1000:
+            return fail("单次最多导入 1000 行")
+
+        cleaned_rows = []
+        row_errors = {}
+        for i, row in enumerate(rows):
+            if not isinstance(row, dict):
+                row_errors[i] = "行必须是对象"
+                continue
+            data = {k: v for k, v in row.items() if k != "model"}
+            try:
+                cleaned_rows.append(
+                    validate_instance_data(model, data, writable_fields=writable)
+                )
+            except Exception as e:
+                row_errors[i] = getattr(e, "detail", str(e))
+        if row_errors:
+            return fail("校验失败", 400, {"rows": row_errors})
+
+        fields = {f.code: f for f in model.fields.filter(is_active=True)}
+        with transaction.atomic():
+            instances = AssetInstance.objects.bulk_create([
+                AssetInstance(model=model, created_by=request.user,
+                              updated_by=request.user)
+                for _ in cleaned_rows
+            ])
+            values = []
+            for inst, cleaned in zip(instances, cleaned_rows):
+                for code, value in cleaned.items():
+                    if value is None:
+                        continue
+                    obj = InstanceValue(instance=inst, field=fields[code])
+                    obj.value = value
+                    values.append(obj)
+            InstanceValue.objects.bulk_create(values)
+        return ok({"created": len(instances)}, status_code=201)
+
+    def partial_update(self, request, pk=None):
+        return self._update(request, pk, partial=True)
+
+    def update(self, request, pk=None):
+        return self._update(request, pk, partial=False)
+
+    def _update(self, request, pk, partial):
+        try:
+            instance = AssetInstance.objects.select_related("model").get(pk=pk)
+        except AssetInstance.DoesNotExist:
+            return fail("实例不存在", 404)
+        if not perms_svc.get_model_permission(request.user, instance.model)["can_change"]:
+            return fail(f"无模型 {instance.model.name} 的编辑权限", 403)
+        writable = perms_svc.writable_field_ids(request.user, instance.model)
+        data = {k: v for k, v in request.data.items() if k != "model"}
+        try:
+            cleaned = validate_instance_data(
+                instance.model, data, partial=partial,
+                writable_fields=writable, instance=instance,
+            )
+        except Exception as e:
+            detail = getattr(e, "detail", str(e))
+            return fail("校验失败", 400, detail)
+        with transaction.atomic():
+            write_instance_values(instance, cleaned)
+            instance.updated_by = request.user
+            instance.save(update_fields=["updated_by", "updated_at"])
+        readable = perms_svc.readable_field_ids(request.user, instance.model)
+        return ok(self._serialize_many(instance.model, [instance], readable)[0])
+
+    def destroy(self, request, pk=None):
+        try:
+            instance = AssetInstance.objects.select_related("model").get(pk=pk)
+        except AssetInstance.DoesNotExist:
+            return fail("实例不存在", 404)
+        if not perms_svc.get_model_permission(request.user, instance.model)["can_delete"]:
+            return fail(f"无模型 {instance.model.name} 的删除权限", 403)
+        instance.delete()
+        return ok(None)
+
+    # ---- 实例关系 ----
+    @action(detail=True, methods=["get", "post"], url_path="relations")
+    def relations(self, request, pk=None):
+        try:
+            instance = AssetInstance.objects.select_related("model").get(pk=pk)
+        except AssetInstance.DoesNotExist:
+            return fail("实例不存在", 404)
+        if (err := self._check_view(request, instance.model)) is not None:
+            return err
+
+        if request.method == "GET":
+            qs = (
+                InstanceRelation.objects.filter(Q(source=instance) | Q(target=instance))
+                .select_related("relation", "source__model", "target__model")
+            )
+            return ok(InstanceRelationSerializer(qs, many=True).data)
+
+        # POST: 添加关系 {relation: <类型id或code>, target: <instance_id>}
+        rel_key = request.data.get("relation")
+        target_id = request.data.get("target")
+        relation = ModelRelation.objects.filter(code=rel_key).first()
+        if relation is None and str(rel_key).isdigit():
+            relation = ModelRelation.objects.filter(id=rel_key).first()
+        if relation is None:
+            return fail(f"关系类型不存在: {rel_key}")
+        try:
+            target = AssetInstance.objects.select_related("model").get(pk=target_id)
+        except (AssetInstance.DoesNotExist, ValueError, TypeError):
+            return fail("目标实例不存在")
+        # 两个模型之间必须已绑定该关系类型
+        binding = ModelRelationBinding.objects.filter(
+            relation=relation, source_model=instance.model,
+            target_model=target.model
+        ).first()
+        if binding is None:
+            return fail(
+                f"模型 {instance.model.name} 与 {target.model.name} 之间"
+                f"未定义「{relation.name}」关联"
+            )
+        # 重复添加同一对实例关系直接返回已存在（不触发基数校验）
+        existing = InstanceRelation.objects.filter(
+            relation=relation, source=instance, target=target
+        ).first()
+        if existing is not None:
+            return ok(InstanceRelationSerializer(existing).data, "已存在", 200)
+        # 基数约束（相对 源 -> 目标）：
+        # 源侧为「一」时，该源实例在此绑定下只能关联一个目标实例
+        C = ModelRelationBinding.Cardinality
+        if binding.cardinality in (C.ONE_TO_ONE, C.MANY_TO_ONE):
+            used = InstanceRelation.objects.filter(
+                relation=relation, source=instance,
+                target__model=binding.target_model
+            ).first()
+            if used is not None:
+                return fail(
+                    f"「{relation.name}」为{binding.get_cardinality_display()}关联，"
+                    f"{instance.display_name} 已关联 {used.target.display_name}"
+                )
+        # 目标侧为「一」时，该目标实例在此绑定下只能被一个源实例关联
+        if binding.cardinality in (C.ONE_TO_ONE, C.ONE_TO_MANY):
+            used = InstanceRelation.objects.filter(
+                relation=relation, target=target,
+                source__model=binding.source_model
+            ).first()
+            if used is not None:
+                return fail(
+                    f"「{relation.name}」为{binding.get_cardinality_display()}关联，"
+                    f"{target.display_name} 已被 {used.source.display_name} 关联"
+                )
+        obj = InstanceRelation.objects.create(
+            relation=relation, source=instance, target=target
+        )
+        return ok(InstanceRelationSerializer(obj).data, "success", 201)
+
+    @action(detail=True, methods=["delete"], url_path=r"relations/(?P<rel_id>\d+)")
+    def remove_relation(self, request, pk=None, rel_id=None):
+        deleted, _ = InstanceRelation.objects.filter(
+            Q(source_id=pk) | Q(target_id=pk), id=rel_id
+        ).delete()
+        if not deleted:
+            return fail("关系不存在", 404)
+        return ok(None)
+
+
+class ModelSubscriptionViewSet(viewsets.ModelViewSet):
+    serializer_class = ModelSubscriptionSerializer
+    pagination_class = None
+    filterset_fields = ["model", "user", "role"]
+
+    def get_queryset(self):
+        qs = ModelSubscription.objects.select_related("model", "user", "role")
+        user = self.request.user
+        if user.is_staff or self.action not in ("list", "retrieve"):
+            return qs
+        # 普通用户只能看自己的订阅（本人+角色）
+        return qs.filter(Q(user=user) | Q(role__users=user))
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve", "subscribe", "unsubscribe"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    def create(self, request, *args, **kwargs):
+        """管理员为角色挂订阅：该角色须先在「权限管理」中被授予查看权限（can_view）。"""
+        role_id = request.data.get("role")
+        model_id = request.data.get("model")
+        if role_id and model_id:
+            granted = ModelPermission.objects.filter(
+                role_id=role_id, model_id=model_id, can_view=True
+            ).exists()
+            if not granted:
+                return fail(
+                    "该角色未被授予此模型的查看权限，请先在「权限管理」中开启查看",
+                    403,
+                )
+        return super().create(request, *args, **kwargs)
+
+    @action(detail=False, methods=["post"], url_path="subscribe")
+    def subscribe(self, request):
+        """当前用户自助订阅模型。"""
+        model_id = request.data.get("model")
+        if not model_id:
+            return fail("缺少 model")
+        try:
+            model = AssetModel.objects.get(pk=model_id)
+        except AssetModel.DoesNotExist:
+            return fail("模型不存在", 404)
+        if not perms_svc.has_view_grant(request.user, model):
+            return fail("该模型未授予你所在角色的查看权限，无法订阅，请联系管理员", 403)
+        obj, created = ModelSubscription.objects.get_or_create(
+            model=model, user=request.user
+        )
+        return ok(ModelSubscriptionSerializer(obj).data,
+                  "success" if created else "已订阅",
+                  201 if created else 200)
+
+    @action(detail=False, methods=["post"], url_path="unsubscribe")
+    def unsubscribe(self, request):
+        """当前用户取消本人订阅（角色下发的订阅不可由用户自行取消）。"""
+        model_id = request.data.get("model")
+        if not model_id:
+            return fail("缺少 model")
+        deleted, _ = ModelSubscription.objects.filter(
+            model_id=model_id, user=request.user
+        ).delete()
+        if not deleted:
+            return fail("未订阅该模型", 404)
+        return ok(None)
+
+
+class ModelPermissionViewSet(viewsets.ModelViewSet):
+    queryset = ModelPermission.objects.select_related("role", "model")
+    serializer_class = ModelPermissionSerializer
+    permission_classes = [IsAdminUser]
+    pagination_class = None
+    filterset_fields = ["role", "model"]
+
+    @action(detail=False, methods=["post"], url_path="bulk")
+    def bulk(self, request):
+        """批量设置某角色的模型权限：{role, items: [{model, can_view, can_add, can_change, can_delete}]}。"""
+        role_id = request.data.get("role")
+        items = request.data.get("items", [])
+        if not role_id:
+            return fail("缺少 role")
+        valid_models = set(AssetModel.objects.values_list("id", flat=True))
+        with transaction.atomic():
+            for item in items:
+                model_id = item.get("model")
+                if model_id not in valid_models:
+                    continue
+                ModelPermission.objects.update_or_create(
+                    role_id=role_id,
+                    model_id=model_id,
+                    defaults={
+                        "can_view": item.get("can_view", False),
+                        "can_add": item.get("can_add", False),
+                        "can_change": item.get("can_change", False),
+                        "can_delete": item.get("can_delete", False),
+                    },
+                )
+        qs = self.get_queryset().filter(role_id=role_id)
+        return ok(self.get_serializer(qs, many=True).data)
+
+
+class FieldPermissionViewSet(viewsets.ModelViewSet):
+    queryset = FieldPermission.objects.select_related("role", "field__model")
+    serializer_class = FieldPermissionSerializer
+    permission_classes = [IsAdminUser]
+    pagination_class = None
+    filterset_fields = ["role", "field", "field__model"]
+
+    @action(detail=False, methods=["post"], url_path="bulk")
+    def bulk(self, request):
+        """批量设置某角色某模型的字段权限：{role, model, fields: [{field, can_read, can_write}]}。"""
+        role_id = request.data.get("role")
+        model_id = request.data.get("model")
+        items = request.data.get("fields", [])
+        if not role_id or not model_id:
+            return fail("缺少 role 或 model")
+        valid_fields = set(
+            ModelField.objects.filter(model_id=model_id).values_list("id", flat=True)
+        )
+        for item in items:
+            field_id = item.get("field")
+            if field_id not in valid_fields:
+                continue
+            FieldPermission.objects.update_or_create(
+                role_id=role_id, field_id=field_id,
+                defaults={"can_read": item.get("can_read", True),
+                          "can_write": item.get("can_write", False)},
+            )
+        qs = self.get_queryset().filter(role_id=role_id, field__model_id=model_id)
+        return ok(self.get_serializer(qs, many=True).data)
