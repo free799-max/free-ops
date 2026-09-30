@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { onMounted, ref, watch } from "vue";
 import { message } from "@/utils/message";
 import {
+  getResourceOptions,
   updateDeployConfig,
   type AppConfig,
   type AppDeployConfig
 } from "@/api/cicd";
+import CmdbResourceSelect from "../../components/CmdbResourceSelect.vue";
 
 defineOptions({ name: "DeployConfigForm" });
 
@@ -20,11 +22,13 @@ const emit = defineEmits<{
 
 interface DeployForm {
   // server 型
+  deploy_targets: string[];
   build_command: string;
   packet_path: string;
   release_path: string;
   restart_command: string;
   // kube 型
+  image_registry: string;
   base_image: string;
   mirror_name: string;
   entrypoint: string;
@@ -51,10 +55,14 @@ function jsonText(v: any) {
 function reset(dc: AppDeployConfig): DeployForm {
   const resources = dc.container?.resources || {};
   return {
+    deploy_targets: (dc.deploy_targets || []).map(
+      t => `${t.resource}:${t.value}`
+    ),
     build_command: dc.build_command || "",
     packet_path: dc.packet_path || "",
     release_path: dc.release_path || "",
     restart_command: dc.restart_command || "",
+    image_registry: dc.image_registry || "",
     base_image: dc.base_image || "",
     mirror_name: dc.mirror_name || "",
     entrypoint: dc.entrypoint || "",
@@ -85,6 +93,59 @@ watch(
 
 const saving = ref(false);
 
+// ---------------- 部署目标（server 型） ----------------
+
+const TARGET_GROUPS = [
+  { key: "vm", label: "虚拟机" },
+  { key: "physical_machine", label: "物理机" },
+  { key: "cloud_vm", label: "云主机" }
+];
+
+const targetOptions = ref<any[]>([]);
+
+function encodeTarget(resource: string, value: string) {
+  return `${resource}:${value}`;
+}
+
+function decodeTarget(s: string) {
+  const i = s.indexOf(":");
+  return { resource: s.slice(0, i), value: s.slice(i + 1) };
+}
+
+async function loadTargetOptions() {
+  const groups = await Promise.all(
+    TARGET_GROUPS.map(async g => {
+      let children: Array<{ label: string; value: string }> = [];
+      try {
+        const r = await getResourceOptions(g.key);
+        children = (r.data || []).map(o => ({
+          label:
+            o.label && o.label !== o.value
+              ? `${o.label}（${o.value}）`
+              : o.value,
+          value: encodeTarget(g.key, o.value)
+        }));
+      } catch {
+        // 该资源未配置映射时分组为空
+      }
+      return { type: "group", label: g.label, key: g.key, children };
+    })
+  );
+  // 已选值不在选项里时补兜底项，避免回显空白
+  for (const v of form.value.deploy_targets) {
+    const { resource } = decodeTarget(v);
+    const group = groups.find(g => g.key === resource);
+    if (group && !group.children.some(c => c.value === v)) {
+      group.children.push({ label: v, value: v });
+    }
+  }
+  targetOptions.value = groups;
+}
+
+onMounted(() => {
+  if (props.appConfig.release_type === "server") loadTargetOptions();
+});
+
 function parseManifest(text: string, label: string): any {
   const t = text.trim();
   if (!t) return null;
@@ -101,6 +162,7 @@ async function save() {
   try {
     if (props.appConfig.release_type === "kube") {
       payload = {
+        image_registry: form.value.image_registry,
         base_image: form.value.base_image,
         mirror_name: form.value.mirror_name,
         entrypoint: form.value.entrypoint,
@@ -130,6 +192,7 @@ async function save() {
       };
     } else {
       payload = {
+        deploy_targets: form.value.deploy_targets.map(decodeTarget),
         build_command: form.value.build_command,
         packet_path: form.value.packet_path,
         release_path: form.value.release_path,
@@ -158,6 +221,14 @@ async function save() {
   <n-form label-placement="left" label-width="110px">
     <template v-if="appConfig.release_type === 'kube'">
       <n-grid :cols="2" :x-gap="16">
+        <n-form-item-gi label="镜像仓库">
+          <CmdbResourceSelect
+            :value="form.image_registry"
+            resource-key="image_registry"
+            placeholder="选择 CMDB 镜像仓库"
+            @update:value="v => (form.image_registry = (v as string) || '')"
+          />
+        </n-form-item-gi>
         <n-form-item-gi label="基础镜像">
           <n-input
             v-model:value="form.base_image"
@@ -174,7 +245,12 @@ async function save() {
           <n-input v-model:value="form.entrypoint" placeholder="选填" />
         </n-form-item-gi>
         <n-form-item-gi label="K8s 集群">
-          <n-input v-model:value="form.kube_cluster" placeholder="集群名称" />
+          <CmdbResourceSelect
+            :value="form.kube_cluster"
+            resource-key="k8s_cluster"
+            placeholder="选择 CMDB 集群"
+            @update:value="v => (form.kube_cluster = (v as string) || '')"
+          />
         </n-form-item-gi>
         <n-form-item-gi label="命名空间">
           <n-input
@@ -255,6 +331,15 @@ async function save() {
     </template>
 
     <template v-else>
+      <n-form-item label="部署目标">
+        <n-select
+          v-model:value="form.deploy_targets"
+          multiple
+          filterable
+          :options="targetOptions"
+          placeholder="选择目标主机（虚拟机 / 物理机 / 云主机，可多选）"
+        />
+      </n-form-item>
       <n-grid :cols="2" :x-gap="16">
         <n-form-item-gi label="打包命令">
           <n-input

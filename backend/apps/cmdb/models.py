@@ -38,6 +38,11 @@ class AssetModel(models.Model):
         related_name="+", verbose_name="展示字段",
         help_text="实例对外展示名（引用、关系图等）取该字段的值；未设置时回退为唯一字段",
     )
+    default_fields = models.JSONField(
+        "默认展示字段", default=list, blank=True,
+        help_text="资产数据列表默认展示的字段编码（有序）；为空时展示全部启用字段，"
+                  "用户在资产数据页的列设置只保存在浏览器，优先级高于此默认值",
+    )
     order = models.PositiveIntegerField("排序", default=0)
     is_active = models.BooleanField("启用", default=True)
     created_at = models.DateTimeField(auto_now_add=True)

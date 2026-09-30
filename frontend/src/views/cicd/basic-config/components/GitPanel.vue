@@ -13,45 +13,84 @@ import {
 import { message } from "@/utils/message";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import {
-  createJenkinsInstance,
-  deleteJenkinsInstance,
-  getJenkinsInstances,
-  updateJenkinsInstance,
-  type JenkinsInstance
+  createGitConfig,
+  deleteGitConfig,
+  getGitConfigs,
+  updateGitConfig,
+  type GitConfig
 } from "@/api/cicd";
 
-interface JenkinsForm {
+interface GitForm {
   name: string;
+  provider: GitConfig["provider"];
   base_url: string;
+  auth_type: GitConfig["auth_type"];
   username: string;
-  api_token: string;
+  credential: string;
   is_default: boolean;
   is_active: boolean;
+  webhook_enabled: boolean;
+  webhook_secret: string;
+  webhook_events: string[];
   description: string;
 }
 
-const rows = ref<JenkinsInstance[]>([]);
+const PROVIDER_LABELS: Record<string, string> = {
+  gitlab: "GitLab",
+  github: "GitHub",
+  gitee: "Gitee",
+  other: "其他"
+};
+
+const AUTH_LABELS: Record<string, string> = {
+  token: "Access Token",
+  password: "用户名密码",
+  ssh_key: "SSH 私钥"
+};
+
+const EVENT_OPTIONS = [
+  { label: "Push", value: "push" },
+  { label: "Tag", value: "tag" },
+  { label: "Merge Request", value: "merge_request" },
+  { label: "Issue", value: "issue" },
+  { label: "评论", value: "note" }
+];
+
+const blankForm: GitForm = {
+  name: "",
+  provider: "gitlab",
+  base_url: "",
+  auth_type: "token",
+  username: "",
+  credential: "",
+  is_default: false,
+  is_active: true,
+  webhook_enabled: false,
+  webhook_secret: "",
+  webhook_events: ["push"],
+  description: ""
+};
+
+const rows = ref<GitConfig[]>([]);
 const loading = ref(false);
 const keyword = ref("");
 const activeFilter = ref<string>("");
 
 const dialog = ref(false);
-const editing = ref<JenkinsInstance | null>(null);
+const editing = ref<GitConfig | null>(null);
 const saving = ref(false);
 const formRef = ref<FormInst | null>(null);
-const form = ref<JenkinsForm>({
-  name: "",
-  base_url: "",
-  username: "",
-  api_token: "",
-  is_default: false,
-  is_active: true,
-  description: ""
-});
+const form = ref<GitForm>({ ...blankForm });
 
 const rules: FormRules = {
-  name: { required: true, message: "请填写实例名称", trigger: "blur" },
-  base_url: { required: true, message: "请填写服务地址", trigger: "blur" }
+  name: { required: true, message: "请填写配置名称", trigger: "blur" },
+  base_url: { required: true, message: "请填写服务地址", trigger: "blur" },
+  username: {
+    required: true,
+    message: "用户名密码方式需填写用户名",
+    trigger: "blur",
+    validator: (_rule, value) => form.value.auth_type !== "password" || !!value
+  }
 };
 
 const pagination = reactive({
@@ -74,7 +113,7 @@ const pagination = reactive({
 async function load() {
   loading.value = true;
   try {
-    const r = await getJenkinsInstances({
+    const r = await getGitConfigs({
       page: pagination.page,
       page_size: pagination.pageSize,
       search: keyword.value.trim() || undefined,
@@ -83,7 +122,7 @@ async function load() {
     rows.value = r.data?.list || [];
     pagination.itemCount = r.data?.total || 0;
   } catch (e: any) {
-    message(e?.message || "加载 Jenkins 实例失败", { type: "error" });
+    message(e?.message || "加载 Git 配置失败", { type: "error" });
   } finally {
     loading.value = false;
   }
@@ -96,30 +135,48 @@ function search() {
 
 function openCreate() {
   editing.value = null;
+  form.value = { ...blankForm, webhook_events: ["push"] };
+  dialog.value = true;
+}
+
+function openEdit(row: GitConfig) {
+  editing.value = row;
   form.value = {
-    name: "",
-    base_url: "",
-    username: "",
-    api_token: "",
-    is_default: false,
-    is_active: true,
-    description: ""
+    name: row.name,
+    provider: row.provider,
+    base_url: row.base_url,
+    auth_type: row.auth_type,
+    username: row.username,
+    credential: "",
+    is_default: row.is_default,
+    is_active: row.is_active,
+    webhook_enabled: row.webhook_enabled,
+    webhook_secret: row.webhook_secret,
+    webhook_events: [...row.webhook_events],
+    description: row.description
   };
   dialog.value = true;
 }
 
-function openEdit(row: JenkinsInstance) {
-  editing.value = row;
-  form.value = {
-    name: row.name,
-    base_url: row.base_url,
-    username: row.username,
-    api_token: "",
-    is_default: row.is_default,
-    is_active: row.is_active,
-    description: row.description
-  };
-  dialog.value = true;
+function genSecret() {
+  const chars =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  form.value.webhook_secret = Array.from(
+    crypto.getRandomValues(new Uint8Array(24))
+  )
+    .map(b => chars[b % chars.length])
+    .join("");
+}
+
+async function copyCallbackUrl() {
+  const url = editing.value?.callback_url;
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    message("已复制回调地址", { type: "success" });
+  } catch {
+    message("复制失败，请手动复制", { type: "warning" });
+  }
 }
 
 async function save() {
@@ -130,21 +187,26 @@ async function save() {
   }
   saving.value = true;
   try {
-    const data: Partial<JenkinsInstance> = {
+    const data: Partial<GitConfig> = {
       name: form.value.name.trim(),
+      provider: form.value.provider,
       base_url: form.value.base_url.trim(),
+      auth_type: form.value.auth_type,
       username: form.value.username.trim(),
       is_default: form.value.is_default,
       is_active: form.value.is_active,
+      webhook_enabled: form.value.webhook_enabled,
+      webhook_secret: form.value.webhook_secret.trim(),
+      webhook_events: form.value.webhook_events,
       description: form.value.description
     };
-    if (form.value.api_token) {
-      data.api_token = form.value.api_token;
+    if (form.value.credential) {
+      data.credential = form.value.credential;
     }
     if (editing.value) {
-      await updateJenkinsInstance(editing.value.id, data);
+      await updateGitConfig(editing.value.id, data);
     } else {
-      await createJenkinsInstance(data);
+      await createGitConfig(data);
     }
     message("已保存", { type: "success" });
     dialog.value = false;
@@ -156,9 +218,9 @@ async function save() {
   }
 }
 
-async function remove(row: JenkinsInstance) {
+async function remove(row: GitConfig) {
   try {
-    await deleteJenkinsInstance(row.id);
+    await deleteGitConfig(row.id);
     message("已删除", { type: "success" });
     load();
   } catch (e: any) {
@@ -166,9 +228,9 @@ async function remove(row: JenkinsInstance) {
   }
 }
 
-async function toggleActive(row: JenkinsInstance, value: boolean) {
+async function toggleActive(row: GitConfig, value: boolean) {
   try {
-    await updateJenkinsInstance(row.id, { is_active: value });
+    await updateGitConfig(row.id, { is_active: value });
     row.is_active = value;
     message(value ? "已启用" : "已停用", { type: "success" });
   } catch (e: any) {
@@ -179,19 +241,48 @@ async function toggleActive(row: JenkinsInstance, value: boolean) {
 const EditIcon = useRenderIcon("ri:edit-2-line");
 const DeleteIcon = useRenderIcon("ri:delete-bin-6-line");
 
-const columns: DataTableColumns<JenkinsInstance> = [
+const columns: DataTableColumns<GitConfig> = [
   { title: "名称", key: "name", minWidth: 140 },
+  {
+    title: "服务商",
+    key: "provider",
+    width: 100,
+    render: row =>
+      h(
+        NTag,
+        { size: "small", bordered: false },
+        {
+          default: () => PROVIDER_LABELS[row.provider] || row.provider
+        }
+      )
+  },
   {
     title: "服务地址",
     key: "base_url",
-    minWidth: 220,
+    minWidth: 200,
     ellipsis: { tooltip: true }
   },
   {
-    title: "用户名",
-    key: "username",
+    title: "认证方式",
+    key: "auth_type",
     width: 120,
-    render: row => row.username || "-"
+    render: row => AUTH_LABELS[row.auth_type] || row.auth_type
+  },
+  {
+    title: "回调",
+    key: "webhook_enabled",
+    width: 110,
+    align: "center",
+    render: row =>
+      row.webhook_enabled
+        ? h(
+            NTag,
+            { size: "small", type: "success" },
+            {
+              default: () => `已启用 ${row.webhook_events.length} 事件`
+            }
+          )
+        : "-"
   },
   {
     title: "默认",
@@ -252,7 +343,7 @@ const columns: DataTableColumns<JenkinsInstance> = [
           NPopconfirm,
           { onPositiveClick: () => remove(row) },
           {
-            default: () => `确认删除 Jenkins 实例「${row.name}」？`,
+            default: () => `确认删除 Git 配置「${row.name}」？`,
             trigger: () =>
               h(
                 NTooltip,
@@ -308,7 +399,7 @@ onMounted(load);
       <n-button size="small" @click="search">查询</n-button>
       <div class="toolbar-right">
         <n-button type="primary" size="small" @click="openCreate">
-          新建 Jenkins 实例
+          新建 Git 配置
         </n-button>
       </div>
     </div>
@@ -321,15 +412,15 @@ onMounted(load);
       :loading="loading"
       :pagination="pagination"
       :bordered="false"
-      :scroll-x="1100"
+      :scroll-x="1200"
       striped
     />
 
     <n-modal
       v-model:show="dialog"
       preset="card"
-      class="jenkins-dialog"
-      :title="editing ? '编辑 Jenkins 实例' : '新建 Jenkins 实例'"
+      class="git-dialog"
+      :title="editing ? '编辑 Git 配置' : '新建 Git 配置'"
       style="width: 720px"
     >
       <n-form
@@ -342,31 +433,96 @@ onMounted(load);
       >
         <n-grid :cols="2" :x-gap="20">
           <n-form-item-gi label="名称" path="name">
-            <n-input v-model:value="form.name" placeholder="实例名称" />
+            <n-input v-model:value="form.name" placeholder="配置名称" />
           </n-form-item-gi>
-          <n-form-item-gi label="服务地址" path="base_url">
+          <n-form-item-gi label="服务商" path="provider">
+            <n-select
+              v-model:value="form.provider"
+              :options="
+                Object.entries(PROVIDER_LABELS).map(([value, label]) => ({
+                  label,
+                  value
+                }))
+              "
+            />
+          </n-form-item-gi>
+          <n-form-item-gi label="服务地址" path="base_url" :span="2">
             <n-input
               v-model:value="form.base_url"
-              placeholder="https://jenkins.example.com"
+              placeholder="https://gitlab.example.com"
             />
           </n-form-item-gi>
-          <n-form-item-gi label="用户名">
-            <n-input v-model:value="form.username" placeholder="选填" />
+          <n-form-item-gi label="认证方式" path="auth_type">
+            <n-select
+              v-model:value="form.auth_type"
+              :options="
+                Object.entries(AUTH_LABELS).map(([value, label]) => ({
+                  label,
+                  value
+                }))
+              "
+            />
           </n-form-item-gi>
-          <n-form-item-gi label="API Token">
+          <n-form-item-gi label="用户名" path="username">
             <n-input
-              v-model:value="form.api_token"
-              type="password"
-              show-password-on="click"
-              :placeholder="editing ? '留空则不修改' : '选填'"
+              v-model:value="form.username"
+              :placeholder="form.auth_type === 'password' ? '必填' : '选填'"
             />
           </n-form-item-gi>
-          <n-form-item-gi label="默认实例">
+          <n-form-item-gi label="凭证" :span="2">
+            <n-input
+              v-model:value="form.credential"
+              :type="form.auth_type === 'ssh_key' ? 'textarea' : 'password'"
+              :rows="form.auth_type === 'ssh_key' ? 3 : undefined"
+              show-password-on="click"
+              :placeholder="
+                editing
+                  ? '留空则不修改'
+                  : AUTH_LABELS[form.auth_type] + '（选填）'
+              "
+            />
+          </n-form-item-gi>
+          <n-form-item-gi label="默认配置">
             <n-switch v-model:value="form.is_default" size="small" />
           </n-form-item-gi>
           <n-form-item-gi label="启用">
             <n-switch v-model:value="form.is_active" size="small" />
           </n-form-item-gi>
+        </n-grid>
+
+        <n-divider class="webhook-divider">Webhook 回调</n-divider>
+        <n-grid :cols="2" :x-gap="20">
+          <n-form-item-gi label="启用回调">
+            <n-switch v-model:value="form.webhook_enabled" size="small" />
+          </n-form-item-gi>
+          <n-form-item-gi v-if="editing?.callback_url" label="回调地址">
+            <n-input-group>
+              <n-input :value="editing.callback_url" readonly />
+              <n-button size="small" @click="copyCallbackUrl">复制</n-button>
+            </n-input-group>
+          </n-form-item-gi>
+          <template v-if="form.webhook_enabled">
+            <n-form-item-gi label="回调密钥" :span="2">
+              <n-input-group>
+                <n-input
+                  v-model:value="form.webhook_secret"
+                  placeholder="Git 平台 Webhook 的 Secret Token"
+                  spellcheck="false"
+                />
+                <n-button size="small" @click="genSecret">随机生成</n-button>
+              </n-input-group>
+            </n-form-item-gi>
+            <n-form-item-gi label="回调事件" :span="2">
+              <n-checkbox-group v-model:value="form.webhook_events">
+                <n-checkbox
+                  v-for="opt in EVENT_OPTIONS"
+                  :key="opt.value"
+                  :value="opt.value"
+                  :label="opt.label"
+                />
+              </n-checkbox-group>
+            </n-form-item-gi>
+          </template>
           <n-form-item-gi label="描述" :span="2">
             <n-input
               v-model:value="form.description"
@@ -414,6 +570,11 @@ onMounted(load);
   justify-content: flex-end;
 }
 
+.webhook-divider {
+  margin: 8px 0 16px;
+  font-size: 13px;
+}
+
 .panel :deep(.n-data-table) {
   display: flex;
   flex: 1;
@@ -429,21 +590,21 @@ onMounted(load);
 
 <!-- 弹窗被 teleport 到 body，需用非 scoped 样式覆盖 -->
 <style>
-.jenkins-dialog .n-card-header__main {
+.git-dialog .n-card-header__main {
   font-size: 15px;
 }
 
-.jenkins-dialog .n-form-item-label {
+.git-dialog .n-form-item-label {
   font-size: 13px;
   white-space: nowrap;
 }
 
-.jenkins-dialog .n-form-item-feedback {
+.git-dialog .n-form-item-feedback {
   font-size: 12px;
 }
 
-.jenkins-dialog .n-input,
-.jenkins-dialog .n-base-selection {
+.git-dialog .n-input,
+.git-dialog .n-base-selection {
   font-size: 13px;
 }
 </style>

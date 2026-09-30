@@ -1,6 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch
+} from "vue";
 import { useRouter } from "vue-router";
+import Sortable from "sortablejs";
 import { IconifyIconOnline } from "@/components/ReIcon";
 import { message } from "@/utils/message";
 import { useUserStoreHook } from "@/store/modules/user";
@@ -11,6 +19,7 @@ import {
   getSubscriptions,
   subscribeModel,
   unsubscribeModel,
+  updateModel,
   type AssetModel
 } from "@/api/cmdb";
 import { getRoles } from "@/api/system";
@@ -198,6 +207,107 @@ function onDrawerClose() {
   if (drawerDirty.value) refreshAssetMenus();
 }
 
+// ---------------- 管理员：设置模型默认展示字段 ----------------
+
+const fieldModalShow = ref(false);
+const fieldModel = ref<AssetModel | null>(null);
+/** 已勾选的字段编码，数组顺序即资产数据列表的默认列顺序 */
+const fieldSelected = ref<string[]>([]);
+const fieldSaving = ref(false);
+
+/** 弹窗候选字段：仅启用字段，按模型字段配置顺序 */
+const fieldOptions = computed(
+  () => fieldModel.value?.fields.filter(f => f.is_active) ?? []
+);
+
+/** 已选字段（按展示顺序）与未选字段分区展示 */
+const selectedFields = computed(() =>
+  fieldSelected.value
+    .map(c => fieldOptions.value.find(f => f.code === c))
+    .filter((f): f is NonNullable<typeof f> => !!f)
+);
+const unselectedFields = computed(() =>
+  fieldOptions.value.filter(f => !fieldSelected.value.includes(f.code))
+);
+
+function openFieldSettings(m: AssetModel) {
+  fieldModel.value = m;
+  const activeCodes = m.fields.filter(f => f.is_active).map(f => f.code);
+  const defaults = (m.default_fields || []).filter(c =>
+    activeCodes.includes(c)
+  );
+  fieldSelected.value = defaults.length ? defaults : activeCodes;
+  fieldModalShow.value = true;
+}
+
+function fieldToggle(code: string, checked: boolean) {
+  if (checked) {
+    if (!fieldSelected.value.includes(code)) fieldSelected.value.push(code);
+  } else {
+    fieldSelected.value = fieldSelected.value.filter(c => c !== code);
+  }
+}
+
+// 已选字段拖拽排序（与模型管理页同：sortable 只动 DOM，数据由 Vue 重渲染）
+const fieldListEl = ref<HTMLElement | null>(null);
+let fieldSortable: Sortable | null = null;
+
+/** 还原 sortable 的 DOM 改动，统一由 Vue 依据最新数据重渲染 */
+function revertFieldDom(evt: Sortable.SortableEvent) {
+  const from = evt.from as HTMLElement;
+  from.insertBefore(evt.item, from.children[evt.oldIndex!] ?? null);
+}
+
+function onFieldDragEnd(evt: Sortable.SortableEvent) {
+  if (evt.oldDraggableIndex === evt.newDraggableIndex) return;
+  revertFieldDom(evt);
+  const arr = [...fieldSelected.value];
+  const [moved] = arr.splice(evt.oldDraggableIndex!, 1);
+  arr.splice(evt.newDraggableIndex!, 0, moved);
+  fieldSelected.value = arr;
+}
+
+function destroyFieldSortable() {
+  fieldSortable?.destroy();
+  fieldSortable = null;
+}
+
+watch(fieldModalShow, async show => {
+  if (!show) {
+    destroyFieldSortable();
+    return;
+  }
+  await nextTick();
+  if (!fieldListEl.value) return;
+  fieldSortable = Sortable.create(fieldListEl.value, {
+    animation: 150,
+    handle: ".field-drag-handle",
+    draggable: ".field-modal-row",
+    onEnd: onFieldDragEnd
+  });
+});
+
+onBeforeUnmount(destroyFieldSortable);
+
+async function saveDefaultFields() {
+  if (!fieldModel.value) return;
+  fieldSaving.value = true;
+  try {
+    await updateModel(fieldModel.value.id, {
+      default_fields: fieldSelected.value
+    });
+    message(`已保存「${fieldModel.value.name}」的默认展示字段`, {
+      type: "success"
+    });
+    fieldModalShow.value = false;
+    await load();
+  } catch (e: any) {
+    message(e?.message || "保存失败", { type: "error" });
+  } finally {
+    fieldSaving.value = false;
+  }
+}
+
 onMounted(load);
 </script>
 
@@ -320,6 +430,22 @@ onMounted(load);
                         quaternary
                         circle
                         size="small"
+                        type="warning"
+                        @click="openFieldSettings(m)"
+                      >
+                        <n-icon>
+                          <IconifyIconOnline icon="ri:list-check-3" />
+                        </n-icon>
+                      </n-button>
+                    </template>
+                    默认展示字段
+                  </n-tooltip>
+                  <n-tooltip v-if="isAdmin">
+                    <template #trigger>
+                      <n-button
+                        quaternary
+                        circle
+                        size="small"
                         type="info"
                         @click="openManage(m)"
                       >
@@ -404,6 +530,90 @@ onMounted(load);
         </n-spin>
       </n-drawer-content>
     </n-drawer>
+
+    <n-modal v-model:show="fieldModalShow" preset="card" style="width: 520px">
+      <template #header>
+        <div class="field-modal-title">
+          <span>默认展示字段 - {{ fieldModel?.name ?? "" }}</span>
+          <n-tooltip :style="{ maxWidth: '320px' }">
+            <template #trigger>
+              <n-icon class="drawer-help-icon">
+                <IconifyIconOnline icon="ri:information-line" />
+              </n-icon>
+            </template>
+            勾选并拖拽排序「资产数据」列表默认展示的字段（自上而下对应表格从左到右）。用户在资产数据页的列设置只保存在其浏览器，优先于此默认值。
+          </n-tooltip>
+        </div>
+      </template>
+
+      <div class="field-section-label">
+        已选 {{ fieldSelected.length }} 个，按住手柄拖拽排序
+      </div>
+      <div ref="fieldListEl" class="field-modal-list">
+        <div
+          v-for="(f, i) in selectedFields"
+          :key="f.code"
+          class="field-modal-row"
+        >
+          <n-icon class="field-drag-handle">
+            <IconifyIconOnline icon="ri:draggable" />
+          </n-icon>
+          <span class="field-modal-order">{{ i + 1 }}</span>
+          <n-checkbox
+            :checked="true"
+            @update:checked="v => fieldToggle(f.code, v)"
+          >
+            {{ f.name }}
+            <span class="field-modal-code">{{ f.code }}</span>
+          </n-checkbox>
+        </div>
+        <div v-if="!selectedFields.length" class="field-modal-empty">
+          暂未选择字段，从下方勾选
+        </div>
+      </div>
+
+      <template v-if="unselectedFields.length">
+        <div class="field-section-label">未选字段</div>
+        <div class="field-modal-list">
+          <div
+            v-for="f in unselectedFields"
+            :key="f.code"
+            class="field-modal-row is-off"
+          >
+            <span class="field-drag-placeholder" />
+            <n-checkbox
+              :checked="false"
+              @update:checked="v => fieldToggle(f.code, v)"
+            >
+              {{ f.name }}
+              <span class="field-modal-code">{{ f.code }}</span>
+            </n-checkbox>
+          </div>
+        </div>
+      </template>
+
+      <n-empty
+        v-if="!fieldOptions.length"
+        description="该模型暂无启用字段"
+        size="small"
+        class="empty"
+      />
+
+      <template #footer>
+        <div class="field-modal-footer">
+          <n-button size="small" @click="fieldModalShow = false">取消</n-button>
+          <n-button
+            size="small"
+            type="primary"
+            :loading="fieldSaving"
+            :disabled="!fieldSelected.length"
+            @click="saveDefaultFields"
+          >
+            保存
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
   </div>
 </template>
 
@@ -602,6 +812,87 @@ onMounted(load);
 
 .empty {
   padding: 60px 0;
+}
+
+.field-modal-title {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.field-section-label {
+  margin: 8px 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #909399;
+}
+
+.field-modal-list {
+  max-height: 32vh;
+  padding: 2px 0;
+  margin-bottom: 8px;
+  overflow-y: auto;
+  border: 1px solid #f2f3f7;
+  border-radius: 8px;
+}
+
+.field-modal-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 10px;
+  border-radius: 6px;
+}
+
+.field-modal-row:hover {
+  background: #f7f8fa;
+}
+
+.field-modal-row.is-off {
+  opacity: 0.55;
+}
+
+.field-drag-handle {
+  flex-shrink: 0;
+  font-size: 15px;
+  color: #c0c4cc;
+  cursor: grab;
+}
+
+.field-drag-handle:active {
+  cursor: grabbing;
+}
+
+.field-drag-placeholder {
+  flex-shrink: 0;
+  width: 15px;
+}
+
+.field-modal-empty {
+  padding: 16px 0;
+  font-size: 12px;
+  color: #909399;
+  text-align: center;
+}
+
+.field-modal-code {
+  margin-left: 6px;
+  font-size: 12px;
+  color: #909399;
+}
+
+.field-modal-order {
+  flex-shrink: 0;
+  min-width: 20px;
+  font-size: 12px;
+  color: #909399;
+  text-align: right;
+}
+
+.field-modal-footer {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
 }
 
 .drawer-help-icon {

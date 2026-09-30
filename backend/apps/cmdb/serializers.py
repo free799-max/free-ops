@@ -96,7 +96,7 @@ class AssetModelSerializer(serializers.ModelSerializer):
         model = AssetModel
         fields = [
             "id", "code", "name", "icon", "group", "group_name", "description",
-            "display_field", "display_field_code",
+            "display_field", "display_field_code", "default_fields",
             "order", "instance_count", "fields", "field_groups",
             "created_at", "updated_at",
         ]
@@ -110,6 +110,25 @@ class AssetModelSerializer(serializers.ModelSerializer):
         if field.model_id != self.instance.id:
             raise serializers.ValidationError("展示字段必须属于该模型")
         return field
+
+    def validate_default_fields(self, value):
+        if not isinstance(value, list):
+            raise serializers.ValidationError("默认展示字段必须是字段编码数组")
+        codes = []
+        for c in value:
+            if not isinstance(c, str):
+                raise serializers.ValidationError("默认展示字段必须是字段编码数组")
+            if c not in codes:
+                codes.append(c)
+        if not codes:
+            return codes
+        if self.instance is None:
+            raise serializers.ValidationError("新建模型尚无字段，请先保存模型再设置默认展示字段")
+        valid = set(self.instance.fields.values_list("code", flat=True))
+        bad = [c for c in codes if c not in valid]
+        if bad:
+            raise serializers.ValidationError(f"字段不属于该模型: {', '.join(bad)}")
+        return codes
 
 
 class ModelRelationSerializer(serializers.ModelSerializer):

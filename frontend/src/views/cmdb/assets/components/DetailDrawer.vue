@@ -229,6 +229,15 @@ watch(
   font-size: 12px;
 }
 
+/* 隐藏抽屉滚动条（保留滚动），避免内容加载后滚动条出现导致整页横向位移 */
+:deep(.n-drawer-body-content-wrapper) {
+  scrollbar-width: none;
+}
+
+:deep(.n-drawer-body-content-wrapper)::-webkit-scrollbar {
+  display: none;
+}
+
 /* 详情页整体缩小字号，容纳更多数据 */
 .pane :deep(.n-descriptions) {
   font-size: 12px;

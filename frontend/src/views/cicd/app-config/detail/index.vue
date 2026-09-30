@@ -11,6 +11,7 @@ import {
 } from "@/api/cicd";
 import DeployConfigForm from "./DeployConfigForm.vue";
 import EnvVarPanel from "./EnvVarPanel.vue";
+import CmdbResourceSelect from "../../components/CmdbResourceSelect.vue";
 
 defineOptions({ name: "AppConfigDetail" });
 
@@ -203,10 +204,12 @@ function formatTime(v: string) {
             </n-tab-pane>
             <n-tab-pane :name="ADD_TAB" tab="+ 新增环境配置">
               <div class="add-env">
-                <n-input
-                  v-model:value="addForm.origin"
-                  placeholder="部署区域，如 华东"
-                  style="width: 200px"
+                <CmdbResourceSelect
+                  :value="addForm.origin"
+                  resource-key="region"
+                  placeholder="部署区域（取自 CMDB）"
+                  style="width: 220px"
+                  @update:value="v => (addForm.origin = (v as string) || '')"
                 />
                 <n-input
                   v-model:value="addForm.env"

@@ -84,7 +84,36 @@ function buildMenuOption(item: any, basePath = ""): MenuOption {
 
 const menuOptions = computed<MenuOption[]>(() => {
   keyNodeMap.clear();
-  return moduleMenus.value.map(item => buildMenuOption(item));
+  // 连续且 meta.menuGroup 相同的菜单项归入一个分组，分组标题以小字展示
+  const options: MenuOption[] = [];
+  let groupLabel: string | undefined;
+  let groupChildren: MenuOption[] = [];
+  const flushGroup = () => {
+    if (!groupChildren.length) return;
+    options.push({
+      type: "group",
+      label: groupLabel,
+      key: `menu-group-${groupLabel}`,
+      children: groupChildren
+    });
+    groupChildren = [];
+  };
+  for (const item of moduleMenus.value) {
+    const group = item.meta?.menuGroup;
+    if (!group) {
+      flushGroup();
+      groupLabel = undefined;
+      options.push(buildMenuOption(item));
+      continue;
+    }
+    if (group !== groupLabel) {
+      flushGroup();
+      groupLabel = group;
+    }
+    groupChildren.push(buildMenuOption(item));
+  }
+  flushGroup();
+  return options;
 });
 
 /** 当前激活菜单（当前路由路径） */

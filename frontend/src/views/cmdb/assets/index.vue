@@ -85,7 +85,8 @@ function initSelectedFields(m: AssetModel) {
       localStorage.getItem(fieldColsStorageKey(m.code)) || "null"
     );
     if (Array.isArray(saved)) {
-      const picked = saved.filter((c: string) => activeCodes.includes(c));
+      // 本地勾选只作集合语义，列顺序沿用模型字段配置顺序，与历史展示一致
+      const picked = activeCodes.filter(c => saved.includes(c));
       if (picked.length) {
         selectedFieldCodes.value = picked;
         return;
@@ -94,7 +95,20 @@ function initSelectedFields(m: AssetModel) {
   } catch {
     // 忽略损坏的本地缓存
   }
-  selectedFieldCodes.value = activeCodes;
+  // 无本地设置时：模型默认展示字段（有序）优先，为空则展示全部启用字段
+  const defaults = (m.default_fields || []).filter(c =>
+    activeCodes.includes(c)
+  );
+  selectedFieldCodes.value = defaults.length ? defaults : activeCodes;
+}
+
+/** 列设置勾选变化：保留已有顺序，新勾选的字段按模型字段顺序追加到末尾 */
+function onColsUpdate(codes: string[]) {
+  const kept = selectedFieldCodes.value.filter(c => codes.includes(c));
+  const added = activeFields.value
+    .map(f => f.code)
+    .filter(c => codes.includes(c) && !kept.includes(c));
+  selectedFieldCodes.value = [...kept, ...added];
 }
 
 watch(selectedFieldCodes, codes => {
@@ -246,8 +260,9 @@ const FilterIcon = useRenderIcon("ri:filter-3-line");
 
 const columns = computed<DataTableColumns<InstanceRow>>(() => {
   if (!currentModel.value) return [];
-  const fieldCols: DataTableColumns<InstanceRow> = activeFields.value
-    .filter(x => selectedFieldCodes.value.includes(x.code))
+  const fieldCols: DataTableColumns<InstanceRow> = selectedFieldCodes.value
+    .map(code => activeFields.value.find(x => x.code === code))
+    .filter((f): f is ModelField => !!f)
     .map(f => ({
       title: f.name,
       key: f.code,
@@ -456,7 +471,10 @@ onMounted(loadModels);
                   清空
                 </n-button>
               </div>
-              <n-checkbox-group v-model:value="selectedFieldCodes">
+              <n-checkbox-group
+                :value="selectedFieldCodes"
+                @update:value="onColsUpdate"
+              >
                 <n-space vertical>
                   <n-checkbox
                     v-for="f in activeFields"

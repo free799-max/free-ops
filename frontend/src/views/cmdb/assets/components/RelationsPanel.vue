@@ -358,14 +358,25 @@ function updateEdges() {
   edgeViews.value = views;
 }
 
+/**
+ * 画布尺寸变化回调：抽屉滑入动画期间尺寸逐帧变化，若每帧都 fitView 会导致图反复缩放抖动，
+ * 因此动画期间只同步测量值，等尺寸稳定后再整体适应并重算连线
+ */
+let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+function onCanvasResize() {
+  measure();
+  if (resizeTimer) clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    resizeTimer = null;
+    if (!userZoomed.value) fitView();
+    nextTick(updateEdges);
+  }, 120);
+}
+
 onMounted(async () => {
   await loadRelations();
   await nextTick();
-  resizeObserver = new ResizeObserver(() => {
-    measure();
-    if (!userZoomed.value) fitView();
-    nextTick(updateEdges);
-  });
+  resizeObserver = new ResizeObserver(onCanvasResize);
   if (graphCanvasRef.value) resizeObserver.observe(graphCanvasRef.value);
   if (graphContentRef.value) resizeObserver.observe(graphContentRef.value);
 });
@@ -383,6 +394,7 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  if (resizeTimer) clearTimeout(resizeTimer);
   resizeObserver?.disconnect();
   resizeObserver = null;
 });
@@ -545,10 +557,16 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   overflow: auto;
+  /* 隐藏滚动条（保留滚动），避免滚动条出现/消失改变 clientWidth 触发重新适应的往复抖动 */
+  scrollbar-width: none;
   background-color: #fbfcfe;
   background-image: radial-gradient(circle, #e2e8f0 1px, transparent 1px);
   background-size: 22px 22px;
   border-radius: 8px;
+}
+
+.graph-canvas::-webkit-scrollbar {
+  display: none;
 }
 
 .graph-viewport {

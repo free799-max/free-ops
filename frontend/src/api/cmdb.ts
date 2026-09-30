@@ -78,6 +78,9 @@ export interface AssetModel {
   /** 展示字段：实例对外展示名取该字段的值，未设置时回退为唯一字段 */
   display_field: number | null;
   display_field_code: string | null;
+  /** 资产数据列表默认展示的字段编码（有序），为空时展示全部启用字段；
+   * 用户在资产数据页的列设置只保存在浏览器，优先级高于此默认值 */
+  default_fields: string[];
   order: number;
   instance_count: number;
   subscribed: boolean;

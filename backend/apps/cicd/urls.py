@@ -8,7 +8,13 @@ from .views import (
     BuildNodeViewSet,
     BuildRegionViewSet,
     BuildRuntimeViewSet,
+    CmdbResourceMappingViewSet,
+    GitConfigViewSet,
+    JenkinsAgentViewSet,
+    JenkinsCloudViewSet,
     JenkinsInstanceViewSet,
+    JenkinsJobTemplateViewSet,
+    JenkinsPodTemplateViewSet,
     PipelineTemplateViewSet,
     PipelineViewSet,
 )
@@ -23,8 +29,19 @@ router.register("env-vars", AppEnvVarViewSet, basename="app-env-var")
 router.register("build-regions", BuildRegionViewSet, basename="build-region")
 router.register("jenkins-instances", JenkinsInstanceViewSet,
                 basename="jenkins-instance")
+router.register("jenkins-clouds", JenkinsCloudViewSet,
+                basename="jenkins-cloud")
+router.register("jenkins-agents", JenkinsAgentViewSet,
+                basename="jenkins-agent")
+router.register("jenkins-job-templates", JenkinsJobTemplateViewSet,
+                basename="jenkins-job-template")
+router.register("jenkins-pod-templates", JenkinsPodTemplateViewSet,
+                basename="jenkins-pod-template")
+router.register("git-configs", GitConfigViewSet, basename="git-config")
 router.register("build-nodes", BuildNodeViewSet, basename="build-node")
 router.register("build-runtimes", BuildRuntimeViewSet,
                 basename="build-runtime")
+router.register("resource-mappings", CmdbResourceMappingViewSet,
+                basename="resource-mapping")
 
 urlpatterns = [path("", include(router.urls))]

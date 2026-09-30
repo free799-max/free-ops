@@ -22,6 +22,7 @@ import {
   type PipelineTemplate
 } from "@/api/cicd";
 import AppConfigDetail from "./detail/index.vue";
+import CmdbResourceSelect from "../components/CmdbResourceSelect.vue";
 
 defineOptions({ name: "CicdAppConfig" });
 
@@ -79,8 +80,8 @@ const form = ref<AppConfigForm>({
 });
 
 const rules: FormRules = {
-  project: { required: true, message: "请填写项目名", trigger: "blur" },
-  system: { required: true, message: "请填写系统名", trigger: "blur" },
+  project: { required: true, message: "请选择项目", trigger: "change" },
+  system: { required: true, message: "请选择系统", trigger: "change" },
   git_url: [
     { required: true, message: "请填写 Git 地址", trigger: "blur" },
     {
@@ -435,13 +436,6 @@ onMounted(() => {
 
 <template>
   <div class="page">
-    <div class="page-header">
-      <h2>应用配置</h2>
-      <n-button type="primary" size="small" @click="openCreate">
-        新建应用配置
-      </n-button>
-    </div>
-
     <div class="toolbar">
       <n-input
         v-model:value="keyword"
@@ -477,6 +471,11 @@ onMounted(() => {
         @update:value="search"
       />
       <n-button size="small" @click="search">查询</n-button>
+      <div class="toolbar-right">
+        <n-button type="primary" size="small" @click="openCreate">
+          新建应用配置
+        </n-button>
+      </div>
     </div>
 
     <n-data-table
@@ -508,17 +507,21 @@ onMounted(() => {
       >
         <n-grid :cols="2" :x-gap="20">
           <n-form-item-gi label="项目名" path="project">
-            <n-input
-              v-model:value="form.project"
+            <CmdbResourceSelect
+              :value="form.project"
+              resource-key="project"
               :disabled="!!editing"
-              placeholder="项目名称"
+              placeholder="选择 CMDB 项目"
+              @update:value="v => (form.project = (v as string) || '')"
             />
           </n-form-item-gi>
           <n-form-item-gi label="系统名" path="system">
-            <n-input
-              v-model:value="form.system"
+            <CmdbResourceSelect
+              :value="form.system"
+              resource-key="system"
               :disabled="!!editing"
-              placeholder="系统名称"
+              placeholder="选择 CMDB 系统"
+              @update:value="v => (form.system = (v as string) || '')"
             />
           </n-form-item-gi>
           <n-form-item-gi label="配置名称" path="name">
@@ -604,22 +607,15 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.page-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 20px;
-}
-
-.page-header h2 {
-  margin-bottom: 0;
-}
-
 .toolbar {
   display: flex;
   gap: 12px;
   align-items: center;
   margin-bottom: 16px;
+}
+
+.toolbar-right {
+  margin-left: auto;
 }
 
 .action-cell {

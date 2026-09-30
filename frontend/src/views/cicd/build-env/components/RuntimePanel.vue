@@ -27,6 +27,8 @@ interface RuntimeForm {
   category: Category;
   version: string;
   image: string;
+  cache_host_path: string;
+  cache_mount_path: string;
   is_default: boolean;
   is_active: boolean;
   description: string;
@@ -63,6 +65,8 @@ const form = ref<RuntimeForm>({
   category: "java",
   version: "",
   image: "",
+  cache_host_path: "",
+  cache_mount_path: "",
   is_default: false,
   is_active: true,
   description: ""
@@ -122,6 +126,8 @@ function openCreate() {
     category: "java",
     version: "",
     image: "",
+    cache_host_path: "",
+    cache_mount_path: "",
     is_default: false,
     is_active: true,
     description: ""
@@ -136,6 +142,8 @@ function openEdit(row: BuildRuntime) {
     category: row.category,
     version: row.version,
     image: row.image,
+    cache_host_path: row.cache_host_path,
+    cache_mount_path: row.cache_mount_path,
     is_default: row.is_default,
     is_active: row.is_active,
     description: row.description
@@ -156,6 +164,8 @@ async function save() {
       category: form.value.category,
       version: form.value.version.trim(),
       image: form.value.image.trim(),
+      cache_host_path: form.value.cache_host_path.trim(),
+      cache_mount_path: form.value.cache_mount_path.trim(),
       is_default: form.value.is_default,
       is_active: form.value.is_active,
       description: form.value.description
@@ -373,7 +383,7 @@ onMounted(load);
         :rules="rules"
         size="small"
         label-placement="left"
-        label-width="80px"
+        label-width="100px"
       >
         <n-grid :cols="2" :x-gap="20">
           <n-form-item-gi label="名称" path="name">
@@ -399,6 +409,18 @@ onMounted(load);
             <n-input
               v-model:value="form.image"
               placeholder="如 maven:3.9-eclipse-temurin-17"
+            />
+          </n-form-item-gi>
+          <n-form-item-gi label="缓存宿主机目录" :span="2">
+            <n-input
+              v-model:value="form.cache_host_path"
+              placeholder="选填，如 /opt/jenkins/maven/maven-3.9-jdk-17"
+            />
+          </n-form-item-gi>
+          <n-form-item-gi label="缓存挂载点" :span="2">
+            <n-input
+              v-model:value="form.cache_mount_path"
+              placeholder="选填，如 /root/.m2、/root/.npm"
             />
           </n-form-item-gi>
           <n-form-item-gi label="默认">
