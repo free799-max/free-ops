@@ -7,6 +7,9 @@ from .models import (
     AppConfig,
     AppDeployConfig,
     AppEnvVar,
+    AppTemplate,
+    AppTemplateSnippet,
+    BuildBaseImage,
     BuildNode,
     BuildRegion,
     BuildRuntime,
@@ -25,6 +28,9 @@ from .serializers import (
     AppConfigSerializer,
     AppDeployConfigSerializer,
     AppEnvVarSerializer,
+    AppTemplateSerializer,
+    AppTemplateSnippetSerializer,
+    BuildBaseImageSerializer,
     BuildNodeSerializer,
     BuildRegionSerializer,
     BuildRuntimeSerializer,
@@ -38,7 +44,27 @@ from .serializers import (
     PipelineSerializer,
     PipelineTemplateSerializer,
 )
-from .services import build_run_context
+from .services import (
+    TemplateRenderError,
+    build_run_context,
+    build_template_context,
+    find_instance_by_value,
+    render_app_template,
+    resolve_resource_model,
+)
+
+
+def template_param_defaults(template):
+    """模板参数定义的默认值字典（跳过 None 默认值）。
+
+    空字符串默认值保留：已声明参数始终进入渲染上下文，避免配置里
+    残留未渲染的 ${VAR} 字面量。
+    """
+    return {
+        v["name"]: v["default"]
+        for v in template.variables or []
+        if v.get("name") and v.get("default") is not None
+    }
 
 
 def ok(data, message="success", status_code=200):
@@ -144,6 +170,67 @@ class PipelineTemplateViewSet(GraphValidateMixin, viewsets.ModelViewSet):
                   status.HTTP_201_CREATED)
 
 
+class AppTemplateViewSet(viewsets.ModelViewSet):
+    queryset = AppTemplate.objects.select_related("created_by")
+    serializer_class = AppTemplateSerializer
+    pagination_class = None
+    search_fields = ["name", "description"]
+    filterset_fields = ["dev_language", "is_builtin"]
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    def destroy(self, request, *args, **kwargs):
+        if self.get_object().is_builtin:
+            return fail("内置模板不允许删除", status.HTTP_403_FORBIDDEN)
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="preview")
+    def preview(self, request, pk=None):
+        """渲染调试：{release_type, params?, context?} → 渲染后的配置。"""
+        tpl = self.get_object()
+        release_type = request.data.get("release_type") or "server"
+        if release_type not in ("server", "kube"):
+            return fail("release_type 应为 server 或 kube")
+        params = request.data.get("params") or {}
+        extra = request.data.get("context") or {}
+        if not isinstance(params, dict) or not isinstance(extra, dict):
+            return fail("params / context 应为对象 {NAME: value}")
+        ctx = {**template_param_defaults(tpl), **extra, **params}
+        try:
+            return ok(render_app_template(tpl, release_type, ctx))
+        except TemplateRenderError as e:
+            return fail(f"模板渲染失败: {e}")
+
+
+class AppTemplateSnippetViewSet(viewsets.ModelViewSet):
+    """模板片段：应用模板中用 {% include "name" %} 引用的可复用 Jinja 片段。"""
+
+    queryset = AppTemplateSnippet.objects.select_related("created_by")
+    serializer_class = AppTemplateSnippetSerializer
+    pagination_class = None
+    search_fields = ["name", "description"]
+    filterset_fields = ["is_builtin"]
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    def destroy(self, request, *args, **kwargs):
+        if self.get_object().is_builtin:
+            return fail("内置片段不允许删除", status.HTTP_403_FORBIDDEN)
+        return super().destroy(request, *args, **kwargs)
+
+
 class AppConfigViewSet(viewsets.ModelViewSet):
     queryset = AppConfig.objects.select_related("template", "created_by")
     serializer_class = AppConfigSerializer
@@ -152,7 +239,7 @@ class AppConfigViewSet(viewsets.ModelViewSet):
                         "is_offline"]
 
     def get_permissions(self):
-        if self.action in ("list", "retrieve", "detail_config"):
+        if self.action in ("list", "retrieve", "detail_config", "servers"):
             return super().get_permissions()
         return [IsAdminUser()]
 
@@ -165,6 +252,49 @@ class AppConfigViewSet(viewsets.ModelViewSet):
         app = self.get_object()
         data = AppConfigDetailSerializer(app).data
         return ok(data)
+
+    @action(detail=True, methods=["get"])
+    def servers(self, request, pk=None):
+        """按 CMDB 系统关联推导的主机分组表格数据（server 型配置用）。"""
+        from .services import resolve_system_server_groups
+        app = self.get_object()
+        return ok(resolve_system_server_groups(app.system))
+
+    @action(detail=True, methods=["post"], url_path="apply-template")
+    def apply_template(self, request, pk=None):
+        """按绑定的应用模板渲染并写入指定 (origin, env) 的部署配置。
+
+        入参 {origin, env, params?}；params 非空则合并存入 app.template_params。
+        只写入渲染结果中出现的键，deploy_targets 不覆盖。
+        """
+        app = self.get_object()
+        if not app.template:
+            return fail("未绑定应用模板")
+        origin = (request.data.get("origin") or "").strip()
+        env = (request.data.get("env") or "").strip()
+        if not origin or not env:
+            return fail("origin 与 env 必填")
+        params = request.data.get("params")
+        if params is not None:
+            if not isinstance(params, dict):
+                return fail("params 应为对象 {NAME: value}")
+            app.template_params = {**(app.template_params or {}), **params}
+            app.save(update_fields=["template_params", "updated_at"])
+        merged = {**template_param_defaults(app.template),
+                  **(app.template_params or {})}
+        ctx = build_template_context(app, origin, env, merged)
+        try:
+            rendered = render_app_template(app.template, app.release_type, ctx)
+        except TemplateRenderError as e:
+            return fail(f"模板渲染失败: {e}")
+        config, _ = AppDeployConfig.objects.get_or_create(
+            app=app, origin=origin, env=env)
+        for key, value in rendered.items():
+            if key == "deploy_targets" or not hasattr(config, key):
+                continue
+            setattr(config, key, value)
+        config.save()
+        return ok(AppDeployConfigSerializer(config).data, "已按模板渲染")
 
 
 class AppDeployConfigViewSet(viewsets.ModelViewSet):
@@ -301,7 +431,7 @@ class JenkinsPodTemplateViewSet(viewsets.ModelViewSet):
     """公共 Pod 模板：按构建环境渲染后批量 upsert 到 Jenkins Cloud。"""
 
     queryset = JenkinsPodTemplate.objects.select_related(
-        "cloud", "cloud__instance", "created_by")
+        "cloud", "cloud__instance", "cloud__build_region", "created_by")
     serializer_class = JenkinsPodTemplateSerializer
     search_fields = ["name"]
     filterset_fields = ["cloud", "is_active", "sync_status"]
@@ -453,33 +583,19 @@ class BuildRuntimeViewSet(viewsets.ModelViewSet):
         serializer.save(created_by=self.request.user)
 
 
-def resolve_resource_model(key):
-    """解析资源类型对应的 (model, value_field)。
+class BuildBaseImageViewSet(viewsets.ModelViewSet):
+    queryset = BuildBaseImage.objects.all()
+    serializer_class = BuildBaseImageSerializer
+    search_fields = ["name", "image"]
+    filterset_fields = ["category", "is_active"]
 
-    优先取 CmdbResourceMapping 配置；未配置时回退为编码 == key 的模型。
-    标识字段缺省取模型的唯一字段（优先 name 之外的标识类字段），
-    其次展示字段，最后 name 字段。解析失败返回 (None, None)。
-    """
-    from apps.cmdb.models import AssetModel
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
 
-    mapping = CmdbResourceMapping.objects.filter(key=key).select_related(
-        "model", "value_field").first()
-    model = mapping.model if mapping else None
-    if model is None:
-        model = AssetModel.objects.filter(code=key).first()
-    if model is None:
-        return None, None
-    value_field = mapping.value_field if mapping else None
-    if value_field is None or value_field.model_id != model.id:
-        fields = model.fields.filter(is_active=True)
-        unique = fields.filter(unique_in_model=True)
-        value_field = (
-            unique.exclude(code="name").first()
-            or unique.first()
-            or (model.display_field if model.display_field_id else None)
-            or fields.filter(code="name").first()
-        )
-    return model, value_field
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
 
 
 class CmdbResourceMappingViewSet(viewsets.GenericViewSet,
@@ -488,7 +604,7 @@ class CmdbResourceMappingViewSet(viewsets.GenericViewSet,
     """资源类型 -> CMDB 模型映射。list 恒返回全部资源类型行（含未配置）。"""
 
     queryset = CmdbResourceMapping.objects.select_related(
-        "model", "value_field")
+        "model", "value_field", "name_field")
     serializer_class = CmdbResourceMappingSerializer
     pagination_class = None
     lookup_field = "key"
@@ -514,8 +630,14 @@ class CmdbResourceMappingViewSet(viewsets.GenericViewSet,
 
     @action(detail=True, methods=["get"])
     def options(self, request, key=None):
-        """资源实例选项：[{id, value, label}]，value 为标识字段值。"""
-        model, value_field = resolve_resource_model(key)
+        """资源实例选项：[{id, value, label}]。
+
+        value 为标识字段值（存库用），label 为名称字段值（展示用，
+        缺省回退实例展示名）。
+        可选参数 parent_key/parent_value：只返回与指定父资源实例
+        （如项目）存在 CMDB 双向关联的实例（如系统）。
+        """
+        model, value_field, name_field = resolve_resource_model(key)
         if model is None or value_field is None:
             return fail(f"资源类型 {key} 未配置映射且无可兜底模型，"
                         "请先在资源映射页配置")
@@ -523,20 +645,57 @@ class CmdbResourceMappingViewSet(viewsets.GenericViewSet,
         qs = model.instances.prefetch_related("values__field").order_by("-id")
         if search:
             from apps.cmdb.models import InstanceValue
+            codes = {value_field.code, "name"}
+            if name_field is not None:
+                codes.add(name_field.code)
             ids = InstanceValue.objects.filter(
-                field__model=model, field__code__in=[value_field.code, "name"],
+                field__model=model, field__code__in=list(codes),
                 value_char__icontains=search,
             ).values("instance_id")
             qs = qs.filter(id__in=ids)
+        parent_key = (request.query_params.get("parent_key") or "").strip()
+        parent_value = (request.query_params.get("parent_value") or ""
+                        ).strip()
+        if parent_key and parent_value:
+            qs = qs.filter(id__in=self._related_instance_ids(
+                model, parent_key, parent_value))
         data = []
         for inst in qs[:50]:
             values = {v.field_id: v.value for v in inst.values.all()}
             value = values.get(value_field.id)
             if value is None or value == "":
                 continue
+            label = None
+            if name_field is not None:
+                label = values.get(name_field.id)
+            if label is None or label == "":
+                label = inst.display_name
             data.append({
                 "id": inst.id,
                 "value": str(value),
-                "label": inst.display_name,
+                "label": str(label),
             })
         return ok(data)
+
+    @staticmethod
+    def _related_instance_ids(model, parent_key, parent_value):
+        """与父资源实例存在双向关联的本模型实例 id 列表。"""
+        from django.db.models import Q
+
+        from apps.cmdb.models import InstanceRelation
+
+        p_model, p_value_field, _ = resolve_resource_model(parent_key)
+        if p_model is None or p_value_field is None:
+            return []
+        parent_id = find_instance_by_value(p_model, p_value_field,
+                                           parent_value)
+        if parent_id is None:
+            return []
+        rels = InstanceRelation.objects.filter(
+            Q(source_id=parent_id, target__model=model)
+            | Q(target_id=parent_id, source__model=model))
+        ids = []
+        for rel in rels:
+            ids.append(rel.target_id if rel.source_id == parent_id
+                       else rel.source_id)
+        return ids

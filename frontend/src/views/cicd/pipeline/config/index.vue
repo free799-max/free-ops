@@ -15,7 +15,7 @@ import "@vue-flow/controls/dist/style.css";
 import "@vue-flow/minimap/dist/style.css";
 
 import { message } from "@/utils/message";
-import { useClipboard } from "@vueuse/core";
+import { copyText } from "@/utils/copy";
 import {
   createPipeline,
   deletePipeline,
@@ -182,8 +182,6 @@ function onVarsSaved(savedVars: Pipeline["variables"]) {
 }
 
 // 节点编辑器中可引用的变量（内置 + 流水线参数）
-const { copy } = useClipboard();
-
 const availableVars = computed(() => [
   { name: "PIPELINE_ID", desc: "内置：流水线 ID" },
   { name: "PIPELINE_NAME", desc: "内置：流水线名称" },
@@ -198,8 +196,12 @@ const availableVars = computed(() => [
 ]);
 
 async function copyVarRef(name: string) {
-  await copy(`\${${name}}`);
-  message(`已复制 \${${name}}`, { type: "success", duration: 1200 });
+  const ok = await copyText(`\${${name}}`);
+  if (ok) {
+    message(`已复制 \${${name}}`, { type: "success", duration: 1200 });
+  } else {
+    message("复制失败", { type: "warning" });
+  }
 }
 
 // ---------------- 存为模板 ----------------

@@ -5,6 +5,7 @@ import { message } from "@/utils/message";
 import {
   createJenkinsCloud,
   deleteJenkinsCloud,
+  getBuildRegions,
   getJenkinsClouds,
   syncJenkinsCloud,
   updateJenkinsCloud,
@@ -15,6 +16,7 @@ import PodTemplateSection from "./PodTemplateSection.vue";
 
 interface CloudForm {
   name: string;
+  build_region: number | null;
   server_url: string;
   namespace: string;
   jenkins_url: string;
@@ -51,6 +53,7 @@ const CONNECT_MODE_OPTIONS = [
 
 const blankForm: CloudForm = {
   name: "",
+  build_region: null,
   server_url: "",
   namespace: "jenkins",
   jenkins_url: "",
@@ -94,8 +97,28 @@ const saving = ref(false);
 const formRef = ref<FormInst | null>(null);
 const form = ref<CloudForm>({ ...blankForm });
 
+/** 构建区域选项（来自构建环境 → 构建区域） */
+const regionOptions = ref<{ label: string; value: number }[]>([]);
+
+async function loadRegions() {
+  try {
+    const r = await getBuildRegions({ page: 1, page_size: 200 });
+    regionOptions.value = (r.data?.list || [])
+      .filter(x => x.is_active)
+      .map(x => ({ label: `${x.name}（${x.code}）`, value: x.id }));
+  } catch {
+    regionOptions.value = [];
+  }
+}
+
 const rules: FormRules = {
   name: { required: true, message: "请填写 Cloud 名称", trigger: "blur" },
+  build_region: {
+    required: true,
+    type: "number",
+    message: "请选择构建区域",
+    trigger: ["blur", "change"]
+  },
   server_url: {
     required: true,
     message: "请填写 K8s API 地址",
@@ -134,6 +157,7 @@ function openEdit(row: JenkinsCloud) {
   editing.value = row;
   form.value = {
     name: row.name,
+    build_region: row.build_region ?? null,
     server_url: row.server_url,
     namespace: row.namespace,
     jenkins_url: row.jenkins_url,
@@ -174,6 +198,7 @@ async function save() {
     const data: Partial<JenkinsCloud> = {
       instance: props.instanceId,
       name: form.value.name.trim(),
+      build_region: form.value.build_region,
       server_url: form.value.server_url.trim(),
       namespace: form.value.namespace.trim() || "jenkins",
       jenkins_url: form.value.jenkins_url.trim(),
@@ -231,7 +256,10 @@ async function remove(row: JenkinsCloud) {
   }
 }
 
-onMounted(load);
+onMounted(() => {
+  load();
+  loadRegions();
+});
 </script>
 
 <template>
@@ -271,6 +299,9 @@ onMounted(load);
                 {{ row.server_url }}
               </span>
             </div>
+            <span v-if="row.build_region_name" class="row-meta">
+              {{ row.build_region_name }}
+            </span>
             <span class="row-meta">ns: {{ row.namespace || "default" }}</span>
             <SyncStatusTag
               :status="row.sync_status"
@@ -322,26 +353,31 @@ onMounted(load);
         label-placement="left"
         label-width="100px"
       >
-        <n-grid :cols="2" :x-gap="20">
-          <n-form-item-gi label="名称" path="name">
+        <n-grid :cols="6" :x-gap="20">
+          <n-form-item-gi label="名称" path="name" :span="3">
             <n-input v-model:value="form.name" placeholder="如 kubernetes" />
           </n-form-item-gi>
-          <n-form-item-gi label="命名空间">
-            <n-input v-model:value="form.namespace" placeholder="jenkins" />
+          <n-form-item-gi label="构建区域" path="build_region" :span="3">
+            <n-select
+              v-model:value="form.build_region"
+              :options="regionOptions"
+              clearable
+              placeholder="选择构建区域"
+            />
           </n-form-item-gi>
-          <n-form-item-gi label="K8s API 地址" path="server_url" :span="2">
+          <n-form-item-gi label="K8s API 地址" path="server_url" :span="6">
             <n-input
               v-model:value="form.server_url"
               placeholder="https://kubernetes.default.svc"
             />
           </n-form-item-gi>
-          <n-form-item-gi label="Jenkins 地址" path="jenkins_url" :span="2">
+          <n-form-item-gi label="Jenkins 地址" path="jenkins_url" :span="6">
             <n-input
               v-model:value="form.jenkins_url"
               placeholder="K8s 内 agent 回连 Jenkins 的地址"
             />
           </n-form-item-gi>
-          <n-form-item-gi label="凭证类型" :span="2">
+          <n-form-item-gi label="凭证类型" :span="6">
             <n-select
               v-model:value="form.credential_type"
               :options="CREDENTIAL_TYPE_OPTIONS"
@@ -350,14 +386,14 @@ onMounted(load);
           <n-form-item-gi
             v-if="form.credential_type === ''"
             label="凭证 ID"
-            :span="2"
+            :span="6"
           >
             <n-input
               v-model:value="form.credentials_id"
               placeholder="Jenkins 中已有的凭证 ID，留空用 ServiceAccount"
             />
           </n-form-item-gi>
-          <n-form-item-gi v-else label="凭证内容" :span="2">
+          <n-form-item-gi v-else label="凭证内容" :span="6">
             <n-input
               v-model:value="form.credential_content"
               type="textarea"
@@ -373,26 +409,29 @@ onMounted(load);
               "
             />
           </n-form-item-gi>
-          <n-form-item-gi label="容器上限">
+          <n-form-item-gi label="容器上限" :span="3">
             <n-input-number
               v-model:value="form.container_cap"
               :min="1"
               style="width: 100%"
             />
           </n-form-item-gi>
-          <n-form-item-gi label="Pod 保留策略">
+          <n-form-item-gi label="Pod 保留策略" :span="3">
             <n-select
               v-model:value="form.pod_retention"
               :options="POD_RETENTION_OPTIONS"
             />
           </n-form-item-gi>
-          <n-form-item-gi label="跳过 TLS">
+          <n-form-item-gi label="命名空间" :span="2">
+            <n-input v-model:value="form.namespace" placeholder="jenkins" />
+          </n-form-item-gi>
+          <n-form-item-gi label="跳过 TLS" :span="2">
             <n-switch v-model:value="form.skip_tls_verify" size="small" />
           </n-form-item-gi>
-          <n-form-item-gi label="启用">
+          <n-form-item-gi label="启用" :span="2">
             <n-switch v-model:value="form.is_active" size="small" />
           </n-form-item-gi>
-          <n-form-item-gi label="Agent 连接" :span="2">
+          <n-form-item-gi label="Agent 连接" :span="6">
             <n-radio-group v-model:value="form.connect_mode">
               <n-space>
                 <n-radio
@@ -405,7 +444,7 @@ onMounted(load);
               </n-space>
             </n-radio-group>
           </n-form-item-gi>
-          <n-form-item-gi label="描述" :span="2">
+          <n-form-item-gi label="描述" :span="6">
             <n-input
               v-model:value="form.description"
               type="textarea"

@@ -77,7 +77,7 @@ export const resolvePipelineContext = (
     { data: { values } }
   );
 
-/** 把流水线编排保存为应用模板 */
+/** 把流水线编排保存为流水线模板 */
 export const savePipelineAsTemplate = (
   id: number,
   data: { name: string; category?: string; description?: string }
@@ -87,7 +87,7 @@ export const savePipelineAsTemplate = (
     { data }
   );
 
-// ---------------- 应用模板 ----------------
+// ---------------- 流水线模板 ----------------
 
 export const getPipelineTemplates = () =>
   http.get<R<PipelineTemplate[]>, any>(`${base}/templates/`);
@@ -98,6 +98,120 @@ export const deletePipelineTemplate = (id: number) =>
 /** 用模板创建流水线 */
 export const applyPipelineTemplate = (id: number, data: { name?: string }) =>
   http.post<R<Pipeline>, any>(`${base}/templates/${id}/apply/`, { data });
+
+// ---------------- 应用模板 ----------------
+
+/** 应用模板参数定义（流水线参数的子集） */
+export interface AppTemplateVariable {
+  /** 变量名，配置文本中以 ${NAME} 引用 */
+  name: string;
+  label?: string;
+  type: "string" | "text" | "number" | "bool" | "choice";
+  default?: any;
+  required?: boolean;
+  /** type=choice 时的可选项 */
+  choices?: string[];
+  description?: string;
+  /** 适用范围：all 通用 / server 仅服务器发布 / kube 仅容器发布，缺省 all */
+  scope?: "all" | "server" | "kube";
+}
+
+/**
+ * 应用模板：按开发语言预置 服务器/容器 两套构建发布配置，
+ * 文本字段支持 ${VAR} 占位符（内置变量 PROJECT/SYSTEM/APP_NAME/GIT_URL/
+ * RELEASE_TYPE/DEV_LANGUAGE/DEV_STAGE/GRAY_TYPE/BUILD_REGION/BUILD_VERSION/
+ * ORIGIN/ENV + variables 定义的参数）。
+ */
+export interface AppTemplate {
+  id: number;
+  name: string;
+  dev_language: "java" | "node" | "python" | "go" | "rust";
+  description: string;
+  variables: AppTemplateVariable[];
+  /** 键对齐 AppDeployConfig 的 server 型字段 */
+  server_config: Record<string, any>;
+  /** 键对齐 AppDeployConfig 的 kube 型字段 */
+  kube_config: Record<string, any>;
+  is_builtin: boolean;
+  created_by: number | null;
+  created_by_name: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export const getAppTemplates = (params?: { dev_language?: string }) =>
+  http.get<R<AppTemplate[]>, any>(`${base}/app-templates/`, { params });
+
+export const getAppTemplate = (id: number) =>
+  http.get<R<AppTemplate>, any>(`${base}/app-templates/${id}/`);
+
+export const createAppTemplate = (data: Partial<AppTemplate>) =>
+  http.post<R<AppTemplate>, any>(`${base}/app-templates/`, { data });
+
+export const updateAppTemplate = (id: number, data: Partial<AppTemplate>) =>
+  http.request<R<AppTemplate>>("patch", `${base}/app-templates/${id}/`, {
+    data
+  });
+
+export const deleteAppTemplate = (id: number) =>
+  http.request<R>("delete", `${base}/app-templates/${id}/`);
+
+/** 渲染调试：{release_type, params?, context?} → 渲染后的配置 */
+export const previewAppTemplate = (
+  id: number,
+  data: {
+    release_type: "server" | "kube";
+    params?: Record<string, any>;
+    context?: Record<string, any>;
+  }
+) =>
+  http.post<R<Record<string, any>>, any>(
+    `${base}/app-templates/${id}/preview/`,
+    { data }
+  );
+
+// ---------------- 应用模板片段 ----------------
+
+/**
+ * 模板片段：应用模板 kube_config 的对象类键（container/deployment/
+ * service_yaml/ingress）写成 Jinja/YAML 模板文本时，用 {% include "name" %}
+ * 引用的可复用片段（类似 Helm 的 _helpers.tpl）。
+ */
+export interface AppTemplateSnippet {
+  id: number;
+  /** 字母/下划线开头，可含数字、中划线 */
+  name: string;
+  description: string;
+  /** YAML + Jinja 模板文本，保存时后端做 Jinja 语法编译校验 */
+  body: string;
+  is_builtin: boolean;
+  created_by: number | null;
+  created_by_name: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 列表无分页，data 为片段数组 */
+export const getAppTemplateSnippets = () =>
+  http.get<R<AppTemplateSnippet[]>, any>(`${base}/app-template-snippets/`);
+
+export const createAppTemplateSnippet = (data: Partial<AppTemplateSnippet>) =>
+  http.post<R<AppTemplateSnippet>, any>(`${base}/app-template-snippets/`, {
+    data
+  });
+
+export const updateAppTemplateSnippet = (
+  id: number,
+  data: Partial<AppTemplateSnippet>
+) =>
+  http.request<R<AppTemplateSnippet>>(
+    "patch",
+    `${base}/app-template-snippets/${id}/`,
+    { data }
+  );
+
+export const deleteAppTemplateSnippet = (id: number) =>
+  http.request<R>("delete", `${base}/app-template-snippets/${id}/`);
 
 // ---------------- 应用配置 ----------------
 
@@ -116,6 +230,8 @@ export interface AppConfig {
   build_version: string;
   template: number | null;
   template_name: string | null;
+  /** 绑定应用模板时填写的参数值 {NAME: value} */
+  template_params: Record<string, any>;
   description: string;
   created_by: number | null;
   created_by_name: string | null;
@@ -129,18 +245,17 @@ export interface AppDeployConfig {
   origin: string;
   env: string;
   // server 型
-  deploy_targets: Array<{ resource: string; value: string }>;
+  deploy_targets: Array<{ resource: string; value: string; label?: string }>;
   build_command: string;
   packet_path: string;
   release_path: string;
   restart_command: string;
+  manage_type: "systemd" | "supervisor";
+  manage_config: string;
   // kube 型
   image_registry: string;
   base_image: string;
-  mirror_name: string;
-  entrypoint: string;
   kube_cluster: string;
-  kube_namespace: string;
   replicas: number;
   ports: number[];
   container: Record<string, any>;
@@ -148,7 +263,6 @@ export interface AppDeployConfig {
   service_yaml: Record<string, any> | null;
   ingress: Record<string, any> | null;
   // 通用
-  build_script: string;
   dockerfile: string;
 }
 
@@ -194,6 +308,16 @@ export const deleteAppConfig = (id: number) =>
 /** 应用配置聚合详情（含 deploy_configs 与 env_vars，不分页） */
 export const getAppConfigDetail = (id: number) =>
   http.get<R<AppConfigDetail>, any>(`${base}/app-configs/${id}/detail-config/`);
+
+/** 按绑定的应用模板渲染并写入指定 (origin, env) 的部署配置 */
+export const applyAppConfigTemplate = (
+  id: number,
+  data: { origin: string; env: string; params?: Record<string, any> }
+) =>
+  http.post<R<AppDeployConfig>, any>(
+    `${base}/app-configs/${id}/apply-template/`,
+    { data }
+  );
 
 // ---------------- 环境部署配置 ----------------
 
@@ -324,6 +448,8 @@ export interface JenkinsCloud extends JenkinsSyncFields, JenkinsAuditFields {
   instance: number;
   instance_name: string;
   name: string;
+  build_region: number | null;
+  build_region_name: string | null;
   server_url: string;
   namespace: string;
   jenkins_url: string;
@@ -406,6 +532,18 @@ export const deleteJenkinsAgent = (id: number) =>
 export const syncJenkinsAgent = (id: number) =>
   http.post<R<JenkinsAgent>, any>(`${base}/jenkins-agents/${id}/sync/`);
 
+/** Job 模板变量定义：模板只维护定义，取值在创建 Jenkins Job 时确定 */
+export interface JenkinsJobTemplateVariable {
+  /** 占位符名，对应 config.xml 中的 {{name}} */
+  name: string;
+  /** 变量用途说明，创建 Job 的表单中展示 */
+  label: string;
+  /** 默认值，创建时未提供则使用 */
+  default: string;
+  /** 无默认值时创建 Job 必须提供 */
+  required: boolean;
+}
+
 export interface JenkinsJobTemplate
   extends JenkinsSyncFields,
     JenkinsAuditFields {
@@ -415,7 +553,7 @@ export interface JenkinsJobTemplate
   name: string;
   /** Jenkins 上实际 job 名，留空用模板名 */
   job_name: string;
-  variables: Record<string, string>;
+  variables: JenkinsJobTemplateVariable[];
   config_xml: string;
   description: string;
   is_active: boolean;
@@ -706,6 +844,44 @@ export const updateBuildRuntime = (id: number, data: Partial<BuildRuntime>) =>
 export const deleteBuildRuntime = (id: number) =>
   http.request<R>("delete", `${base}/build-runtimes/${id}/`);
 
+// ---------------- 基础镜像（应用打包 FROM） ----------------
+
+export interface BuildBaseImage {
+  id: number;
+  name: string;
+  category: "java" | "node" | "go" | "python" | "custom";
+  image: string;
+  description: string;
+  is_active: boolean;
+  created_by: number | null;
+  created_by_name: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export const getBaseImages = (params?: {
+  page?: number;
+  page_size?: number;
+  search?: string;
+  category?: string;
+  is_active?: boolean | string;
+}) =>
+  http.get<R<{ total: number; list: BuildBaseImage[] }>, any>(
+    `${base}/base-images/`,
+    { params }
+  );
+
+export const createBaseImage = (data: Partial<BuildBaseImage>) =>
+  http.post<R<BuildBaseImage>, any>(`${base}/base-images/`, { data });
+
+export const updateBaseImage = (id: number, data: Partial<BuildBaseImage>) =>
+  http.request<R<BuildBaseImage>>("patch", `${base}/base-images/${id}/`, {
+    data
+  });
+
+export const deleteBaseImage = (id: number) =>
+  http.request<R>("delete", `${base}/base-images/${id}/`);
+
 // ---------------- 环境变量 ----------------
 
 export const createEnvVar = (data: Partial<AppEnvVar>) =>
@@ -723,7 +899,15 @@ export const deleteEnvVar = (id: number) =>
 export interface CmdbResourceMapping {
   id: number | null;
   key: string;
+  /** 显示名：自定义 label 优先，否则默认中文名 */
   key_label: string;
+  /** 默认中文名 */
+  default_label: string;
+  /** 自定义中文显示名，空串表示用默认名 */
+  label: string;
+  /** 分组编码：business / container / server */
+  group: string;
+  group_label: string;
   model: number | null;
   model_code: string | null;
   model_name: string | null;
@@ -731,11 +915,15 @@ export interface CmdbResourceMapping {
   value_field: number | null;
   value_field_code: string | null;
   value_field_name: string | null;
+  /** 名称字段：展示/识别所用字段，空则取模型展示字段 */
+  name_field: number | null;
+  name_field_code: string | null;
+  name_field_name: string | null;
   created_at: string | null;
   updated_at: string | null;
 }
 
-/** 资源实例选项：value 为标识字段值，label 为实例展示名 */
+/** 资源实例选项：value 为标识字段值，label 为名称字段值 */
 export interface ResourceOption {
   id: number;
   value: string;
@@ -747,7 +935,12 @@ export const getResourceMappings = () =>
 
 export const saveResourceMapping = (
   key: string,
-  data: { model: number | null; value_field: number | null }
+  data: {
+    model: number | null;
+    value_field: number | null;
+    name_field: number | null;
+    label: string;
+  }
 ) =>
   http.request<R<CmdbResourceMapping>>(
     "patch",
@@ -755,8 +948,28 @@ export const saveResourceMapping = (
     { data }
   );
 
-export const getResourceOptions = (key: string, search?: string) =>
+export const getResourceOptions = (
+  key: string,
+  search?: string,
+  extra?: Record<string, string>
+) =>
   http.get<R<ResourceOption[]>, any>(
     `${base}/resource-mappings/${key}/options/`,
-    { params: search ? { search } : {} }
+    { params: { ...(search ? { search } : {}), ...(extra || {}) } }
   );
+
+/** 应用按 CMDB 系统关联推导出的主机分组（server 型部署配置展示用） */
+export interface AppServerGroup {
+  resource: string;
+  resource_label: string;
+  columns: Array<{ code: string; name: string }>;
+  rows: Array<{
+    id: number;
+    value: string;
+    label: string;
+    values: Record<string, string>;
+  }>;
+}
+
+export const getAppServers = (id: number) =>
+  http.get<R<AppServerGroup[]>, any>(`${base}/app-configs/${id}/servers/`);

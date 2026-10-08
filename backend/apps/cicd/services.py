@@ -5,16 +5,29 @@
   ${VAR.field}    cmdb 类型参数，点取 CMDB 实例的字段值（field 为模型字段编码）
 未命中的占位符原样保留，便于节点脚本里使用 shell 自身的变量时不冲突
 （shell 的 ${VAR} 若与流水线参数同名会被替换，命名时请避开）。
+
+应用模板（AppTemplate）的配置值在 ${VAR} 占位符之上还支持 Jinja 模板
+语法（借鉴 Helm 的模板组合思想）：
+  {{ VAR }} / {% if %} / {% for %}   条件、循环等模板逻辑
+  {% include "片段" %} /             引用模板片段（AppTemplateSnippet），对应
+  {{ include("片段") | indent(2, true) }}  Helm 的 _helpers.tpl 复用与 indent
+  <key>_enabled: false               container/deployment/service_yaml/
+                                     ingress 的条件生成开关
+渲染顺序：先 Jinja（决定结构），再 ${VAR}（填值，整体引用时保留类型）。
 """
 
 import json
 import re
+
+import yaml
 
 from apps.cmdb.models import AssetInstance
 from apps.cmdb.serializers import read_instance_values
 
 VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)?)\}")
+EXACT_PLACEHOLDER_RE = re.compile(
+    r"^\$\{([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)?)\}$")
 
 VARIABLE_TYPES = {"string", "text", "number", "bool", "choice", "secret", "cmdb"}
 
@@ -116,3 +129,425 @@ def render_script(script, context):
         return str(val)
 
     return PLACEHOLDER_RE.sub(repl, script or "")
+
+
+# ---------------- 应用模板渲染 ----------------
+
+class TemplateRenderError(Exception):
+    """应用模板渲染失败（Jinja 语法错误、片段缺失、结果非合法 YAML 等）。"""
+
+
+# 值为 JSON 对象的配置键：允许写成 Jinja/YAML 模板文本，渲染后解析回对象
+OBJECT_CONFIG_KEYS = ("container", "deployment", "service_yaml", "ingress")
+# <key>_enabled 为假值时对应资源不生成（结构化配置的条件生成开关）
+ENABLED_SUFFIX = "_enabled"
+
+_JINJA_MARK_RE = re.compile(r"\{\{|\{%|\{#")
+
+
+def _snippet_sources():
+    """全部模板片段 {name: body}，作为 Jinja include 的加载源。"""
+    from .models import AppTemplateSnippet
+
+    return {s.name: s.body for s in AppTemplateSnippet.objects.all() if s.name}
+
+
+def _build_jinja_env():
+    from jinja2 import DictLoader, Environment, pass_context
+
+    env = Environment(
+        loader=DictLoader(_snippet_sources()),
+        trim_blocks=True,
+        lstrip_blocks=True,
+        keep_trailing_newline=True,
+    )
+
+    @pass_context
+    def include_snippet(ctx, name):
+        """表达式方式引用片段，可配合 indent 过滤器控制缩进：
+
+        {{ include("app_labels") | indent(2, true) }}
+        """
+        return env.get_template(name).render(ctx.get_all())
+
+    env.globals["include"] = include_snippet
+    return env
+
+
+def validate_jinja_source(text):
+    """校验 Jinja 模板文本的语法，返回错误信息（None 为合法）。
+
+    只做编译校验：运行期的片段缺失/循环引用在渲染时才能发现。
+    """
+    if not text or not _JINJA_MARK_RE.search(text):
+        return None
+    from jinja2 import TemplateSyntaxError
+
+    try:
+        _build_jinja_env().parse(text)
+    except TemplateSyntaxError as e:
+        return f"Jinja 语法错误（第 {e.lineno} 行）: {e.message}"
+    return None
+
+
+def render_jinja(text, context):
+    """渲染文本中的 Jinja 语法；不含 Jinja 标记时原样返回。
+
+    引用模板片段（对应 Helm _helpers.tpl 的复用思想）有两种方式：
+    {% include "片段名" %} 语句式（片段内容按原样插入，需自行对齐缩进）；
+    {{ include("片段名") | indent(2, true) }} 表达式（可用 indent 过滤器
+    把片段嵌入任意缩进层级，类似 Helm 的 indent）。
+    语法错误、片段缺失、循环引用等抛 TemplateRenderError。
+    """
+    if not text or not _JINJA_MARK_RE.search(text):
+        return text
+    from jinja2 import TemplateError, TemplateNotFound, TemplateSyntaxError
+
+    try:
+        return _build_jinja_env().from_string(text).render(context)
+    except TemplateNotFound as e:
+        raise TemplateRenderError(
+            f"引用的模板片段不存在: {e.name or e}") from e
+    except TemplateSyntaxError as e:
+        raise TemplateRenderError(
+            f"Jinja 语法错误（第 {e.lineno} 行）: {e.message}") from e
+    except RecursionError as e:
+        raise TemplateRenderError("模板片段存在循环引用") from e
+    except TemplateError as e:
+        raise TemplateRenderError(f"Jinja 渲染失败: {e}") from e
+
+
+def render_config_value(value, context):
+    """对配置值递归渲染（dict/list/str），其余类型原样返回。
+
+    字符串先经 Jinja 渲染（{% if %}/{% for %}/include 片段等决定结构），
+    再替换 ${VAR} 占位符；字符串整体恰为单个占位符时直接取上下文原值，
+    保留 int/bool 等原始类型（如 ports: ["${APP_PORT}"] 渲染为 [8080]
+    而非 ["8080"]）。{{ VAR }} 产出的始终是文本，需保留类型时用 ${VAR}。
+    """
+    if isinstance(value, str):
+        value = render_jinja(value, context)
+        m = EXACT_PLACEHOLDER_RE.match(value)
+        if m and m.group(1) in context:
+            return context[m.group(1)]
+        return render_script(value, context)
+    if isinstance(value, list):
+        return [render_config_value(item, context) for item in value]
+    if isinstance(value, dict):
+        return {k: render_config_value(v, context) for k, v in value.items()}
+    return value
+
+
+def _is_resource_enabled(config, key, context):
+    """对象类资源的条件开关：<key>_enabled 渲染为假值时不生成该资源。
+
+    开关值支持布尔/数字，"false"/"0"/"no"/"off" 等字符串假值，
+    也可用 ${VAR} / {{ VAR }} 引用参数。
+    """
+    flag = config.get(key + ENABLED_SUFFIX)
+    if flag is None:
+        return True
+    flag = render_config_value(flag, context)
+    if isinstance(flag, str):
+        return flag.strip().lower() not in ("", "false", "0", "no", "off")
+    return bool(flag)
+
+
+def _parse_object_text(key, text):
+    """把对象类配置键渲染出的 YAML 文本解析回 dict/list。
+
+    空文本（如 {% if %} 条件未命中）返回 None，表示该资源不生成。
+    """
+    if not text.strip():
+        return None
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise TemplateRenderError(
+            f"{key} 渲染结果不是合法 YAML: {e}") from e
+    if data is None:
+        return None
+    if not isinstance(data, (dict, list)):
+        raise TemplateRenderError(
+            f"{key} 渲染结果应为 YAML 对象/数组，实际为 "
+            f"{type(data).__name__}: {text[:200]!r}")
+    return data
+
+
+def build_template_context(app, origin=None, env=None, params=None):
+    """组装应用模板渲染上下文：内置变量 + 用户参数（参数优先）。"""
+    ctx = {
+        "PROJECT": app.project,
+        "SYSTEM": app.system,
+        "APP_NAME": app.name,
+        "GIT_URL": app.git_url,
+        "RELEASE_TYPE": app.release_type,
+        "DEV_LANGUAGE": app.dev_language,
+        "DEV_STAGE": app.dev_stage,
+        "GRAY_TYPE": app.gray_type,
+        "BUILD_REGION": app.build_region,
+        "BUILD_VERSION": app.build_version,
+        "ORIGIN": origin or "",
+        "ENV": env or "",
+    }
+    ctx.update(params or {})
+    return ctx
+
+
+def render_app_template(template, release_type, context):
+    """渲染应用模板中指定部署类型的配置，返回渲染后的 dict。
+
+    对象类键（container/deployment/service_yaml/ingress）除结构化 JSON
+    外还支持写成 Jinja/YAML 模板文本（配合 {% if %} 与模板片段实现
+    Helm 式组合），渲染后解析回对象；对应 <key>_enabled 渲染为假值或
+    渲染结果为空文本时该键渲染为空对象 {}，表示不生成该资源（应用
+    模板时会清掉部署配置中的已有值）。
+    渲染失败抛 TemplateRenderError。
+    """
+    config = template.server_config if release_type == "server" \
+        else template.kube_config
+    config = config or {}
+    rendered = {}
+    for key, value in config.items():
+        if key.endswith(ENABLED_SUFFIX):
+            continue
+        if key in OBJECT_CONFIG_KEYS:
+            if not _is_resource_enabled(config, key, context):
+                rendered[key] = {}
+                continue
+            result = render_config_value(value, context)
+            if isinstance(result, str):
+                result = _parse_object_text(key, result)
+                if result is None:
+                    result = {}
+        else:
+            result = render_config_value(value, context)
+        rendered[key] = result
+    return rendered
+
+
+def resolve_resource_model(key):
+    """解析资源类型对应的 (model, value_field, name_field)。
+
+    优先取 CmdbResourceMapping 配置；未配置时回退为编码 == key 的模型。
+    标识字段缺省取模型的唯一字段（优先 name 之外的标识类字段），
+    其次展示字段，最后 name 字段；名称字段缺省取展示字段，其次 name
+    字段。解析失败返回 (None, None, None)。
+    """
+    from apps.cmdb.models import AssetModel
+
+    from .models import CmdbResourceMapping
+
+    mapping = CmdbResourceMapping.objects.filter(key=key).select_related(
+        "model", "value_field", "name_field").first()
+    model = mapping.model if mapping else None
+    if model is None:
+        model = AssetModel.objects.filter(code=key).first()
+    if model is None:
+        return None, None, None
+    value_field = mapping.value_field if mapping else None
+    if value_field is None or value_field.model_id != model.id:
+        fields = model.fields.filter(is_active=True)
+        unique = fields.filter(unique_in_model=True)
+        value_field = (
+            unique.exclude(code="name").first()
+            or unique.first()
+            or (model.display_field if model.display_field_id else None)
+            or fields.filter(code="name").first()
+        )
+    name_field = mapping.name_field if mapping else None
+    if name_field is None or name_field.model_id != model.id:
+        name_field = (
+            (model.display_field if model.display_field_id else None)
+            or model.fields.filter(is_active=True, code="name").first()
+        )
+    return model, value_field, name_field
+
+
+def find_instance_by_value(model, value_field, value):
+    """按标识字段值反查 CMDB 实例 id，查不到返回 None。"""
+    from apps.cmdb.models import InstanceValue
+
+    if value in (None, ""):
+        return None
+    column = value_field.value_column
+    raw = value
+    if column == "value_int":
+        try:
+            raw = int(value)
+        except (TypeError, ValueError):
+            return None
+    elif column == "value_float":
+        try:
+            raw = float(value)
+        except (TypeError, ValueError):
+            return None
+    return (InstanceValue.objects
+            .filter(field=value_field, **{column: raw})
+            .values_list("instance_id", flat=True).first())
+
+
+SERVER_RESOURCE_KEYS = ("vm", "physical_machine", "cloud_vm")
+
+
+def resolve_system_deploy_targets(system_value):
+    """按 CMDB 关联推导系统的服务器部署目标。
+
+    找到标识值为 system_value 的系统实例，取其双向关联中属于服务器
+    资源类型（虚拟机/物理机/云主机，经资源映射解析）模型的对端实例，
+    按各资源的标识/名称字段拼装 [{resource, value, label}]，
+    value 为标识字段值（存库/部署用），label 为名称字段值（展示用）。
+    系统不存在或无任何关联主机时返回空列表。
+    """
+    from django.db.models import Q
+
+    from apps.cmdb.models import InstanceRelation
+
+    if not system_value:
+        return []
+    sys_model, sys_value_field, _ = resolve_resource_model("system")
+    if sys_model is None or sys_value_field is None:
+        return []
+    system_id = find_instance_by_value(sys_model, sys_value_field,
+                                       system_value)
+    if system_id is None:
+        return []
+    resolved = {}
+    for key in SERVER_RESOURCE_KEYS:
+        model, value_field, name_field = resolve_resource_model(key)
+        if model is not None and value_field is not None:
+            resolved[model.id] = (key, value_field, name_field)
+    if not resolved:
+        return []
+    model_ids = list(resolved.keys())
+    rels = (InstanceRelation.objects
+            .filter(Q(source_id=system_id, target__model_id__in=model_ids)
+                    | Q(target_id=system_id, source__model_id__in=model_ids))
+            .select_related("source__model", "target__model")
+            .prefetch_related("source__values__field",
+                              "target__values__field"))
+    targets = []
+    seen = set()
+    for rel in rels:
+        host = rel.target if rel.source_id == system_id else rel.source
+        key, value_field, name_field = resolved[host.model_id]
+        if (key, host.id) in seen:
+            continue
+        seen.add((key, host.id))
+        values = {v.field_id: v.value for v in host.values.all()}
+        value = values.get(value_field.id)
+        if value in (None, ""):
+            continue
+        label = values.get(name_field.id) if name_field else None
+        if label in (None, ""):
+            label = host.display_name
+        targets.append({
+            "resource": key,
+            "value": str(value),
+            "label": str(label),
+        })
+    return targets
+
+
+def format_field_value(field, value):
+    """把 EAV 原始值格式化为表格展示文本。"""
+    from apps.cmdb.models import AssetInstance
+
+    if value is None or value == "":
+        return ""
+    if field.field_type == "bool":
+        return "是" if value else "否"
+    if field.field_type == "ref":
+        inst = AssetInstance.objects.filter(id=value).first()
+        return inst.display_name if inst else str(value)
+    if field.field_type in ("date", "datetime"):
+        return value.strftime("%Y-%m-%d %H:%M:%S") \
+            if hasattr(value, "strftime") else str(value)
+    if field.field_type in ("json", "enum_multi"):
+        return json.dumps(value, ensure_ascii=False)
+    if field.field_type == "enum":
+        for opt in field.options or []:
+            if opt.get("value") == value:
+                return opt.get("label") or str(value)
+        return str(value)
+    return str(value)
+
+
+def resolve_system_server_groups(system_value):
+    """按 CMDB 关联推导系统的主机，按资源类型分组并携带表格数据。
+
+    返回 [{resource, resource_label, columns, rows}]：
+    columns 为模型的默认展示字段（default_fields，有序；为空取全部启用
+    字段），rows 为每台主机的 {id, value, label, values}，values 已按
+    列字段格式化。系统不存在或无关联主机时返回空列表。
+    """
+    from django.db.models import Q
+
+    from apps.cmdb.models import InstanceRelation
+
+    from .models import CmdbResourceMapping
+
+    if not system_value:
+        return []
+    sys_model, sys_value_field, _ = resolve_resource_model("system")
+    if sys_model is None or sys_value_field is None:
+        return []
+    system_id = find_instance_by_value(sys_model, sys_value_field,
+                                       system_value)
+    if system_id is None:
+        return []
+    resolved = {}
+    for key in SERVER_RESOURCE_KEYS:
+        model, value_field, name_field = resolve_resource_model(key)
+        if model is not None and value_field is not None:
+            resolved[model.id] = (key, model, value_field, name_field)
+    if not resolved:
+        return []
+    model_ids = list(resolved.keys())
+    rels = (InstanceRelation.objects
+            .filter(Q(source_id=system_id, target__model_id__in=model_ids)
+                    | Q(target_id=system_id, source__model_id__in=model_ids))
+            .select_related("source__model", "target__model")
+            .prefetch_related("source__values__field",
+                              "target__values__field"))
+    hosts_by_model = {}
+    seen = set()
+    for rel in rels:
+        host = rel.target if rel.source_id == system_id else rel.source
+        if host.model_id not in resolved or host.id in seen:
+            continue
+        seen.add(host.id)
+        hosts_by_model.setdefault(host.model_id, []).append(host)
+    labels = dict(CmdbResourceMapping.KEY_CHOICES)
+    groups = []
+    for model_id, hosts in hosts_by_model.items():
+        key, model, value_field, name_field = resolved[model_id]
+        fields = list(model.fields.filter(is_active=True)
+                      .order_by("order", "id"))
+        default_codes = model.default_fields or []
+        if default_codes:
+            by_code = {f.code: f for f in fields}
+            columns = [by_code[c] for c in default_codes if c in by_code]
+        else:
+            columns = fields
+        rows = []
+        for host in hosts:
+            values = {v.field_id: v.value for v in host.values.all()}
+            value = values.get(value_field.id)
+            label = values.get(name_field.id) if name_field else None
+            if label in (None, ""):
+                label = host.display_name
+            rows.append({
+                "id": host.id,
+                "value": "" if value in (None, "") else str(value),
+                "label": str(label),
+                "values": {f.code: format_field_value(f, values.get(f.id))
+                           for f in columns},
+            })
+        groups.append({
+            "resource": key,
+            "resource_label": labels.get(key, key),
+            "columns": [{"code": f.code, "name": f.name} for f in columns],
+            "rows": rows,
+        })
+    return groups

@@ -51,7 +51,7 @@ const DEFAULT_VARIABLES = JSON.stringify(
 );
 
 const VARIABLE_HELP =
-  "可用占位符：{{name}} 构建环境名称（同时作 Pod 模板名/标签）、{{image}} 构建镜像、{{version}} 版本、{{category}} 类型、{{cache_host_path}}/{{cache_mount_path}} 缓存目录（构建环境中配置，留空则该卷自动丢弃）；以及「高级配置 → 模板变量」里自定义的 key";
+  "可用占位符：{{region_code}} 构建区域编码（来自所属 Cloud 的构建区域）、{{runtime_code}} 构建环境编码（各语言构建版本标识，同时作 Pod 模板名）、{{region_name}} 构建区域名称、{{image}} 构建镜像、{{version}} 版本、{{category}} 类型、{{cache_host_path}}/{{cache_mount_path}} 缓存目录（构建环境中配置，留空则该卷自动丢弃）；以及「高级配置 → 模板变量」里自定义的 key。Jenkins 标签允许字母数字、中横线、下划线和点，不允许空格";
 
 /** 工作空间目录占位符（模板里直接写字面 {{ }} 会被 Vue 误判为插值） */
 const WS_PLACEHOLDER = "{{workspace_host_path}}";
@@ -123,7 +123,7 @@ function blankForm(): PodTemplateForm {
     name: "",
     categories: [],
     namespace: "jenkins",
-    labels: "{{name}}",
+    labels: "{{region_code}}_{{runtime_code}}",
     containers: [defaultContainer()],
     volumes: [defaultVolume()],
     usage: "EXCLUSIVE",

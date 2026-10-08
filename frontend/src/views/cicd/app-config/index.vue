@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { h, onMounted, reactive, ref } from "vue";
+import { h, computed, onMounted, reactive, ref } from "vue";
 import {
   NButton,
   NPopconfirm,
@@ -16,10 +16,12 @@ import {
   createAppConfig,
   deleteAppConfig,
   getAppConfigs,
-  getPipelineTemplates,
+  getAppTemplates,
+  getBuildRegions,
+  getBuildRuntimes,
   updateAppConfig,
   type AppConfig,
-  type PipelineTemplate
+  type AppTemplate
 } from "@/api/cicd";
 import AppConfigDetail from "./detail/index.vue";
 import CmdbResourceSelect from "../components/CmdbResourceSelect.vue";
@@ -38,6 +40,7 @@ interface AppConfigForm {
   build_region: string;
   build_version: string;
   template: number | null;
+  template_params: Record<string, any>;
   description: string;
 }
 
@@ -57,8 +60,10 @@ const keyword = ref("");
 const releaseTypeFilter = ref<string>("");
 const devStageFilter = ref<string>("");
 
-const templates = ref<PipelineTemplate[]>([]);
-const templateOptions = ref<Array<{ label: string; value: number }>>([]);
+const templates = ref<AppTemplate[]>([]);
+
+const regionOptions = ref<Array<{ label: string; value: string }>>([]);
+const runtimeOptions = ref<Array<{ label: string; value: string }>>([]);
 
 const dialog = ref(false);
 const editing = ref<AppConfig | null>(null);
@@ -76,8 +81,34 @@ const form = ref<AppConfigForm>({
   build_region: "",
   build_version: "",
   template: null,
+  template_params: {},
   description: ""
 });
+
+/** 当前开发语言可选的模板 */
+const templateOptions = computed(() =>
+  templates.value
+    .filter(t => t.dev_language === form.value.dev_language)
+    .map(t => ({ label: t.name, value: t.id }))
+);
+/** 切换开发语言：清空已选模板与参数 */
+function onLanguageChange() {
+  form.value.template = null;
+  form.value.template_params = {};
+}
+
+/** 切换模板：用模板参数定义的默认值初始化参数值 */
+function onTemplateChange(id: number | null) {
+  form.value.template = id;
+  const tpl = templates.value.find(t => t.id === id);
+  const params: Record<string, any> = {};
+  for (const v of tpl?.variables || []) {
+    if (v.name && v.default !== undefined && v.default !== "") {
+      params[v.name] = v.default;
+    }
+  }
+  form.value.template_params = params;
+}
 
 const rules: FormRules = {
   project: { required: true, message: "请选择项目", trigger: "change" },
@@ -130,14 +161,31 @@ async function load() {
 
 async function loadTemplates() {
   try {
-    const r = await getPipelineTemplates();
+    const r = await getAppTemplates();
     templates.value = r.data || [];
-    templateOptions.value = templates.value.map(x => ({
-      label: x.name,
-      value: x.id
-    }));
   } catch {
     message("加载应用模板失败", { type: "error" });
+  }
+}
+
+async function loadBuildMeta() {
+  try {
+    const r = await getBuildRegions({ page_size: 200, is_active: "true" });
+    regionOptions.value = (r.data?.list || []).map(x => ({
+      label: x.code && x.code !== x.name ? `${x.name}（${x.code}）` : x.name,
+      value: x.name
+    }));
+  } catch {
+    message("加载构建区域失败", { type: "error" });
+  }
+  try {
+    const r = await getBuildRuntimes({ page_size: 200, is_active: "true" });
+    runtimeOptions.value = (r.data?.list || []).map(x => ({
+      label: x.name,
+      value: x.name
+    }));
+  } catch {
+    message("加载构建环境失败", { type: "error" });
   }
 }
 
@@ -160,6 +208,7 @@ function openCreate() {
     build_region: "",
     build_version: "",
     template: null,
+    template_params: {},
     description: ""
   };
   dialog.value = true;
@@ -179,6 +228,7 @@ function openEdit(row: AppConfig) {
     build_region: row.build_region,
     build_version: row.build_version,
     template: row.template,
+    template_params: row.template_params || {},
     description: row.description
   };
   dialog.value = true;
@@ -205,6 +255,7 @@ async function save() {
         build_region: form.value.build_region,
         build_version: form.value.build_version,
         template: form.value.template,
+        template_params: form.value.template_params,
         description: form.value.description
       });
     } else {
@@ -220,6 +271,7 @@ async function save() {
         build_region: form.value.build_region,
         build_version: form.value.build_version,
         template: form.value.template,
+        template_params: form.value.template_params,
         description: form.value.description
       });
     }
@@ -269,18 +321,12 @@ const columns: DataTableColumns<AppConfig> = [
   {
     title: "配置名称",
     key: "name",
-    minWidth: 180,
+    width: 180,
+    ellipsis: { tooltip: true },
     render: row => row.name || "-"
   },
   { title: "项目", key: "project", width: 120 },
   { title: "系统", key: "system", width: 120 },
-  {
-    title: "Git 地址",
-    key: "git_url",
-    minWidth: 220,
-    ellipsis: { tooltip: true },
-    render: row => row.git_url || "-"
-  },
   {
     title: "开发语言",
     key: "dev_language",
@@ -333,6 +379,13 @@ const columns: DataTableColumns<AppConfig> = [
     key: "build_version",
     width: 110,
     render: row => row.build_version || "-"
+  },
+  {
+    title: "Git 地址",
+    key: "git_url",
+    minWidth: 220,
+    ellipsis: { tooltip: true },
+    render: row => row.git_url || "-"
   },
   {
     title: "应用模板",
@@ -431,6 +484,7 @@ const columns: DataTableColumns<AppConfig> = [
 onMounted(() => {
   load();
   loadTemplates();
+  loadBuildMeta();
 });
 </script>
 
@@ -521,6 +575,9 @@ onMounted(() => {
               resource-key="system"
               :disabled="!!editing"
               placeholder="选择 CMDB 系统"
+              parent-key="project"
+              :parent-value="form.project"
+              parent-placeholder="请先选择项目"
               @update:value="v => (form.system = (v as string) || '')"
             />
           </n-form-item-gi>
@@ -529,10 +586,11 @@ onMounted(() => {
           </n-form-item-gi>
           <n-form-item-gi label="应用模板">
             <n-select
-              v-model:value="form.template"
+              :value="form.template"
               clearable
               :options="templateOptions"
-              placeholder="选择应用模板"
+              placeholder="选择应用模板（按开发语言过滤）"
+              @update:value="onTemplateChange"
             />
           </n-form-item-gi>
           <n-form-item-gi label="Git 地址" path="git_url" :span="2">
@@ -557,7 +615,10 @@ onMounted(() => {
             </n-radio-group>
           </n-form-item-gi>
           <n-form-item-gi label="开发语言" :span="2">
-            <n-radio-group v-model:value="form.dev_language">
+            <n-radio-group
+              v-model:value="form.dev_language"
+              @update:value="onLanguageChange"
+            >
               <n-radio-button value="java">Java</n-radio-button>
               <n-radio-button value="node">Node</n-radio-button>
               <n-radio-button value="python">Python</n-radio-button>
@@ -574,12 +635,23 @@ onMounted(() => {
             </n-radio-group>
           </n-form-item-gi>
           <n-form-item-gi label="构建区域">
-            <n-input v-model:value="form.build_region" placeholder="选填" />
+            <n-select
+              :value="form.build_region || null"
+              clearable
+              filterable
+              :options="regionOptions"
+              placeholder="选择构建区域"
+              @update:value="v => (form.build_region = (v as string) || '')"
+            />
           </n-form-item-gi>
           <n-form-item-gi label="构建环境">
-            <n-input
-              v-model:value="form.build_version"
-              placeholder="如 jdk17 / node20"
+            <n-select
+              :value="form.build_version || null"
+              clearable
+              filterable
+              :options="runtimeOptions"
+              placeholder="选择构建环境"
+              @update:value="v => (form.build_version = (v as string) || '')"
             />
           </n-form-item-gi>
           <n-form-item-gi label="描述" :span="2">

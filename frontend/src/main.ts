@@ -46,4 +46,26 @@ getPlatformConfig(app).then(async config => {
   app.use(MotionPlugin).use(naive);
   // .use(useEcharts);
   app.mount("#app");
+
+  // 全局禁用浏览器拼写检查（输入框红色波浪线），动态插入的输入框同样生效
+  const disableSpellcheck = (root: ParentNode) => {
+    root.querySelectorAll("input, textarea").forEach(el => {
+      (el as HTMLInputElement | HTMLTextAreaElement).spellcheck = false;
+    });
+  };
+  disableSpellcheck(document.body);
+  new MutationObserver(records => {
+    for (const record of records) {
+      record.addedNodes.forEach(node => {
+        if (!(node instanceof HTMLElement)) return;
+        if (
+          node instanceof HTMLInputElement ||
+          node instanceof HTMLTextAreaElement
+        ) {
+          node.spellcheck = false;
+        }
+        disableSpellcheck(node);
+      });
+    }
+  }).observe(document.body, { childList: true, subtree: true });
 });

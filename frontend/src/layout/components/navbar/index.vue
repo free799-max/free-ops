@@ -80,17 +80,7 @@ function handleUserSelect(key: string) {
         @select="handleUserSelect"
       >
         <div class="user-trigger">
-          <n-avatar
-            round
-            :size="30"
-            :style="{
-              background: 'var(--primary)',
-              fontSize: '13px',
-              fontWeight: 700
-            }"
-          >
-            {{ avatarLetter }}
-          </n-avatar>
+          <span class="user-avatar">{{ avatarLetter }}</span>
           <span v-if="!isMobile" class="user-name">{{ username }}</span>
           <IconifyIconOffline :icon="ArrowDown" class="user-arrow" />
         </div>
@@ -173,6 +163,20 @@ function handleUserSelect(key: string) {
 
 .user-trigger:hover {
   background: var(--primary-light);
+}
+
+.user-avatar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--primary);
+  border-radius: 50%;
 }
 
 .user-name {

@@ -28,16 +28,54 @@ def _groovy_str(value) -> str:
     return "'" + str(value or "").replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def render_job_xml(template) -> str:
-    """对 job config.xml 模板做 {{ key }} 占位符替换，并归一化 XML 声明为 1.0。
+# config_xml 中的 {{ var }} 占位符（允许花括号内空白）
+_VARIABLE_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 
-    更新接口（/job/<name>/config.xml）会先做一次 XSLT 转换，JDK 的转换器
-    不接受 XML 1.1 声明（Jenkins 导出的 config.xml 恰是 1.1），必须改写。
+
+def normalize_variable_defs(variables) -> list:
+    """变量定义归一化为 [{name, label, default, required}]，丢弃无名项。"""
+    defs = []
+    for item in variables or []:
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        defs.append({
+            "name": name,
+            "label": str(item.get("label") or ""),
+            "default": str(item.get("default") or ""),
+            "required": bool(item.get("required")),
+        })
+    return defs
+
+
+def render_job_xml(template, values=None) -> str:
+    """渲染 job config.xml 模板并归一化 XML 声明为 1.0。
+
+    模板只维护变量定义（名称/说明/默认值/必填），取值在创建 Jenkins job
+    时才确定：默认值打底，values（创建时由应用配置传入）覆盖。校验：
+    config_xml 中的 {{var}} 必须已声明、必填变量必须有值、渲染后不得
+    残留 {{...}}。XML 1.1 声明需改写为 1.0——更新接口（/job/<name>/
+    config.xml）会先做一次 XSLT 转换，JDK 的转换器不接受 1.1。
     """
-    xml = template.config_xml
-    for key, value in (template.variables or {}).items():
-        xml = xml.replace("{{ " + str(key) + " }}", str(value))
-        xml = xml.replace("{{" + str(key) + "}}", str(value))
+    defs = normalize_variable_defs(template.variables)
+    merged = {d["name"]: d["default"] for d in defs}
+    merged.update({str(k): str(v) for k, v in (values or {}).items()})
+
+    used = set(_VARIABLE_RE.findall(template.config_xml))
+    undeclared = sorted(used - set(merged))
+    if undeclared:
+        raise JenkinsError(
+            "config.xml 中存在未声明的变量：" + ", ".join(undeclared))
+    missing = sorted(d["name"] for d in defs
+                     if d["required"] and not merged[d["name"]].strip())
+    if missing:
+        raise JenkinsError("必填变量未提供取值：" + ", ".join(missing))
+
+    xml = _VARIABLE_RE.sub(lambda m: merged[m.group(1)], template.config_xml)
+    leftover = sorted(set(_VARIABLE_RE.findall(xml)))
+    if leftover:
+        raise JenkinsError(
+            "变量取值中不允许包含占位符：" + ", ".join(leftover))
     return re.sub(r"^(<\?xml[^?]*version=['\"])1\.1(['\"])",
                   r"\g<1>1.0\g<2>", xml)
 
@@ -150,14 +188,17 @@ def render_pod_template(pod_template, runtime) -> dict:
     渲染后丢弃 hostPath 为空的卷（无缓存的构建环境自动不挂缓存卷），
     空字符串的可选字段不下发（Groovy 端按 null 跳过）。
     """
+    region = pod_template.cloud.build_region
     variables = dict(pod_template.variables or {})
     variables.update({
-        "name": runtime.name,
+        "runtime_code": runtime.name,
         "version": runtime.version,
         "category": runtime.category,
         "image": runtime.image,
         "cache_host_path": runtime.cache_host_path,
         "cache_mount_path": runtime.cache_mount_path,
+        "region_code": region.code if region else "",
+        "region_name": region.name if region else "",
     })
     config = _substitute(pod_template.config or {}, variables)
 

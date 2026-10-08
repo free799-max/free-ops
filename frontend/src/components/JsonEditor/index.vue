@@ -8,6 +8,7 @@ import { linter, lintGutter } from "@codemirror/lint";
 import { json, jsonParseLinter } from "@codemirror/lang-json";
 import { tags } from "@lezer/highlight";
 import { message } from "@/utils/message";
+import { copyText } from "@/utils/copy";
 import { IconifyIconOnline } from "@/components/ReIcon";
 
 defineOptions({ name: "JsonEditor" });
@@ -139,10 +140,10 @@ function compactDoc() {
 
 async function copyDoc() {
   if (!view) return;
-  try {
-    await navigator.clipboard.writeText(view.state.doc.toString());
+  const ok = await copyText(view.state.doc.toString());
+  if (ok) {
     message("已复制", { type: "success" });
-  } catch {
+  } else {
     message("复制失败", { type: "warning" });
   }
 }

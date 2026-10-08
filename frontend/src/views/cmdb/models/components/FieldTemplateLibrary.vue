@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { message } from "@/utils/message";
 import { IconifyIconOnline } from "@/components/ReIcon";
 import {
@@ -50,17 +50,14 @@ async function load() {
 function open() {
   show.value = true;
   keyword.value = "";
-  page.value = 1;
   load();
 }
 
 defineExpose({ open });
 
-// ---------------- 搜索与分页 ----------------
+// ---------------- 搜索 ----------------
 
 const keyword = ref("");
-const page = ref(1);
-const pageSize = 9;
 
 const filtered = computed(() => {
   const kw = keyword.value.trim().toLowerCase();
@@ -71,20 +68,6 @@ const filtered = computed(() => {
       t.name.toLowerCase().includes(kw) ||
       (t.description || "").toLowerCase().includes(kw)
   );
-});
-
-const paged = computed(() => {
-  const start = (page.value - 1) * pageSize;
-  return filtered.value.slice(start, start + pageSize);
-});
-
-watch(keyword, () => {
-  page.value = 1;
-});
-
-watch(filtered, list => {
-  const maxPage = Math.max(1, Math.ceil(list.length / pageSize));
-  if (page.value > maxPage) page.value = maxPage;
 });
 
 // ---------------- 模板编辑 ----------------
@@ -190,7 +173,7 @@ function templateMeta(t: FieldTemplate): string {
     v-model:show="show"
     preset="card"
     title="公共字段库"
-    style="width: 900px"
+    style="width: 1080px"
   >
     <div class="lib-toolbar">
       <n-input
@@ -214,8 +197,8 @@ function templateMeta(t: FieldTemplate): string {
     </div>
 
     <n-spin :show="loading">
-      <div v-if="paged.length" class="tpl-card-grid">
-        <div v-for="t in paged" :key="t.id" class="tpl-card">
+      <div v-if="filtered.length" class="tpl-card-grid">
+        <div v-for="t in filtered" :key="t.id" class="tpl-card">
           <div
             class="card-icon"
             :style="{
@@ -307,15 +290,6 @@ function templateMeta(t: FieldTemplate): string {
         class="lib-empty"
       />
     </n-spin>
-
-    <div v-if="filtered.length > pageSize" class="lib-pager">
-      <n-pagination
-        v-model:page="page"
-        :item-count="filtered.length"
-        :page-size="pageSize"
-        size="small"
-      />
-    </div>
 
     <n-modal
       v-model:show="editDialog"
@@ -409,10 +383,12 @@ function templateMeta(t: FieldTemplate): string {
 
 .tpl-card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  grid-template-columns: repeat(4, 1fr);
   gap: 12px;
+  max-height: 56vh;
   min-height: 260px;
   padding: 12px;
+  overflow-y: auto;
   background: var(--bg-page);
   border-radius: 12px;
 }
@@ -531,12 +507,6 @@ function templateMeta(t: FieldTemplate): string {
 
 .lib-empty {
   padding: 60px 0;
-}
-
-.lib-pager {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 14px;
 }
 
 .dialog-form {

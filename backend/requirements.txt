@@ -6,3 +6,4 @@ django-filter
 psycopg[binary]
 requests
 pyyaml
+jinja2

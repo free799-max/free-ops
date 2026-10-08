@@ -1,26 +1,20 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import type { FormInst, FormRules } from "naive-ui";
 import { message } from "@/utils/message";
 import {
   createJenkinsJobTemplate,
   deleteJenkinsJobTemplate,
   getJenkinsJobTemplates,
-  syncJenkinsJobTemplate,
   updateJenkinsJobTemplate,
-  type JenkinsJobTemplate
+  type JenkinsJobTemplate,
+  type JenkinsJobTemplateVariable
 } from "@/api/cicd";
-import SyncStatusTag from "./SyncStatusTag.vue";
-
-interface VariableRow {
-  key: string;
-  value: string;
-}
 
 interface JobTemplateForm {
   name: string;
   job_name: string;
-  variables: VariableRow[];
+  variables: JenkinsJobTemplateVariable[];
   config_xml: string;
   is_active: boolean;
   description: string;
@@ -42,7 +36,7 @@ const CONFIG_XML_PLACEHOLDER = `<?xml version="1.0" encoding="UTF-8"?>
   <publishers/>
   <buildWrappers/>
 </project>
-支持 {{变量名}} 占位符`;
+支持 {{变量名}} 占位符，占位符必须在上方「变量」中声明`;
 
 const blankForm: JobTemplateForm = {
   name: "",
@@ -57,7 +51,6 @@ const props = defineProps<{ instanceId: number }>();
 
 const rows = ref<JenkinsJobTemplate[]>([]);
 const loading = ref(false);
-const syncingId = ref<number | null>(null);
 
 const dialog = ref(false);
 const editing = ref<JenkinsJobTemplate | null>(null);
@@ -73,6 +66,19 @@ const rules: FormRules = {
     trigger: "blur"
   }
 };
+
+// config.xml 中引用了但未在变量里声明的占位符
+const undeclaredVars = computed(() => {
+  const used = new Set(
+    [...form.value.config_xml.matchAll(/\{\{\s*([A-Za-z_]\w*)\s*\}\}/g)].map(
+      m => m[1]
+    )
+  );
+  const declared = new Set(
+    form.value.variables.map(v => v.name.trim()).filter(Boolean)
+  );
+  return [...used].filter(n => !declared.has(n));
+});
 
 async function load() {
   loading.value = true;
@@ -101,10 +107,7 @@ function openEdit(row: JenkinsJobTemplate) {
   form.value = {
     name: row.name,
     job_name: row.job_name,
-    variables: Object.entries(row.variables || {}).map(([key, value]) => ({
-      key,
-      value
-    })),
+    variables: (row.variables || []).map(v => ({ ...v })),
     config_xml: row.config_xml,
     is_active: row.is_active,
     description: row.description
@@ -113,7 +116,12 @@ function openEdit(row: JenkinsJobTemplate) {
 }
 
 function addVariable() {
-  form.value.variables.push({ key: "", value: "" });
+  form.value.variables.push({
+    name: "",
+    label: "",
+    default: "",
+    required: false
+  });
 }
 
 function removeVariable(index: number) {
@@ -126,9 +134,18 @@ async function save() {
   } catch {
     return;
   }
-  const keys = form.value.variables.map(v => v.key.trim()).filter(k => k);
-  if (new Set(keys).size !== keys.length) {
+  const names = form.value.variables.map(v => v.name.trim()).filter(n => n);
+  if (new Set(names).size !== names.length) {
     message("变量名不能重复", { type: "warning" });
+    return;
+  }
+  if (undeclaredVars.value.length) {
+    message(
+      `config.xml 中引用了未声明的变量：${undeclaredVars.value.join(", ")}`,
+      {
+        type: "warning"
+      }
+    );
     return;
   }
   saving.value = true;
@@ -137,11 +154,14 @@ async function save() {
       instance: props.instanceId,
       name: form.value.name.trim(),
       job_name: form.value.job_name.trim(),
-      variables: Object.fromEntries(
-        form.value.variables
-          .filter(v => v.key.trim())
-          .map(v => [v.key.trim(), v.value])
-      ),
+      variables: form.value.variables
+        .filter(v => v.name.trim())
+        .map(v => ({
+          name: v.name.trim(),
+          label: v.label,
+          default: v.default,
+          required: v.required
+        })),
       config_xml: form.value.config_xml,
       is_active: form.value.is_active,
       description: form.value.description
@@ -158,19 +178,6 @@ async function save() {
     message(e?.message || "保存失败", { type: "error" });
   } finally {
     saving.value = false;
-  }
-}
-
-async function sync(row: JenkinsJobTemplate) {
-  syncingId.value = row.id;
-  try {
-    await syncJenkinsJobTemplate(row.id);
-    message("已同步到 Jenkins", { type: "success" });
-  } catch (e: any) {
-    message(e?.message || "同步失败", { type: "error" });
-  } finally {
-    syncingId.value = null;
-    load();
   }
 }
 
@@ -206,23 +213,12 @@ onMounted(load);
             <span class="row-name" :class="{ inactive: !row.is_active }">
               {{ row.name }}
             </span>
-            <span class="row-sub">Job: {{ row.job_name || row.name }}</span>
+            <span class="row-sub">
+              Job: {{ row.job_name || row.name }} ·
+              {{ (row.variables || []).length }} 个变量
+            </span>
           </div>
-          <SyncStatusTag
-            :status="row.sync_status"
-            :message="row.sync_message"
-            :synced-at="row.synced_at"
-          />
           <div class="row-actions">
-            <n-button
-              text
-              size="small"
-              type="primary"
-              :loading="syncingId === row.id"
-              @click="sync(row)"
-            >
-              同步
-            </n-button>
             <n-button text size="small" @click="openEdit(row)">编辑</n-button>
             <n-popconfirm @positive-click="remove(row)">
               <template #trigger>
@@ -274,35 +270,59 @@ onMounted(load);
         </n-grid>
 
         <div class="vars-header">
-          <span class="vars-title">变量</span>
+          <span class="vars-title">
+            变量（创建 Jenkins Job 时才取值，此处维护定义）
+          </span>
           <n-button text size="tiny" type="primary" @click="addVariable">
             + 添加变量
           </n-button>
         </div>
+        <div v-if="form.variables.length" class="var-row var-head">
+          <span class="var-name">变量名</span>
+          <span class="var-label">说明</span>
+          <span class="var-default">默认值</span>
+          <span class="var-required">必填</span>
+          <span class="var-action" />
+        </div>
         <div v-for="(v, i) in form.variables" :key="i" class="var-row">
           <n-input
-            v-model:value="v.key"
+            v-model:value="v.name"
             size="small"
-            placeholder="变量名"
-            class="var-key"
+            placeholder="git_url"
+            class="var-name"
           />
           <n-input
-            v-model:value="v.value"
+            v-model:value="v.label"
             size="small"
-            placeholder="变量值"
-            class="var-value"
+            placeholder="变量用途说明"
+            class="var-label"
+          />
+          <n-input
+            v-model:value="v.default"
+            size="small"
+            placeholder="创建时未提供则用此值"
+            class="var-default"
+          />
+          <n-switch
+            v-model:value="v.required"
+            size="small"
+            class="var-required"
           />
           <n-button
             quaternary
             circle
             size="tiny"
             type="error"
+            class="var-action"
             @click="removeVariable(i)"
           >
             <template #icon>
               <IconifyIconOnline icon="ri:delete-bin-6-line" />
             </template>
           </n-button>
+        </div>
+        <div v-if="undeclaredVars.length" class="var-warn">
+          config.xml 中引用了未声明的变量：{{ undeclaredVars.join(", ") }}
         </div>
 
         <n-form-item
@@ -428,12 +448,36 @@ onMounted(load);
   margin-top: 8px;
 }
 
-.var-key {
-  width: 200px;
+.var-row.var-head {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
-.var-value {
+.var-name {
+  width: 140px;
+}
+
+.var-label {
   flex: 1;
+}
+
+.var-default {
+  width: 160px;
+}
+
+.var-required {
+  flex-shrink: 0;
+}
+
+.var-action {
+  width: 24px;
+}
+
+.var-warn {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--warning-color, #f0a020);
 }
 
 .xml-item {

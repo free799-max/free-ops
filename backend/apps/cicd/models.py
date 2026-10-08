@@ -37,7 +37,7 @@ class Pipeline(models.Model):
 
 
 class PipelineTemplate(models.Model):
-    """应用模板：可复用的流水线编排模板，可一键生成流水线。"""
+    """流水线模板：可复用的流水线编排模板，可一键生成流水线。"""
 
     name = models.CharField("模板名称", max_length=128)
     category = models.CharField("分类", max_length=64, blank=True, default="")
@@ -84,8 +84,12 @@ class AppConfig(models.Model):
     build_version = models.CharField("构建环境", max_length=64, blank=True,
                                      default="")
     template = models.ForeignKey(
-        PipelineTemplate, null=True, blank=True, on_delete=models.SET_NULL,
+        "AppTemplate", null=True, blank=True, on_delete=models.SET_NULL,
         related_name="app_configs", verbose_name="应用模板",
+    )
+    template_params = models.JSONField(
+        "模板参数值", default=dict, blank=True,
+        help_text="绑定应用模板时填写的参数值 {NAME: value}，渲染时注入",
     )
     description = models.CharField("描述", max_length=255, blank=True,
                                    default="")
@@ -118,27 +122,30 @@ class AppDeployConfig(models.Model):
         help_text='目标主机列表，元素形如 {"resource": "vm"|"physical_machine"|'
                   '"cloud_vm", "value": "CMDB 实例标识值"}',
     )
-    build_command = models.CharField("打包命令", max_length=512, blank=True,
-                                     default="")
+    build_command = models.TextField(
+        "构建命令", blank=True, default="",
+        help_text="可以是一条命令，也可以是多行 Shell 脚本")
     packet_path = models.CharField("部署包路径", max_length=512, blank=True,
                                    default="")
     release_path = models.CharField("程序路径", max_length=512, blank=True,
                                     default="")
     restart_command = models.CharField("重启命令", max_length=512, blank=True,
                                        default="")
+    MANAGE_TYPE_CHOICES = [("systemd", "systemd"), ("supervisor", "supervisor")]
+    manage_type = models.CharField(
+        "管理方式", max_length=16, choices=MANAGE_TYPE_CHOICES,
+        default="systemd", help_text="进程管理方式：systemd / supervisor")
+    manage_config = models.TextField(
+        "配置文件", blank=True, default="",
+        help_text="systemd unit 或 supervisor 配置文件内容；发布时写入 "
+                  "/etc/systemd/system/ 或 /etc/supervisor/conf.d/")
     # kube 型
     image_registry = models.CharField("镜像仓库", max_length=255, blank=True,
                                       default="")
     base_image = models.CharField("基础镜像", max_length=255, blank=True,
                                   default="")
-    mirror_name = models.CharField("镜像名称", max_length=255, blank=True,
-                                   default="")
-    entrypoint = models.CharField("启动命令", max_length=512, blank=True,
-                                  default="")
     kube_cluster = models.CharField("K8s 集群", max_length=128, blank=True,
                                     default="")
-    kube_namespace = models.CharField("命名空间", max_length=128, blank=True,
-                                      default="")
     replicas = models.PositiveSmallIntegerField("副本数", default=1)
     ports = models.JSONField("端口", default=list,
                              help_text="端口列表，如 [8080, 9090]")
@@ -150,7 +157,6 @@ class AppDeployConfig(models.Model):
     service_yaml = models.JSONField("Service 配置", default=dict)
     ingress = models.JSONField("Ingress 配置", default=dict)
     # 通用脚本
-    build_script = models.TextField("构建脚本", blank=True, default="")
     dockerfile = models.TextField("Dockerfile", blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -188,6 +194,88 @@ class AppEnvVar(models.Model):
 
     def __str__(self):
         return f"{self.app.name} {self.origin}/{self.env} {self.env_key}"
+
+
+class AppTemplate(models.Model):
+    """应用模板：按开发语言预置 服务器/容器 两套构建发布配置。
+
+    配置文本支持 ${VAR} 占位符与 Jinja 语法（{{ VAR }}、{% if %}、
+    {% include "片段" %}，见 AppTemplateSnippet），对象类配置键还可
+    通过 <key>_enabled 开关条件生成；应用配置绑定模板后按参数渲染出
+    真实的 AppDeployConfig。
+    """
+
+    LANGUAGE_CHOICES = AppConfig.DEV_LANGUAGE_CHOICES
+
+    name = models.CharField("模板名称", max_length=128)
+    dev_language = models.CharField("开发语言", max_length=16,
+                                    choices=LANGUAGE_CHOICES)
+    description = models.CharField("描述", max_length=255, blank=True,
+                                   default="")
+    variables = models.JSONField(
+        "参数定义", default=list,
+        help_text="模板参数列表，元素形如 {name, label, type, default, "
+                  "required, choices?, description?}；type 为 "
+                  "string/text/number/bool/choice",
+    )
+    server_config = models.JSONField(
+        "服务器发布配置", default=dict,
+        help_text="键对齐 AppDeployConfig：build_command/packet_path/"
+                  "release_path/restart_command/manage_type/manage_config",
+    )
+    kube_config = models.JSONField(
+        "容器发布配置", default=dict,
+        help_text="键对齐 AppDeployConfig：image_registry/base_image/"
+                  "kube_cluster/"
+                  "replicas/ports/container/deployment/service_yaml/ingress/"
+                  "build_command/dockerfile",
+    )
+    is_builtin = models.BooleanField("内置", default=False)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="app_templates",
+        verbose_name="创建人",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+
+    def __str__(self):
+        return f"{self.name}({self.dev_language})"
+
+
+class AppTemplateSnippet(models.Model):
+    """模板片段：可复用的 Jinja 片段，对应 Helm _helpers.tpl 的复用思想。
+
+    应用模板配置文本中用 {% include "片段名" %} 引用，渲染时共享上下文
+    变量；片段内容里也可再 include 其它片段（禁止循环引用）。
+    """
+
+    name = models.CharField("片段名称", max_length=64, unique=True,
+                            help_text="字母/下划线开头，可含数字、中划线")
+    description = models.CharField("描述", max_length=255, blank=True,
+                                   default="")
+    body = models.TextField(
+        "片段内容",
+        help_text="Jinja 模板文本，可引用渲染上下文变量（{{ VAR }}/"
+                  "${VAR}），也可 {% include %} 其它片段",
+    )
+    is_builtin = models.BooleanField("内置", default=False)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="app_template_snippets",
+        verbose_name="创建人",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self):
+        return self.name
 
 
 class BuildRegion(models.Model):
@@ -283,6 +371,10 @@ class JenkinsCloud(JenkinsSyncMixin):
         verbose_name="Jenkins 实例",
     )
     name = models.CharField("Cloud 名称", max_length=128)
+    build_region = models.ForeignKey(
+        BuildRegion, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="jenkins_clouds", verbose_name="构建区域",
+    )
     server_url = models.CharField("K8s API 地址", max_length=512)
     namespace = models.CharField("命名空间", max_length=128,
                                  default="jenkins")
@@ -515,6 +607,34 @@ class BuildRuntime(models.Model):
         return self.name
 
 
+class BuildBaseImage(models.Model):
+    """基础镜像：应用打包（Dockerfile FROM）使用的运行基础镜像。"""
+
+    CATEGORY_CHOICES = BuildRuntime.CATEGORY_CHOICES
+
+    name = models.CharField("名称", max_length=128, unique=True)
+    category = models.CharField("类型", max_length=16,
+                                choices=CATEGORY_CHOICES)
+    image = models.CharField("镜像地址", max_length=255, unique=True,
+                             help_text="完整镜像地址，如 openjdk:17-jre-slim")
+    description = models.CharField("描述", max_length=255, blank=True,
+                                   default="")
+    is_active = models.BooleanField("启用", default=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="build_base_images",
+        verbose_name="创建人",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["category", "name"]
+
+    def __str__(self):
+        return self.name
+
+
 class GitConfig(models.Model):
     """Git 服务接入：服务地址 + 凭据 + Webhook 回调配置，全表至多一个默认。"""
 
@@ -574,6 +694,10 @@ class CmdbResourceMapping(models.Model):
     CMDB 模型是动态配置的，CI/CD 通过本表确定「项目/系统/区域…」等
     资源对应哪个 CMDB 模型、取哪个字段作为标识值；未配置时调用方
     回退为「模型编码 == key」的模型。
+
+    资源类型按 KEY_GROUPS 分组展示（业务/容器发布/服务器发布）；
+    label 可自定义中文显示名（留空用 KEY_CHOICES 默认名）；
+    name_field 为展示/识别用名称字段，value_field 为存库标识字段。
     """
 
     KEY_CHOICES = [
@@ -587,8 +711,26 @@ class CmdbResourceMapping(models.Model):
         ("cloud_vm", "云主机"),
     ]
 
+    KEY_GROUPS = [
+        ("business", "业务", ["project", "system", "region"]),
+        ("container", "容器发布", ["image_registry", "k8s_cluster"]),
+        ("server", "服务器发布", ["vm", "physical_machine", "cloud_vm"]),
+    ]
+
+    @classmethod
+    def group_of(cls, key):
+        """资源类型所属分组，返回 (group_code, group_label)。"""
+        for group_code, group_label, keys in cls.KEY_GROUPS:
+            if key in keys:
+                return group_code, group_label
+        return "", ""
+
     key = models.CharField("资源类型", max_length=32, choices=KEY_CHOICES,
                            unique=True)
+    label = models.CharField(
+        "显示名", max_length=32, blank=True, default="",
+        help_text="自定义中文显示名；留空使用默认名称",
+    )
     model = models.ForeignKey(
         "cmdb.AssetModel", null=True, blank=True, on_delete=models.SET_NULL,
         related_name="+", verbose_name="CMDB 模型",
@@ -598,6 +740,11 @@ class CmdbResourceMapping(models.Model):
         "cmdb.ModelField", null=True, blank=True, on_delete=models.SET_NULL,
         related_name="+", verbose_name="标识字段",
         help_text="存库取值所用字段；留空取模型的唯一字段，其次展示字段",
+    )
+    name_field = models.ForeignKey(
+        "cmdb.ModelField", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="+", verbose_name="名称字段",
+        help_text="展示/识别所用字段；留空取模型展示字段",
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

@@ -10,7 +10,6 @@ import { useEventListener } from "@vueuse/core";
 import type { FormInst } from "naive-ui";
 import { useUserStoreHook } from "@/store/modules/user";
 import { initRouter, getTopMenu } from "@/router/utils";
-import { avatar } from "./utils/static";
 
 defineOptions({
   name: "Login"
@@ -96,7 +95,7 @@ const inputThemeOverrides = {
     <div class="login-card">
       <div class="login-card-header">
         <div class="login-icon-wrap">
-          <avatar class="avatar" />
+          <img src="/favicon.png" class="avatar" alt="free-ops" />
         </div>
         <Motion>
           <h2>{{ title }}</h2>
@@ -288,7 +287,7 @@ const inputThemeOverrides = {
 .avatar {
   width: 32px;
   height: 32px;
-  color: var(--primary);
+  border-radius: 8px;
 }
 
 .login-card-header h2 {

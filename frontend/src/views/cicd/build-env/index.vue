@@ -2,6 +2,7 @@
 import { ref } from "vue";
 import RuntimePanel from "./components/RuntimePanel.vue";
 import RegionPanel from "./components/RegionPanel.vue";
+import BaseImagePanel from "./components/BaseImagePanel.vue";
 
 defineOptions({ name: "CicdBuildEnv" });
 
@@ -29,6 +30,12 @@ function onTabChange(name: string) {
       </n-tab-pane>
       <n-tab-pane name="runtime" tab="构建环境">
         <RuntimePanel v-if="activated.runtime" v-show="tab === 'runtime'" />
+      </n-tab-pane>
+      <n-tab-pane name="base-image" tab="基础镜像">
+        <BaseImagePanel
+          v-if="activated['base-image']"
+          v-show="tab === 'base-image'"
+        />
       </n-tab-pane>
     </n-tabs>
   </div>

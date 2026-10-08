@@ -5,6 +5,9 @@ from .views import (
     AppConfigViewSet,
     AppDeployConfigViewSet,
     AppEnvVarViewSet,
+    AppTemplateSnippetViewSet,
+    AppTemplateViewSet,
+    BuildBaseImageViewSet,
     BuildNodeViewSet,
     BuildRegionViewSet,
     BuildRuntimeViewSet,
@@ -22,6 +25,9 @@ from .views import (
 router = DefaultRouter()
 router.register("pipelines", PipelineViewSet, basename="pipeline")
 router.register("templates", PipelineTemplateViewSet, basename="pipeline-template")
+router.register("app-templates", AppTemplateViewSet, basename="app-template")
+router.register("app-template-snippets", AppTemplateSnippetViewSet,
+                basename="app-template-snippet")
 router.register("app-configs", AppConfigViewSet, basename="app-config")
 router.register("deploy-configs", AppDeployConfigViewSet,
                 basename="app-deploy-config")
@@ -41,6 +47,8 @@ router.register("git-configs", GitConfigViewSet, basename="git-config")
 router.register("build-nodes", BuildNodeViewSet, basename="build-node")
 router.register("build-runtimes", BuildRuntimeViewSet,
                 basename="build-runtime")
+router.register("base-images", BuildBaseImageViewSet,
+                basename="build-base-image")
 router.register("resource-mappings", CmdbResourceMappingViewSet,
                 basename="resource-mapping")
 

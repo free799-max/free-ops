@@ -628,6 +628,7 @@ onMounted(loadBase);
 <style scoped>
 .perm-page {
   display: flex;
+  flex-direction: row;
   gap: 0;
   /* 60px 导航栏 + 内容区上下 padding，与其他页面一致底部留白 */
   height: calc(100vh - 60px - 28px);

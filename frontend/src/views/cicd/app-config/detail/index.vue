@@ -2,20 +2,18 @@
 import { computed, ref } from "vue";
 import { message } from "@/utils/message";
 import {
-  createDeployConfig,
   deleteDeployConfig,
   getAppConfigDetail,
+  getResourceOptions,
   type AppConfigDetail as AppConfigDetailType,
   type AppDeployConfig,
   type AppEnvVar
 } from "@/api/cicd";
-import DeployConfigForm from "./DeployConfigForm.vue";
-import EnvVarPanel from "./EnvVarPanel.vue";
-import CmdbResourceSelect from "../../components/CmdbResourceSelect.vue";
+import DeployConfigView from "./DeployConfigView.vue";
+import DeployConfigModal from "./DeployConfigModal.vue";
+import ApplyTemplateModal from "./ApplyTemplateModal.vue";
 
 defineOptions({ name: "AppConfigDetail" });
-
-const ADD_TAB = "__add__";
 
 const LANGUAGE_LABELS: Record<string, string> = {
   java: "Java",
@@ -32,16 +30,63 @@ const GRAY_TYPE_LABELS: Record<string, string> = {
   rolling: "滚动"
 };
 
+const ENV_LABELS: Record<string, string> = {
+  dev: "开发",
+  test: "测试",
+  staging: "预发",
+  prod: "生产"
+};
+
+function envLabel(env: string) {
+  return ENV_LABELS[env] || env;
+}
+
+// CMDB 资源标识值 → 中文名（部署区域 / 项目 / 系统）
+const regionLabels = ref<Record<string, string>>({});
+const projectLabels = ref<Record<string, string>>({});
+const systemLabels = ref<Record<string, string>>({});
+
+function pickLabel(map: Record<string, string>, value: string, fallback = "") {
+  return map[value] || value || fallback;
+}
+
+function originLabel(origin: string) {
+  return pickLabel(regionLabels.value, origin);
+}
+
+async function loadResourceLabels() {
+  const jobs: Array<[string, typeof regionLabels]> = [
+    ["region", regionLabels],
+    ["project", projectLabels],
+    ["system", systemLabels]
+  ];
+  await Promise.all(
+    jobs.map(async ([key, target]) => {
+      try {
+        const r = await getResourceOptions(key);
+        const map: Record<string, string> = {};
+        for (const o of r.data || []) {
+          map[o.value] = o.label && o.label !== o.value ? o.label : o.value;
+        }
+        target.value = map;
+      } catch {
+        // 映射未配置时按原值显示
+      }
+    })
+  );
+}
+
 const show = ref(false);
 const loading = ref(false);
 const appId = ref<number | null>(null);
 const detail = ref<AppConfigDetailType | null>(null);
-const activeTab = ref<string>(ADD_TAB);
-
-const addForm = ref({ origin: "", env: "" });
-const adding = ref(false);
+const activeTab = ref<string>("");
 
 const deployConfigs = computed(() => detail.value?.deploy_configs || []);
+
+const activeConfig = computed(
+  () => deployConfigs.value.find(dc => tabName(dc) === activeTab.value) || null
+);
 
 function tabName(dc: AppDeployConfig) {
   return `${dc.origin}/${dc.env}`;
@@ -61,7 +106,7 @@ async function load(keepTab = true) {
     detail.value = r.data || null;
     const names = (detail.value?.deploy_configs || []).map(tabName);
     if (!keepTab || !names.includes(activeTab.value)) {
-      activeTab.value = names[0] || ADD_TAB;
+      activeTab.value = names[0] || "";
     }
   } catch (e: any) {
     message(e?.message || "加载配置详情失败", { type: "error" });
@@ -73,41 +118,46 @@ async function load(keepTab = true) {
 function open(id: number) {
   appId.value = id;
   detail.value = null;
-  activeTab.value = ADD_TAB;
-  addForm.value = { origin: "", env: "" };
+  activeTab.value = "";
   show.value = true;
+  loadResourceLabels();
   load(false);
 }
 
 defineExpose({ open });
 
-async function addDeployConfig() {
-  if (!appId.value) return;
-  const origin = addForm.value.origin.trim();
-  const env = addForm.value.env.trim();
-  if (!origin || !env) {
-    message("请填写部署区域和环境", { type: "warning" });
-    return;
-  }
-  adding.value = true;
-  try {
-    const r = await createDeployConfig({ app: appId.value, origin, env });
-    message("已创建环境配置", { type: "success" });
-    addForm.value = { origin: "", env: "" };
-    await load();
-    if (r.data) activeTab.value = tabName(r.data);
-  } catch (e: any) {
-    message(e?.message || "创建失败", { type: "error" });
-  } finally {
-    adding.value = false;
-  }
+// ---------------- 新建 / 编辑发布配置 ----------------
+
+const modalRef = ref<InstanceType<typeof DeployConfigModal>>();
+
+function openCreate() {
+  modalRef.value?.openCreate();
 }
 
-async function removeDeployConfig(dc: AppDeployConfig) {
+function openEdit() {
+  if (activeConfig.value) modalRef.value?.openEdit(activeConfig.value);
+}
+
+async function onSaved() {
+  await load();
+}
+
+// ---------------- 从模板创建 / 渲染、删除 ----------------
+
+const applyModalRef = ref<InstanceType<typeof ApplyTemplateModal>>();
+
+function openApplyTemplate() {
+  const dc = activeConfig.value;
+  applyModalRef.value?.open(dc?.origin || "", dc?.env || "");
+}
+
+async function removeActive() {
+  const dc = activeConfig.value;
+  if (!dc) return;
   try {
     await deleteDeployConfig(dc.id);
     message("已删除", { type: "success" });
-    activeTab.value = ADD_TAB;
+    activeTab.value = "";
     load(false);
   } catch (e: any) {
     message(e?.message || "删除失败", { type: "error" });
@@ -120,129 +170,184 @@ function formatTime(v: string) {
 </script>
 
 <template>
-  <n-drawer v-model:show="show" width="80%">
-    <n-drawer-content title="配置详情" closable>
-      <n-spin :show="loading">
-        <template v-if="detail">
-          <n-descriptions
-            bordered
-            size="small"
-            label-placement="left"
-            :column="3"
-          >
-            <n-descriptions-item label="配置名称">
-              {{ detail.name }}
-            </n-descriptions-item>
-            <n-descriptions-item label="项目">
-              {{ detail.project }}
-            </n-descriptions-item>
-            <n-descriptions-item label="系统">
-              {{ detail.system }}
-            </n-descriptions-item>
-            <n-descriptions-item label="Git 地址" :span="2">
-              {{ detail.git_url }}
-            </n-descriptions-item>
-            <n-descriptions-item label="开发语言">
-              {{ LANGUAGE_LABELS[detail.dev_language] || detail.dev_language }}
-            </n-descriptions-item>
-            <n-descriptions-item label="部署类型">
-              {{ detail.release_type === "kube" ? "容器" : "服务器" }}
-            </n-descriptions-item>
-            <n-descriptions-item label="研发阶段">
-              {{ detail.dev_stage === "PROD" ? "生产" : "测试" }}
-            </n-descriptions-item>
-            <n-descriptions-item label="构建环境">
-              {{ detail.build_version || "-" }}
-            </n-descriptions-item>
-            <n-descriptions-item label="应用模板">
-              {{ detail.template_name || "-" }}
-            </n-descriptions-item>
-            <n-descriptions-item label="灰度类型">
-              {{ GRAY_TYPE_LABELS[detail.gray_type] || detail.gray_type }}
-            </n-descriptions-item>
-            <n-descriptions-item label="创建人">
-              {{ detail.created_by_name || "-" }}
-            </n-descriptions-item>
-            <n-descriptions-item label="更新时间">
-              {{ formatTime(detail.updated_at) }}
-            </n-descriptions-item>
-          </n-descriptions>
+  <n-modal
+    v-model:show="show"
+    preset="card"
+    title="配置详情"
+    :bordered="false"
+    style="width: 1100px; max-width: 94vw"
+    :segmented="{ content: true }"
+  >
+    <n-spin :show="loading">
+      <template v-if="detail">
+        <n-descriptions
+          bordered
+          size="small"
+          label-placement="left"
+          :column="3"
+        >
+          <n-descriptions-item label="配置名称">
+            {{ detail.name }}
+          </n-descriptions-item>
+          <n-descriptions-item label="项目">
+            {{ pickLabel(projectLabels, detail.project) }}
+          </n-descriptions-item>
+          <n-descriptions-item label="系统">
+            {{ pickLabel(systemLabels, detail.system) }}
+          </n-descriptions-item>
+          <n-descriptions-item label="Git 地址" :span="2">
+            {{ detail.git_url }}
+          </n-descriptions-item>
+          <n-descriptions-item label="开发语言">
+            {{ LANGUAGE_LABELS[detail.dev_language] || detail.dev_language }}
+          </n-descriptions-item>
+          <n-descriptions-item label="部署类型">
+            {{ detail.release_type === "kube" ? "容器" : "服务器" }}
+          </n-descriptions-item>
+          <n-descriptions-item label="研发阶段">
+            {{ detail.dev_stage === "PROD" ? "生产" : "测试" }}
+          </n-descriptions-item>
+          <n-descriptions-item label="构建环境">
+            {{ detail.build_version || "-" }}
+          </n-descriptions-item>
+          <n-descriptions-item label="应用模板">
+            {{ detail.template_name || "-" }}
+          </n-descriptions-item>
+          <n-descriptions-item label="灰度类型">
+            {{ GRAY_TYPE_LABELS[detail.gray_type] || detail.gray_type }}
+          </n-descriptions-item>
+          <n-descriptions-item label="创建人">
+            {{ detail.created_by_name || "-" }}
+          </n-descriptions-item>
+          <n-descriptions-item label="更新时间">
+            {{ formatTime(detail.updated_at) }}
+          </n-descriptions-item>
+        </n-descriptions>
 
-          <n-tabs
-            v-model:value="activeTab"
-            type="card"
-            style="margin-top: 16px"
+        <div class="section-header">
+          <span class="section-title">发布配置</span>
+        </div>
+
+        <div v-if="!deployConfigs.length" class="empty-create">
+          <n-button type="primary" size="small" @click="openCreate">
+            新建发布配置
+          </n-button>
+          <n-button
+            v-if="detail.template"
+            size="small"
+            @click="openApplyTemplate"
           >
-            <n-tab-pane
-              v-for="dc in deployConfigs"
-              :key="dc.id"
-              :name="tabName(dc)"
-              :tab="`${dc.origin} / ${dc.env}`"
-            >
-              <div class="env-header">
-                <n-popconfirm @positive-click="removeDeployConfig(dc)">
-                  <template #trigger>
-                    <n-button size="small" type="error" secondary>
-                      删除该环境配置
-                    </n-button>
-                  </template>
-                  确认删除环境配置「{{ dc.origin }} / {{ dc.env }}」？
-                </n-popconfirm>
-              </div>
-              <DeployConfigForm
-                :app-config="detail"
-                :deploy-config="dc"
-                @saved="load()"
-              />
-              <EnvVarPanel
-                :app-id="detail.id"
-                :origin="dc.origin"
-                :env="dc.env"
-                :env-vars="envVarsOf(dc)"
-                @refresh="load()"
-              />
-            </n-tab-pane>
-            <n-tab-pane :name="ADD_TAB" tab="+ 新增环境配置">
-              <div class="add-env">
-                <CmdbResourceSelect
-                  :value="addForm.origin"
-                  resource-key="region"
-                  placeholder="部署区域（取自 CMDB）"
-                  style="width: 220px"
-                  @update:value="v => (addForm.origin = (v as string) || '')"
-                />
-                <n-input
-                  v-model:value="addForm.env"
-                  placeholder="环境，如 test / prod"
-                  style="width: 200px"
-                />
-                <n-button
-                  type="primary"
-                  size="small"
-                  :loading="adding"
-                  @click="addDeployConfig"
-                >
-                  创建
-                </n-button>
-              </div>
-            </n-tab-pane>
-          </n-tabs>
-        </template>
-      </n-spin>
-    </n-drawer-content>
-  </n-drawer>
+            从模板创建
+          </n-button>
+        </div>
+
+        <n-tabs
+          v-else
+          v-model:value="activeTab"
+          type="card"
+          animated
+          class="env-tabs"
+        >
+          <template #suffix>
+            <n-space :size="8" style="margin-right: 4px">
+              <n-button size="small" type="primary" secondary @click="load()">
+                刷新
+              </n-button>
+              <n-button
+                size="small"
+                type="primary"
+                secondary
+                @click="openCreate"
+              >
+                新建
+              </n-button>
+              <n-button size="small" type="primary" secondary @click="openEdit">
+                编辑
+              </n-button>
+              <n-button
+                v-if="detail.template"
+                size="small"
+                type="primary"
+                secondary
+                @click="openApplyTemplate"
+              >
+                从模板渲染
+              </n-button>
+              <n-popconfirm @positive-click="removeActive">
+                <template #trigger>
+                  <n-button size="small" type="error" secondary>删除</n-button>
+                </template>
+                确认删除发布配置「{{
+                  activeConfig
+                    ? `${originLabel(activeConfig.origin)} / ${envLabel(activeConfig.env)}`
+                    : ""
+                }}」？
+              </n-popconfirm>
+            </n-space>
+          </template>
+          <n-tab-pane
+            v-for="dc in deployConfigs"
+            :key="dc.id"
+            :name="tabName(dc)"
+            :tab="`${originLabel(dc.origin)} / ${envLabel(dc.env)}`"
+          >
+            <DeployConfigView
+              :app-config="detail"
+              :deploy-config="dc"
+              :env-vars="envVarsOf(dc)"
+              @refresh="load()"
+            />
+          </n-tab-pane>
+        </n-tabs>
+      </template>
+    </n-spin>
+
+    <DeployConfigModal
+      v-if="detail"
+      ref="modalRef"
+      :app-config="detail"
+      @saved="onSaved"
+    />
+    <ApplyTemplateModal
+      v-if="detail"
+      ref="applyModalRef"
+      :app-config="detail"
+      @saved="onSaved"
+    />
+  </n-modal>
 </template>
 
 <style scoped>
-.env-header {
+.section-header {
   display: flex;
-  justify-content: flex-end;
-  margin-bottom: 12px;
+  align-items: center;
+  justify-content: space-between;
+  margin: 20px 0 12px;
 }
 
-.add-env {
+.section-title {
+  position: relative;
+  padding-left: 10px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.section-title::before {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 4px;
+  height: 14px;
+  content: "";
+  border-radius: 2px;
+  background: var(--primary-color, #18a058);
+  transform: translateY(-50%);
+}
+
+.empty-create {
   display: flex;
   gap: 12px;
-  align-items: center;
+  justify-content: center;
+  padding: 32px 0;
 }
 </style>

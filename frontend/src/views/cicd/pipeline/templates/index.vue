@@ -153,9 +153,9 @@ const columns: DataTableColumns<PipelineTemplate> = [
 <template>
   <div class="page pipeline-templates">
     <div class="list-header">
-      <h2>应用模板</h2>
+      <h2>流水线模板</h2>
       <span class="header-tip">
-        在「流水线配置」设计器中可将编排好的流水线存为模板
+        在「流水线」设计器中可将编排好的流水线存为模板
       </span>
     </div>
     <n-data-table

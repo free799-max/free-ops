@@ -4,6 +4,9 @@ from .models import (
     AppConfig,
     AppDeployConfig,
     AppEnvVar,
+    AppTemplate,
+    AppTemplateSnippet,
+    BuildBaseImage,
     BuildNode,
     BuildRegion,
     BuildRuntime,
@@ -51,6 +54,69 @@ class PipelineTemplateSerializer(serializers.ModelSerializer):
         read_only_fields = ["is_builtin"]
 
 
+class AppTemplateSerializer(serializers.ModelSerializer):
+    created_by_name = serializers.CharField(
+        source="created_by.username", read_only=True, default=None
+    )
+
+    class Meta:
+        model = AppTemplate
+        fields = [
+            "id", "name", "dev_language", "description", "variables",
+            "server_config", "kube_config", "is_builtin",
+            "created_by", "created_by_name", "created_at", "updated_at",
+        ]
+        read_only_fields = ["is_builtin", "created_by"]
+
+    def validate_variables(self, value):
+        from .services import validate_variables
+
+        errors = validate_variables(value)
+        if errors:
+            raise serializers.ValidationError(errors)
+        return value
+
+    def validate_server_config(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("server_config 应为对象")
+        return value
+
+    def validate_kube_config(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("kube_config 应为对象")
+        return value
+
+
+class AppTemplateSnippetSerializer(serializers.ModelSerializer):
+    created_by_name = serializers.CharField(
+        source="created_by.username", read_only=True, default=None
+    )
+
+    class Meta:
+        model = AppTemplateSnippet
+        fields = [
+            "id", "name", "description", "body", "is_builtin",
+            "created_by", "created_by_name", "created_at", "updated_at",
+        ]
+        read_only_fields = ["is_builtin", "created_by"]
+
+    def validate_name(self, value):
+        import re
+
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", value or ""):
+            raise serializers.ValidationError(
+                "片段名称须为字母/下划线开头，可含数字、中划线")
+        return value
+
+    def validate_body(self, value):
+        from .services import validate_jinja_source
+
+        error = validate_jinja_source(value)
+        if error:
+            raise serializers.ValidationError(error)
+        return value
+
+
 class AppConfigSerializer(serializers.ModelSerializer):
     template_name = serializers.CharField(
         source="template.name", read_only=True, default=None
@@ -65,7 +131,7 @@ class AppConfigSerializer(serializers.ModelSerializer):
             "id", "name", "project", "system", "git_url", "release_type",
             "dev_language", "dev_stage", "gray_type", "is_offline",
             "build_region", "build_version", "template", "template_name",
-            "description", "created_by", "created_by_name",
+            "template_params", "description", "created_by", "created_by_name",
             "created_at", "updated_at",
         ]
         read_only_fields = ["created_by"]
@@ -77,18 +143,39 @@ class AppConfigSerializer(serializers.ModelSerializer):
                 "Git 仓库地址应以 http(s):// 开头并以 .git 结尾")
         return value
 
+    def validate(self, attrs):
+        template = attrs.get("template", getattr(self.instance, "template", None))
+        dev_language = attrs.get(
+            "dev_language", getattr(self.instance, "dev_language", None))
+        if template and dev_language and template.dev_language != dev_language:
+            raise serializers.ValidationError(
+                {"template": f"模板「{template.name}」适用语言为 "
+                             f"{template.dev_language}，与开发语言不一致"})
+        return attrs
+
 
 class AppDeployConfigSerializer(serializers.ModelSerializer):
+    deploy_targets = serializers.SerializerMethodField()
+
     class Meta:
         model = AppDeployConfig
         fields = [
             "id", "app", "origin", "env", "deploy_targets", "build_command",
-            "packet_path", "release_path", "restart_command", "image_registry",
-            "base_image", "mirror_name",
-            "entrypoint", "kube_cluster", "kube_namespace", "replicas",
+            "packet_path", "release_path", "restart_command", "manage_type",
+            "manage_config", "image_registry",
+            "base_image",
+            "kube_cluster", "replicas",
             "ports", "container", "deployment", "service_yaml", "ingress",
-            "build_script", "dockerfile", "created_at", "updated_at",
+            "dockerfile", "created_at", "updated_at",
         ]
+
+    def get_deploy_targets(self, obj):
+        """server 型的目标主机不再手工维护，按 CMDB 中系统与主机的
+        关联关系实时推导（新增/移除主机只需在 CMDB 维护关联）。"""
+        if obj.app.release_type != "server":
+            return obj.deploy_targets or []
+        from .services import resolve_system_deploy_targets
+        return resolve_system_deploy_targets(obj.app.system)
 
 
 class GitConfigSerializer(serializers.ModelSerializer):
@@ -129,20 +216,40 @@ class GitConfigSerializer(serializers.ModelSerializer):
 
 
 class CmdbResourceMappingSerializer(serializers.ModelSerializer):
-    key_label = serializers.CharField(source="get_key_display", read_only=True)
+    key_label = serializers.SerializerMethodField()
+    default_label = serializers.SerializerMethodField()
+    group = serializers.SerializerMethodField()
+    group_label = serializers.SerializerMethodField()
     model_code = serializers.SerializerMethodField()
     model_name = serializers.SerializerMethodField()
     value_field_code = serializers.SerializerMethodField()
     value_field_name = serializers.SerializerMethodField()
+    name_field_code = serializers.SerializerMethodField()
+    name_field_name = serializers.SerializerMethodField()
 
     class Meta:
         model = CmdbResourceMapping
         fields = [
-            "id", "key", "key_label", "model", "model_code", "model_name",
+            "id", "key", "key_label", "default_label", "label",
+            "group", "group_label",
+            "model", "model_code", "model_name",
             "value_field", "value_field_code", "value_field_name",
+            "name_field", "name_field_code", "name_field_name",
             "created_at", "updated_at",
         ]
         read_only_fields = ["key"]
+
+    def get_key_label(self, obj):
+        return obj.label or obj.get_key_display()
+
+    def get_default_label(self, obj):
+        return obj.get_key_display()
+
+    def get_group(self, obj):
+        return CmdbResourceMapping.group_of(obj.key)[0]
+
+    def get_group_label(self, obj):
+        return CmdbResourceMapping.group_of(obj.key)[1]
 
     def get_model_code(self, obj):
         return obj.model.code if obj.model else None
@@ -156,12 +263,24 @@ class CmdbResourceMappingSerializer(serializers.ModelSerializer):
     def get_value_field_name(self, obj):
         return obj.value_field.name if obj.value_field else None
 
+    def get_name_field_code(self, obj):
+        return obj.name_field.code if obj.name_field else None
+
+    def get_name_field_name(self, obj):
+        return obj.name_field.name if obj.name_field else None
+
+    def validate_label(self, value):
+        return (value or "").strip()
+
     def validate(self, attrs):
         model = attrs.get("model", self.instance.model if self.instance
                           else None)
         value_field = attrs.get(
             "value_field",
             self.instance.value_field if self.instance else None)
+        name_field = attrs.get(
+            "name_field",
+            self.instance.name_field if self.instance else None)
         if value_field is not None:
             if model is None:
                 raise serializers.ValidationError(
@@ -169,6 +288,13 @@ class CmdbResourceMappingSerializer(serializers.ModelSerializer):
             if value_field.model_id != model.id:
                 raise serializers.ValidationError(
                     "标识字段不属于所选 CMDB 模型")
+        if name_field is not None:
+            if model is None:
+                raise serializers.ValidationError(
+                    "设置名称字段前需先选择 CMDB 模型")
+            if name_field.model_id != model.id:
+                raise serializers.ValidationError(
+                    "名称字段不属于所选 CMDB 模型")
         return attrs
 
 
@@ -243,11 +369,15 @@ class JenkinsCloudSerializer(JenkinsSyncSerializerMixin):
     credential_content = serializers.CharField(
         write_only=True, required=False, allow_blank=True, default=""
     )
+    build_region_name = serializers.CharField(
+        source="build_region.name", read_only=True, default=None
+    )
 
     class Meta:
         model = JenkinsCloud
         fields = [
-            "id", "instance", "instance_name", "name", "server_url",
+            "id", "instance", "instance_name", "name", "build_region",
+            "build_region_name", "server_url",
             "namespace", "jenkins_url", "credentials_id", "credential_type",
             "credential_content", "container_cap", "skip_tls_verify",
             "pod_retention", "websocket", "direct_connection",
@@ -256,6 +386,9 @@ class JenkinsCloudSerializer(JenkinsSyncSerializerMixin):
             "created_by", "created_by_name", "created_at", "updated_at",
         ]
         read_only_fields = JenkinsSyncSerializerMixin.sync_read_only_fields
+        extra_kwargs = {
+            "build_region": {"required": True, "allow_null": False},
+        }
 
 
 class JenkinsPodTemplateSerializer(serializers.ModelSerializer):
@@ -354,9 +487,52 @@ class JenkinsJobTemplateSerializer(JenkinsSyncSerializerMixin):
         read_only_fields = JenkinsSyncSerializerMixin.sync_read_only_fields
 
     def validate_variables(self, value):
-        if not isinstance(value, dict):
-            raise serializers.ValidationError("变量应为对象 {key: value}")
+        import re
+
+        if not isinstance(value, list):
+            raise serializers.ValidationError(
+                "变量应为定义列表 [{name, label, default, required}]")
+        names = []
+        for item in value:
+            if not isinstance(item, dict):
+                raise serializers.ValidationError("变量定义应为对象")
+            name = str(item.get("name") or "").strip()
+            if not name:
+                raise serializers.ValidationError("变量名不能为空")
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+                raise serializers.ValidationError(
+                    f"变量名「{name}」不合法：字母或下划线开头，"
+                    "仅含字母、数字、下划线")
+            names.append(name)
+            item["name"] = name
+            item["label"] = str(item.get("label") or "")
+            item["default"] = str(item.get("default") or "")
+            item["required"] = bool(item.get("required"))
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        if dupes:
+            raise serializers.ValidationError(
+                "变量名不能重复：" + ", ".join(dupes))
         return value
+
+    def validate(self, attrs):
+        import re
+
+        xml = attrs.get("config_xml")
+        if xml is None and self.instance is not None:
+            xml = self.instance.config_xml
+        variables = attrs.get("variables")
+        if variables is None and self.instance is not None:
+            variables = self.instance.variables
+        if xml and variables is not None:
+            used = set(re.findall(
+                r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}", xml))
+            declared = {v["name"] for v in variables}
+            undeclared = sorted(used - declared)
+            if undeclared:
+                raise serializers.ValidationError(
+                    {"variables": "config.xml 中引用了未声明的变量："
+                     + ", ".join(undeclared)})
+        return attrs
 
     def validate_config_xml(self, value):
         import xml.etree.ElementTree as ET
@@ -402,6 +578,20 @@ class BuildRuntimeSerializer(serializers.ModelSerializer):
             "id", "name", "category", "version", "image",
             "cache_host_path", "cache_mount_path", "description",
             "is_default", "is_active",
+            "created_by", "created_by_name", "created_at", "updated_at",
+        ]
+        read_only_fields = ["created_by"]
+
+
+class BuildBaseImageSerializer(serializers.ModelSerializer):
+    created_by_name = serializers.CharField(
+        source="created_by.username", read_only=True, default=None
+    )
+
+    class Meta:
+        model = BuildBaseImage
+        fields = [
+            "id", "name", "category", "image", "description", "is_active",
             "created_by", "created_by_name", "created_at", "updated_at",
         ]
         read_only_fields = ["created_by"]

@@ -11,6 +11,7 @@ import {
   type FormRules
 } from "naive-ui";
 import { message } from "@/utils/message";
+import { copyText } from "@/utils/copy";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import {
   createGitConfig,
@@ -171,10 +172,10 @@ function genSecret() {
 async function copyCallbackUrl() {
   const url = editing.value?.callback_url;
   if (!url) return;
-  try {
-    await navigator.clipboard.writeText(url);
+  const ok = await copyText(url);
+  if (ok) {
     message("已复制回调地址", { type: "success" });
-  } catch {
+  } else {
     message("复制失败，请手动复制", { type: "warning" });
   }
 }

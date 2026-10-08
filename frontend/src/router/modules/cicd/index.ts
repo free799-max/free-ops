@@ -20,13 +20,23 @@ export default {
       meta: { icon: "ri:flow-chart", title: "流水线", menuGroup: "流水线" }
     },
     {
-      path: "/cicd/templates",
+      path: "/cicd/pipeline/templates",
       name: "CicdPipelineTemplates",
       component: () => import("@/views/cicd/pipeline/templates/index.vue"),
       meta: {
         icon: "ri:layout-grid-line",
-        title: "应用模板",
+        title: "流水线模板",
         menuGroup: "流水线"
+      }
+    },
+    {
+      path: "/cicd/templates",
+      name: "CicdAppTemplate",
+      component: () => import("@/views/cicd/app-template/index.vue"),
+      meta: {
+        icon: "ri:apps-2-line",
+        title: "应用模板",
+        menuGroup: "应用"
       }
     },
     {
