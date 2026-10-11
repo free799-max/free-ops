@@ -6,4 +6,5 @@ urlpatterns = [
     path("api/", include("apps.users.urls")),
     path("api/cmdb/", include("apps.cmdb.urls")),
     path("api/cicd/", include("apps.cicd.urls")),
+    path("api/notify/", include("apps.notify.urls")),
 ]

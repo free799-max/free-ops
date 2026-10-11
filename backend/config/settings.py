@@ -25,6 +25,7 @@ INSTALLED_APPS = [
     "apps.users",
     "apps.cmdb",
     "apps.cicd",
+    "apps.notify",
 ]
 
 MIDDLEWARE = [
