@@ -4,18 +4,22 @@ import { message } from "@/utils/message";
 import {
   applyAppConfigTemplate,
   getAppTemplate,
-  type AppConfig,
+  getAppTemplates,
+  type AppConfigDetail,
+  type AppManifestDoc,
   type AppTemplate,
+  type AppTemplateApplyPreview,
   type AppTemplateVariable
 } from "@/api/cicd";
 import { BUILTIN_VARIABLES } from "../../builtinVariables";
 import CmdbResourceSelect from "../../components/CmdbResourceSelect.vue";
 import VariableDescTable from "../../components/VariableDescTable.vue";
+import ManifestDocsView from "../../components/ManifestDocsView.vue";
 
 defineOptions({ name: "ApplyTemplateModal" });
 
 const props = defineProps<{
-  appConfig: AppConfig;
+  appConfig: AppConfigDetail;
 }>();
 
 const emit = defineEmits<{
@@ -29,6 +33,10 @@ const ENV_OPTIONS = [
   { label: "生产", value: "prod" }
 ];
 
+const ENV_LABELS: Record<string, string> = Object.fromEntries(
+  ENV_OPTIONS.map(o => [o.value, o.label])
+);
+
 const VAR_TYPE_LABELS: Record<AppTemplateVariable["type"], string> = {
   string: "字符串",
   text: "多行文本",
@@ -40,12 +48,26 @@ const VAR_TYPE_LABELS: Record<AppTemplateVariable["type"], string> = {
 const show = ref(false);
 const loading = ref(false);
 const saving = ref(false);
+const previewing = ref(false);
+const templateId = ref<number | null>(null);
 const template = ref<AppTemplate | null>(null);
+const templates = ref<AppTemplate[]>([]);
 const origin = ref("");
 const env = ref("");
+/** true = 按模板重新渲染已有配置（区域/环境锁定，提交带 overwrite） */
+const overwrite = ref(false);
 const params = ref<Record<string, any>>({});
+/** 预览渲染结果（任何输入变化后需重新预览） */
+const previewResult = ref<AppTemplateApplyPreview | null>(null);
 /** 参数说明默认折叠 */
 const descExpanded = ref<string[]>([]);
+
+/** 与应用开发语言匹配的模板选项 */
+const templateOptions = computed(() =>
+  templates.value
+    .filter(t => t.dev_language === props.appConfig.dev_language)
+    .map(t => ({ label: t.name, value: t.id }))
+);
 
 /** 参数在当前发布类型下是否可见：scope 缺省通用，server/kube 专用参数只在对应发布类型填写 */
 function scopeVisible(v: AppTemplateVariable) {
@@ -59,31 +81,108 @@ const variables = computed(() =>
   )
 );
 
+/** 模板适用范围：origin/env 空 = 不限；已选区域/环境需与之相同 */
+const originOk = computed(() => {
+  const t = template.value;
+  return !origin.value || !t?.origin || t.origin === origin.value;
+});
+
+const envOk = computed(() => {
+  const t = template.value;
+  const e = env.value.trim();
+  return !e || !t?.env || t.env === e;
+});
+
+/** 模板是否限定了适用范围（用于展示提示） */
+const scopeLimited = computed(
+  () => !!template.value?.origin || !!template.value?.env
+);
+
+/** 所选区域/环境已有的发布配置：存在时禁止写入，避免覆盖 */
+const existingConfig = computed(() => {
+  const e = env.value.trim();
+  if (!origin.value || !e) return null;
+  return (
+    props.appConfig.deploy_configs?.find(
+      dc => dc.origin === origin.value && dc.env === e
+    ) || null
+  );
+});
+
+const scopeText = computed(() => {
+  const t = template.value;
+  if (!t) return "";
+  const parts: string[] = [];
+  if (t.origin) parts.push(`区域：${t.origin}`);
+  if (t.env) parts.push(`环境：${ENV_LABELS[t.env] || t.env}`);
+  return parts.join("；");
+});
+
+const isKube = computed(() => props.appConfig.release_type === "kube");
+
+const previewDocs = computed<AppManifestDoc[]>(
+  () => previewResult.value?.manifest_docs || []
+);
+
+/** server 型预览：渲染后的配置键值（对象值 JSON 化展示） */
+const previewConfigEntries = computed(() =>
+  Object.entries(previewResult.value?.config || {}).map(([k, v]) => ({
+    key: k,
+    value:
+      v === null || v === undefined
+        ? ""
+        : typeof v === "object"
+          ? JSON.stringify(v)
+          : String(v)
+  }))
+);
+
 function initParams(tpl: AppTemplate) {
-  const saved = props.appConfig.template_params || {};
   const out: Record<string, any> = {};
   for (const v of tpl.variables || []) {
     if (!v.name.trim() || !scopeVisible(v)) continue;
     out[v.name.trim()] =
-      saved[v.name.trim()] ??
       v.default ??
       (v.type === "bool" ? false : v.type === "number" ? null : "");
   }
   params.value = out;
 }
 
-async function open(o = "", e = "") {
-  origin.value = o;
-  env.value = e;
-  descExpanded.value = [];
+async function onTemplateChange(id: number | null) {
+  templateId.value = id;
   template.value = null;
-  show.value = true;
-  if (!props.appConfig.template) return;
+  previewResult.value = null;
+  if (!id) return;
   loading.value = true;
   try {
-    const r = await getAppTemplate(props.appConfig.template);
+    const r = await getAppTemplate(id);
     template.value = r.data || null;
     if (template.value) initParams(template.value);
+  } catch (err: any) {
+    message(err?.message || "加载应用模板失败", { type: "error" });
+  } finally {
+    loading.value = false;
+  }
+}
+
+/** 输入变化后预览结果失效 */
+function invalidatePreview() {
+  previewResult.value = null;
+}
+
+async function open(o = "", e = "", rerender = false) {
+  origin.value = o;
+  env.value = e;
+  overwrite.value = rerender;
+  descExpanded.value = [];
+  templateId.value = null;
+  template.value = null;
+  previewResult.value = null;
+  show.value = true;
+  loading.value = true;
+  try {
+    const r = await getAppTemplates();
+    templates.value = r.data || [];
   } catch (err: any) {
     message(err?.message || "加载应用模板失败", { type: "error" });
     show.value = false;
@@ -104,27 +203,74 @@ function defaultText(v: AppTemplateVariable) {
   return v.type === "bool" ? (v.default ? "是" : "否") : String(v.default);
 }
 
-async function save() {
+/** 提交前校验：区域/环境、适用范围、必填参数；通过返回 true */
+function checkInputs() {
+  if (!templateId.value || !template.value) {
+    message("请先选择应用模板", { type: "warning" });
+    return false;
+  }
   if (!origin.value || !env.value.trim()) {
     message("请选择部署区域和环境", { type: "warning" });
-    return;
+    return false;
+  }
+  if (!originOk.value || !envOk.value) {
+    message("所选区域/环境不在模板适用范围内", { type: "warning" });
+    return false;
+  }
+  if (existingConfig.value && !overwrite.value) {
+    message(
+      "该区域环境已存在发布配置，不能覆盖；如需按模板重建，请先删除原配置",
+      {
+        type: "warning"
+      }
+    );
+    return false;
   }
   for (const v of variables.value) {
     if (!v.required) continue;
     const val = params.value[v.name.trim()];
     if (val === "" || val === null || val === undefined) {
       message(`请填写必填参数「${v.label || v.name}」`, { type: "warning" });
-      return;
+      return false;
     }
   }
+  return true;
+}
+
+async function preview() {
+  if (!checkInputs()) return;
+  previewing.value = true;
+  try {
+    const r = await applyAppConfigTemplate(props.appConfig.id, {
+      template_id: templateId.value!,
+      origin: origin.value,
+      env: env.value.trim(),
+      params: params.value,
+      preview: true
+    });
+    previewResult.value = (r.data as AppTemplateApplyPreview) || null;
+  } catch (e: any) {
+    message(e?.message || "预览渲染失败", { type: "error" });
+  } finally {
+    previewing.value = false;
+  }
+}
+
+async function save() {
+  if (!checkInputs()) return;
   saving.value = true;
   try {
     await applyAppConfigTemplate(props.appConfig.id, {
+      template_id: templateId.value!,
       origin: origin.value,
       env: env.value.trim(),
-      params: params.value
+      params: params.value,
+      overwrite: overwrite.value
     });
-    message("已按模板渲染并写入发布配置", { type: "success" });
+    message(
+      overwrite.value ? "已按模板重新渲染" : "已按模板渲染并写入发布配置",
+      { type: "success" }
+    );
     show.value = false;
     emit("saved");
   } catch (e: any) {
@@ -140,39 +286,59 @@ async function save() {
     v-model:show="show"
     preset="card"
     :bordered="false"
-    style="width: 760px; max-width: 94vw"
+    style="width: 860px; max-width: 94vw"
     :segmented="{ content: true }"
     class="apply-template-modal"
   >
     <template #header>
       <div class="modal-header">
-        <span>从模板创建发布配置</span>
-        <n-tooltip v-if="template" :style="{ maxWidth: '360px' }">
+        <span>{{ overwrite ? "按模板重新渲染" : "从模板创建发布配置" }}</span>
+        <n-tooltip :style="{ maxWidth: '360px' }">
           <template #trigger>
             <n-icon class="header-help-icon">
               <IconifyIconOnline icon="ri:information-line" />
             </n-icon>
           </template>
-          按应用模板「{{ template.name }}」渲染并写入所选区域 /
-          环境的发布配置；该区域环境已有配置时会被覆盖（部署目标除外）。
+          {{
+            overwrite
+              ? "选择应用模板并填写参数，重新渲染当前区域 / 环境的发布配置；渲染结果将替换现有配置（部署目标保留），可先预览确认。"
+              : "选择与应用开发语言匹配的应用模板，填写参数后可先预览渲染，确认无误再写入所选区域 / 环境的发布配置；该区域环境已有配置时无法写入，会提示报错。"
+          }}
         </n-tooltip>
       </div>
     </template>
     <n-spin :show="loading">
-      <template v-if="template">
-        <n-form
-          label-placement="left"
-          :label-width="96"
-          size="small"
-          :show-require-mark="false"
-        >
+      <n-form
+        label-placement="left"
+        :label-width="96"
+        size="small"
+        :show-require-mark="false"
+      >
+        <n-form-item label="应用模板" :show-require-mark="true">
+          <n-select
+            :value="templateId"
+            clearable
+            filterable
+            :options="templateOptions"
+            placeholder="选择应用模板（仅列出与应用开发语言匹配的模板）"
+            @update:value="onTemplateChange"
+          />
+        </n-form-item>
+
+        <template v-if="template">
           <n-grid :cols="2" :x-gap="24">
             <n-form-item-gi label="部署区域" :show-require-mark="true">
               <CmdbResourceSelect
                 :value="origin"
                 resource-key="region"
                 placeholder="选择部署区域（取自 CMDB）"
-                @update:value="v => (origin = (v as string) || '')"
+                :disabled="overwrite"
+                @update:value="
+                  v => {
+                    origin = (v as string) || '';
+                    invalidatePreview();
+                  }
+                "
               />
             </n-form-item-gi>
             <n-form-item-gi label="环境" :show-require-mark="true">
@@ -182,9 +348,46 @@ async function save() {
                 tag
                 :options="ENV_OPTIONS"
                 placeholder="选择或输入环境"
+                :disabled="overwrite"
+                @update:value="invalidatePreview"
               />
             </n-form-item-gi>
           </n-grid>
+
+          <n-alert
+            v-if="scopeLimited"
+            type="info"
+            :bordered="false"
+            class="scope-alert"
+          >
+            该模板限用于 {{ scopeText }}
+          </n-alert>
+          <n-alert
+            v-if="!originOk || !envOk"
+            type="warning"
+            :bordered="false"
+            class="scope-alert"
+          >
+            所选{{
+              !originOk ? "区域" : "环境"
+            }}不在模板适用范围内，无法应用该模板
+          </n-alert>
+          <n-alert
+            v-if="overwrite"
+            type="warning"
+            :bordered="false"
+            class="scope-alert"
+          >
+            按模板重新渲染将替换当前区域环境的发布配置（部署目标保留），请确认后再写入
+          </n-alert>
+          <n-alert
+            v-if="existingConfig && !overwrite"
+            type="error"
+            :bordered="false"
+            class="scope-alert"
+          >
+            该区域环境已存在发布配置，不能覆盖；如需按模板重建，请先删除原配置
+          </n-alert>
 
           <n-collapse
             v-model:expanded-names="descExpanded"
@@ -235,45 +438,90 @@ async function save() {
 
           <div class="section-title">参数替换</div>
           <template v-if="variables.length">
-            <n-form-item v-for="v in variables" :key="v.name">
-              <template #label>
-                <span>{{ varLabel(v) }}</span>
-              </template>
-              <n-select
-                v-if="v.type === 'choice'"
-                v-model:value="params[v.name.trim()]"
-                :options="(v.choices || []).map(c => ({ label: c, value: c }))"
-                clearable
-                placeholder="请选择"
-              />
-              <n-switch
-                v-else-if="v.type === 'bool'"
-                v-model:value="params[v.name.trim()]"
-              />
-              <n-input-number
-                v-else-if="v.type === 'number'"
-                v-model:value="params[v.name.trim()]"
-                style="width: 220px"
-              />
-              <n-input
-                v-else-if="v.type === 'text'"
-                v-model:value="params[v.name.trim()]"
-                type="textarea"
-                :rows="2"
-                :placeholder="`请输入${v.label || v.name}`"
-              />
-              <n-input
-                v-else
-                v-model:value="params[v.name.trim()]"
-                :placeholder="`请输入${v.label || v.name}`"
-              />
-            </n-form-item>
+            <n-grid :cols="2" :x-gap="24">
+              <n-form-item-gi
+                v-for="v in variables"
+                :key="v.name"
+                :span="v.type === 'text' ? 2 : 1"
+              >
+                <template #label>
+                  <span>{{ varLabel(v) }}</span>
+                </template>
+                <CmdbResourceSelect
+                  v-if="v.type === 'choice' && v.resource_key"
+                  :value="params[v.name.trim()]"
+                  :resource-key="v.resource_key"
+                  size="small"
+                  @update:value="
+                    val => {
+                      params[v.name.trim()] = (val as string) || '';
+                      invalidatePreview();
+                    }
+                  "
+                />
+                <n-select
+                  v-else-if="v.type === 'choice'"
+                  v-model:value="params[v.name.trim()]"
+                  :options="
+                    (v.choices || []).map(c => ({ label: c, value: c }))
+                  "
+                  clearable
+                  placeholder="请选择"
+                  @update:value="invalidatePreview"
+                />
+                <n-switch
+                  v-else-if="v.type === 'bool'"
+                  v-model:value="params[v.name.trim()]"
+                  @update:value="invalidatePreview"
+                />
+                <n-input-number
+                  v-else-if="v.type === 'number'"
+                  v-model:value="params[v.name.trim()]"
+                  style="width: 220px"
+                  @update:value="invalidatePreview"
+                />
+                <n-input
+                  v-else-if="v.type === 'text'"
+                  v-model:value="params[v.name.trim()]"
+                  type="textarea"
+                  :rows="2"
+                  :placeholder="`请输入${v.label || v.name}`"
+                  @update:value="invalidatePreview"
+                />
+                <n-input
+                  v-else
+                  v-model:value="params[v.name.trim()]"
+                  :placeholder="`请输入${v.label || v.name}`"
+                  @update:value="invalidatePreview"
+                />
+              </n-form-item-gi>
+            </n-grid>
           </template>
           <n-text v-else depth="3" class="no-params">
             该模板在当前发布类型下没有需要填写的参数，将直接使用内置变量渲染。
           </n-text>
-        </n-form>
-      </template>
+
+          <template v-if="previewResult">
+            <div class="section-title">渲染预览</div>
+            <ManifestDocsView v-if="isKube" :docs="previewDocs" />
+            <n-descriptions
+              v-else
+              bordered
+              size="small"
+              label-placement="left"
+              :column="1"
+            >
+              <n-descriptions-item
+                v-for="item in previewConfigEntries"
+                :key="item.key"
+                :label="item.key"
+              >
+                <span class="config-value">{{ item.value || "-" }}</span>
+              </n-descriptions-item>
+            </n-descriptions>
+          </template>
+        </template>
+      </n-form>
     </n-spin>
 
     <template #footer>
@@ -281,12 +529,22 @@ async function save() {
         <n-button size="small" @click="show = false">取消</n-button>
         <n-button
           size="small"
+          :loading="previewing"
+          :disabled="!template || !originOk || !envOk"
+          @click="preview"
+        >
+          预览渲染
+        </n-button>
+        <n-button
+          size="small"
           type="primary"
           :loading="saving"
-          :disabled="!template"
+          :disabled="
+            !template || !originOk || !envOk || (!!existingConfig && !overwrite)
+          "
           @click="save"
         >
-          渲染并写入
+          {{ overwrite ? "重新渲染并写入" : "渲染并写入" }}
         </n-button>
       </div>
     </template>
@@ -305,6 +563,11 @@ async function save() {
   font-size: 16px;
   color: #909399;
   cursor: help;
+}
+
+.scope-alert {
+  margin-bottom: 12px;
+  font-size: 12px;
 }
 
 .section-title {
@@ -416,6 +679,13 @@ async function save() {
   display: block;
   margin-bottom: 12px;
   font-size: 13px;
+}
+
+.config-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  word-break: break-all;
+  white-space: pre-wrap;
 }
 
 .dialog-footer {

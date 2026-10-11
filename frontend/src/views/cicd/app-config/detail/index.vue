@@ -12,6 +12,7 @@ import {
 import DeployConfigView from "./DeployConfigView.vue";
 import DeployConfigModal from "./DeployConfigModal.vue";
 import ApplyTemplateModal from "./ApplyTemplateModal.vue";
+import SyncStatusTag from "../../basic-config/components/jenkins/SyncStatusTag.vue";
 
 defineOptions({ name: "AppConfigDetail" });
 
@@ -126,13 +127,9 @@ function open(id: number) {
 
 defineExpose({ open });
 
-// ---------------- 新建 / 编辑发布配置 ----------------
+// ---------------- 编辑发布配置 ----------------
 
 const modalRef = ref<InstanceType<typeof DeployConfigModal>>();
-
-function openCreate() {
-  modalRef.value?.openCreate();
-}
 
 function openEdit() {
   if (activeConfig.value) modalRef.value?.openEdit(activeConfig.value);
@@ -146,9 +143,15 @@ async function onSaved() {
 
 const applyModalRef = ref<InstanceType<typeof ApplyTemplateModal>>();
 
+/** 创建新环境发布：不预填区域/环境（已有配置会被后端拒绝） */
 function openApplyTemplate() {
+  applyModalRef.value?.open();
+}
+
+/** 按模板重新渲染当前区域环境的发布配置（覆盖写，deploy_targets 保留） */
+function openRerender() {
   const dc = activeConfig.value;
-  applyModalRef.value?.open(dc?.origin || "", dc?.env || "");
+  if (dc) applyModalRef.value?.open(dc.origin, dc.env, true);
 }
 
 async function removeActive() {
@@ -210,8 +213,15 @@ function formatTime(v: string) {
           <n-descriptions-item label="构建环境">
             {{ detail.build_version || "-" }}
           </n-descriptions-item>
-          <n-descriptions-item label="应用模板">
-            {{ detail.template_name || "-" }}
+          <n-descriptions-item label="关联流水线">
+            {{ detail.pipeline_name || "-" }}
+          </n-descriptions-item>
+          <n-descriptions-item label="Jenkins 同步">
+            <SyncStatusTag
+              :status="detail.sync_status"
+              :message="detail.sync_message"
+              :synced-at="detail.synced_at"
+            />
           </n-descriptions-item>
           <n-descriptions-item label="灰度类型">
             {{ GRAY_TYPE_LABELS[detail.gray_type] || detail.gray_type }}
@@ -229,14 +239,7 @@ function formatTime(v: string) {
         </div>
 
         <div v-if="!deployConfigs.length" class="empty-create">
-          <n-button type="primary" size="small" @click="openCreate">
-            新建发布配置
-          </n-button>
-          <n-button
-            v-if="detail.template"
-            size="small"
-            @click="openApplyTemplate"
-          >
+          <n-button type="primary" size="small" @click="openApplyTemplate()">
             从模板创建
           </n-button>
         </div>
@@ -250,28 +253,18 @@ function formatTime(v: string) {
         >
           <template #suffix>
             <n-space :size="8" style="margin-right: 4px">
+              <n-button
+                size="small"
+                type="primary"
+                @click="openApplyTemplate()"
+              >
+                创建
+              </n-button>
               <n-button size="small" type="primary" secondary @click="load()">
                 刷新
               </n-button>
-              <n-button
-                size="small"
-                type="primary"
-                secondary
-                @click="openCreate"
-              >
-                新建
-              </n-button>
               <n-button size="small" type="primary" secondary @click="openEdit">
                 编辑
-              </n-button>
-              <n-button
-                v-if="detail.template"
-                size="small"
-                type="primary"
-                secondary
-                @click="openApplyTemplate"
-              >
-                从模板渲染
               </n-button>
               <n-popconfirm @positive-click="removeActive">
                 <template #trigger>
@@ -296,6 +289,7 @@ function formatTime(v: string) {
               :deploy-config="dc"
               :env-vars="envVarsOf(dc)"
               @refresh="load()"
+              @rerender="openRerender"
             />
           </n-tab-pane>
         </n-tabs>

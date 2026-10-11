@@ -16,15 +16,17 @@ import {
   createAppConfig,
   deleteAppConfig,
   getAppConfigs,
-  getAppTemplates,
   getBuildRegions,
   getBuildRuntimes,
+  getPipelines,
+  syncAppConfigJenkins,
   updateAppConfig,
   type AppConfig,
-  type AppTemplate
+  type Pipeline
 } from "@/api/cicd";
 import AppConfigDetail from "./detail/index.vue";
 import CmdbResourceSelect from "../components/CmdbResourceSelect.vue";
+import SyncStatusTag from "../basic-config/components/jenkins/SyncStatusTag.vue";
 
 defineOptions({ name: "CicdAppConfig" });
 
@@ -39,8 +41,7 @@ interface AppConfigForm {
   gray_type: "none" | "canary" | "blue_green" | "rolling";
   build_region: string;
   build_version: string;
-  template: number | null;
-  template_params: Record<string, any>;
+  pipeline: number | null;
   description: string;
 }
 
@@ -60,7 +61,17 @@ const keyword = ref("");
 const releaseTypeFilter = ref<string>("");
 const devStageFilter = ref<string>("");
 
-const templates = ref<AppTemplate[]>([]);
+const pipelines = ref<Pipeline[]>([]);
+
+/** 关联流水线选项（标注接入平台，Jenkins 平台会同步 Job） */
+const pipelineOptions = computed(() =>
+  pipelines.value.map(p => ({
+    label: p.jenkins_instance_name
+      ? `${p.name}（${p.jenkins_instance_name}）`
+      : p.name,
+    value: p.id
+  }))
+);
 
 const regionOptions = ref<Array<{ label: string; value: string }>>([]);
 const runtimeOptions = ref<Array<{ label: string; value: string }>>([]);
@@ -80,35 +91,9 @@ const form = ref<AppConfigForm>({
   gray_type: "none",
   build_region: "",
   build_version: "",
-  template: null,
-  template_params: {},
+  pipeline: null,
   description: ""
 });
-
-/** 当前开发语言可选的模板 */
-const templateOptions = computed(() =>
-  templates.value
-    .filter(t => t.dev_language === form.value.dev_language)
-    .map(t => ({ label: t.name, value: t.id }))
-);
-/** 切换开发语言：清空已选模板与参数 */
-function onLanguageChange() {
-  form.value.template = null;
-  form.value.template_params = {};
-}
-
-/** 切换模板：用模板参数定义的默认值初始化参数值 */
-function onTemplateChange(id: number | null) {
-  form.value.template = id;
-  const tpl = templates.value.find(t => t.id === id);
-  const params: Record<string, any> = {};
-  for (const v of tpl?.variables || []) {
-    if (v.name && v.default !== undefined && v.default !== "") {
-      params[v.name] = v.default;
-    }
-  }
-  form.value.template_params = params;
-}
 
 const rules: FormRules = {
   project: { required: true, message: "请选择项目", trigger: "change" },
@@ -159,12 +144,12 @@ async function load() {
   }
 }
 
-async function loadTemplates() {
+async function loadPipelines() {
   try {
-    const r = await getAppTemplates();
-    templates.value = r.data || [];
+    const r = await getPipelines();
+    pipelines.value = r.data || [];
   } catch {
-    message("加载应用模板失败", { type: "error" });
+    message("加载流水线失败", { type: "error" });
   }
 }
 
@@ -207,8 +192,7 @@ function openCreate() {
     gray_type: "none",
     build_region: "",
     build_version: "",
-    template: null,
-    template_params: {},
+    pipeline: null,
     description: ""
   };
   dialog.value = true;
@@ -227,8 +211,7 @@ function openEdit(row: AppConfig) {
     gray_type: row.gray_type,
     build_region: row.build_region,
     build_version: row.build_version,
-    template: row.template,
-    template_params: row.template_params || {},
+    pipeline: row.pipeline,
     description: row.description
   };
   dialog.value = true;
@@ -245,8 +228,9 @@ async function save() {
     `${form.value.project.trim()}/${form.value.system.trim()}/${form.value.release_type}`;
   saving.value = true;
   try {
+    let saved: AppConfig;
     if (editing.value) {
-      await updateAppConfig(editing.value.id, {
+      const res = await updateAppConfig(editing.value.id, {
         name,
         git_url: form.value.git_url.trim(),
         dev_language: form.value.dev_language,
@@ -254,12 +238,12 @@ async function save() {
         gray_type: form.value.gray_type,
         build_region: form.value.build_region,
         build_version: form.value.build_version,
-        template: form.value.template,
-        template_params: form.value.template_params,
+        pipeline: form.value.pipeline,
         description: form.value.description
       });
+      saved = res.data;
     } else {
-      await createAppConfig({
+      const res = await createAppConfig({
         name,
         project: form.value.project.trim(),
         system: form.value.system.trim(),
@@ -270,12 +254,23 @@ async function save() {
         gray_type: form.value.gray_type,
         build_region: form.value.build_region,
         build_version: form.value.build_version,
-        template: form.value.template,
-        template_params: form.value.template_params,
+        pipeline: form.value.pipeline,
         description: form.value.description
       });
+      saved = res.data;
     }
-    message("已保存", { type: "success" });
+    if (saved?.sync_status === "failed") {
+      message(`已保存，但 Jenkins Job 同步失败：${saved.sync_message}`, {
+        type: "warning",
+        duration: 5000
+      });
+    } else if (saved?.sync_status === "success") {
+      message(`已保存，${saved.sync_message || "Jenkins Job 已同步"}`, {
+        type: "success"
+      });
+    } else {
+      message("已保存", { type: "success" });
+    }
     dialog.value = false;
     load();
   } catch (e: any) {
@@ -305,6 +300,22 @@ async function toggleOffline(row: AppConfig, value: boolean) {
   }
 }
 
+const syncingId = ref<number | null>(null);
+
+async function resyncJenkins(row: AppConfig) {
+  syncingId.value = row.id;
+  try {
+    const res = await syncAppConfigJenkins(row.id);
+    Object.assign(row, res.data);
+    message(res.message || "Jenkins Job 已同步", { type: "success" });
+  } catch (e: any) {
+    message(e?.message || "同步失败", { type: "error", duration: 5000 });
+    load();
+  } finally {
+    syncingId.value = null;
+  }
+}
+
 // ---------------- 配置详情抽屉 ----------------
 
 const detailRef = ref<InstanceType<typeof AppConfigDetail> | null>(null);
@@ -316,6 +327,7 @@ function openDetail(row: AppConfig) {
 const DetailIcon = useRenderIcon("ri:settings-3-line");
 const EditIcon = useRenderIcon("ri:edit-2-line");
 const DeleteIcon = useRenderIcon("ri:delete-bin-6-line");
+const SyncIcon = useRenderIcon("ri:refresh-line");
 
 const columns: DataTableColumns<AppConfig> = [
   {
@@ -388,10 +400,22 @@ const columns: DataTableColumns<AppConfig> = [
     render: row => row.git_url || "-"
   },
   {
-    title: "应用模板",
-    key: "template_name",
+    title: "关联流水线",
+    key: "pipeline_name",
     width: 140,
-    render: row => row.template_name || "-"
+    render: row => row.pipeline_name || "-"
+  },
+  {
+    title: "Jenkins 同步",
+    key: "sync_status",
+    width: 130,
+    align: "center",
+    render: row =>
+      h(SyncStatusTag, {
+        status: row.sync_status,
+        message: row.sync_message,
+        syncedAt: row.synced_at
+      })
   },
   {
     title: "是否下线",
@@ -408,7 +432,7 @@ const columns: DataTableColumns<AppConfig> = [
   {
     title: "操作",
     key: "actions",
-    width: 130,
+    width: 160,
     align: "center",
     fixed: "right",
     render: row =>
@@ -452,6 +476,28 @@ const columns: DataTableColumns<AppConfig> = [
           }
         ),
         h(
+          NTooltip,
+          { trigger: "hover" },
+          {
+            default: () =>
+              row.pipeline_name ? "同步 Jenkins Job" : "未关联流水线，无法同步",
+            trigger: () =>
+              h(
+                NButton,
+                {
+                  quaternary: true,
+                  circle: true,
+                  size: "small",
+                  type: row.sync_status === "failed" ? "warning" : "primary",
+                  disabled: !row.pipeline,
+                  loading: syncingId.value === row.id,
+                  onClick: () => resyncJenkins(row)
+                },
+                { icon: () => h(SyncIcon) }
+              )
+          }
+        ),
+        h(
           NPopconfirm,
           { onPositiveClick: () => remove(row) },
           {
@@ -483,7 +529,7 @@ const columns: DataTableColumns<AppConfig> = [
 
 onMounted(() => {
   load();
-  loadTemplates();
+  loadPipelines();
   loadBuildMeta();
 });
 </script>
@@ -584,13 +630,13 @@ onMounted(() => {
           <n-form-item-gi label="配置名称" path="name">
             <n-input v-model:value="form.name" placeholder="留空则自动生成" />
           </n-form-item-gi>
-          <n-form-item-gi label="应用模板">
+          <n-form-item-gi label="关联流水线">
             <n-select
-              :value="form.template"
+              v-model:value="form.pipeline"
               clearable
-              :options="templateOptions"
-              placeholder="选择应用模板（按开发语言过滤）"
-              @update:value="onTemplateChange"
+              filterable
+              :options="pipelineOptions"
+              placeholder="选择关联的流水线"
             />
           </n-form-item-gi>
           <n-form-item-gi label="Git 地址" path="git_url" :span="2">
@@ -615,10 +661,7 @@ onMounted(() => {
             </n-radio-group>
           </n-form-item-gi>
           <n-form-item-gi label="开发语言" :span="2">
-            <n-radio-group
-              v-model:value="form.dev_language"
-              @update:value="onLanguageChange"
-            >
+            <n-radio-group v-model:value="form.dev_language">
               <n-radio-button value="java">Java</n-radio-button>
               <n-radio-button value="node">Node</n-radio-button>
               <n-radio-button value="python">Python</n-radio-button>
@@ -679,6 +722,13 @@ onMounted(() => {
 </template>
 
 <style scoped>
+/* 撑满视口剩余高度，让表格紧贴底部（60px 顶栏 + 12/16px 内容 padding） */
+.page {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 60px - 28px);
+}
+
 .toolbar {
   display: flex;
   gap: 12px;

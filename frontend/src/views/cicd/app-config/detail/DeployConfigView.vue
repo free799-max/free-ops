@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import { parse as parseYaml } from "yaml";
 import { message } from "@/utils/message";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import ShellEditor from "@/components/ShellEditor/index.vue";
 import EnvVarPanel from "./EnvVarPanel.vue";
+import ManifestDocsView from "../../components/ManifestDocsView.vue";
 import {
   manageConfigExample,
   manageConfigLangLabel,
@@ -29,6 +31,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   refresh: [];
+  /** 资源清单「按模板重新渲染」：交父级打开从模板创建弹窗 */
+  rerender: [];
 }>();
 
 const isKube = computed(() => props.appConfig.release_type === "kube");
@@ -39,7 +43,7 @@ const FileIcon = useRenderIcon("ri:file-text-line");
 
 const tipOverrides = { padding: "4px 8px" };
 
-// CMDB 资源标识值 → 中文名（镜像仓库 / 容器集群）
+// CMDB 资源标识值 → 展示名（名称（标识），名称与标识相同则只显示标识）
 const resourceLabels = ref<Record<string, string>>({});
 
 function resourceLabel(value: string) {
@@ -54,7 +58,10 @@ onMounted(async () => {
         try {
           const r = await getResourceOptions(key);
           for (const o of r.data || []) {
-            map[o.value] = o.label && o.label !== o.value ? o.label : o.value;
+            map[o.value] =
+              o.label && o.label !== o.value
+                ? `${o.label}（${o.value}）`
+                : o.value;
           }
         } catch {
           // 映射未配置时按原值显示
@@ -75,8 +82,6 @@ onMounted(async () => {
     serversLoading.value = false;
   }
 });
-
-const container = computed<any>(() => props.deployConfig.container || {});
 
 // ---------------- 部署主机（server 型，按 CMDB 关联自动推导） ----------------
 
@@ -137,42 +142,65 @@ async function saveBuildCmd() {
   }
 }
 
-const volumesText = computed(() => {
-  const list = container.value.volumes || [];
-  if (!list.length) return "-";
-  return list
-    .map(
-      (v: any) =>
-        `${v.mountPath}（${v.storage || "大小未指定"}${v.shared ? "，共享" : ""}）`
-    )
-    .join("；");
+// ---------------- 资源清单（kube 型）：按资源分开展示 / 编辑 ----------------
+
+/** 资源文档列表（后端按资源存储） */
+const manifestDocs = computed(() => props.deployConfig.manifest_docs || []);
+
+const docEditShow = ref(false);
+const docEditIndex = ref(-1);
+const docEditValue = ref("");
+const docEditSaving = ref(false);
+
+const docEditTitle = computed(() => {
+  const doc = manifestDocs.value[docEditIndex.value];
+  return doc ? `编辑资源：${doc.kind || "Unknown"} / ${doc.name || "-"}` : "";
 });
 
-interface IngressViewRow {
-  host: string;
-  path: string;
-  service: string;
-  port: string | number;
+function openDocEditor(index: number) {
+  const doc = manifestDocs.value[index];
+  if (!doc) return;
+  docEditIndex.value = index;
+  docEditValue.value = doc.yaml || "";
+  docEditShow.value = true;
 }
 
-const ingressRows = computed<IngressViewRow[]>(() => {
-  const rows: IngressViewRow[] = [];
-  for (const r of props.deployConfig.ingress?.spec?.rules || []) {
-    for (const p of r?.http?.paths || []) {
-      const svc = p?.backend?.service;
-      rows.push({
-        host: r.host || "-",
-        path: p.path || "/",
-        service: svc?.name || "-",
-        port: svc?.port?.number ?? p?.backend?.servicePort ?? "-"
-      });
-    }
+async function saveDoc() {
+  const index = docEditIndex.value;
+  const doc = manifestDocs.value[index];
+  if (!doc) return;
+  // 保存前校验 YAML 语法：必须是单个 K8s 资源对象
+  const text = docEditValue.value;
+  let parsed: any;
+  try {
+    parsed = parseYaml(text);
+  } catch (e: any) {
+    message(`YAML 格式错误：${e.message}`, { type: "error" });
+    return;
   }
-  return rows;
-});
-
-function joinList(list: any[]) {
-  return list?.length ? list.join(" ") : "-";
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    message("YAML 应为单个 K8s 资源对象", { type: "error" });
+    return;
+  }
+  // kind/name 与 YAML 内容同步，避免列表显示过期
+  const kind = String(parsed.kind || doc.kind || "");
+  const name = String(parsed.metadata?.name || doc.name || "");
+  docEditSaving.value = true;
+  try {
+    const docs = manifestDocs.value.map((d, i) =>
+      i === index ? { ...d, kind, name, yaml: text } : d
+    );
+    await updateDeployConfig(props.deployConfig.id, {
+      manifest_docs: docs
+    });
+    message("已保存", { type: "success" });
+    docEditShow.value = false;
+    emit("refresh");
+  } catch (e: any) {
+    message(e?.message || "保存失败", { type: "error" });
+  } finally {
+    docEditSaving.value = false;
+  }
 }
 
 // ---------------- 长文本字段编辑 ----------------
@@ -180,31 +208,17 @@ function joinList(list: any[]) {
 interface LongField {
   key: string;
   label: string;
-  kind: "text" | "json";
 }
 
 const manageConfigField = computed<LongField>(() => ({
   key: "manage_config",
-  label: `配置文件（${props.deployConfig.manage_type || "systemd"}）`,
-  kind: "text"
+  label: `配置文件（${props.deployConfig.manage_type || "systemd"}）`
 }));
 
 const dockerfileField: LongField = {
   key: "dockerfile",
-  label: "Dockerfile",
-  kind: "text"
+  label: "Dockerfile"
 };
-
-const longFields = computed<LongField[]>(() => {
-  if (isKube.value) {
-    return [
-      { key: "deployment", label: "Deployment", kind: "json" },
-      { key: "service_yaml", label: "Service", kind: "json" },
-      { key: "ingress", label: "Ingress", kind: "json" }
-    ];
-  }
-  return [];
-});
 
 const editorShow = ref(false);
 const editorField = ref<LongField | null>(null);
@@ -212,19 +226,11 @@ const editorValue = ref("");
 const editorSaving = ref(false);
 
 function hasLongValue(field: LongField) {
-  const raw = (props.deployConfig as any)[field.key];
-  if (field.kind === "json") return !!raw && Object.keys(raw).length > 0;
-  return !!raw;
+  return !!(props.deployConfig as any)[field.key];
 }
 
 function openEditor(field: LongField) {
-  const raw = (props.deployConfig as any)[field.key];
-  editorValue.value =
-    field.kind === "json"
-      ? raw && Object.keys(raw).length
-        ? JSON.stringify(raw, null, 2)
-        : ""
-      : raw || "";
+  editorValue.value = (props.deployConfig as any)[field.key] || "";
   editorField.value = field;
   editorShow.value = true;
 }
@@ -232,23 +238,11 @@ function openEditor(field: LongField) {
 async function saveEditor() {
   const field = editorField.value;
   if (!field) return;
-  let value: any = editorValue.value;
-  if (field.kind === "json") {
-    const t = editorValue.value.trim();
-    if (!t) {
-      value = null;
-    } else {
-      try {
-        value = JSON.parse(t);
-      } catch {
-        message(`${field.label} 不是合法的 JSON`, { type: "error" });
-        return;
-      }
-    }
-  }
   editorSaving.value = true;
   try {
-    await updateDeployConfig(props.deployConfig.id, { [field.key]: value });
+    await updateDeployConfig(props.deployConfig.id, {
+      [field.key]: editorValue.value
+    });
     message("已保存", { type: "success" });
     editorShow.value = false;
     emit("refresh");
@@ -291,41 +285,6 @@ async function saveEditor() {
             <span v-if="hasLongValue(dockerfileField)">已配置</span>
             <span v-else class="build-cmd-empty">未配置</span>
           </span>
-        </n-descriptions-item>
-        <n-descriptions-item
-          v-if="container.command?.length"
-          label="启动命令"
-          :span="2"
-        >
-          {{ joinList(container.command) }}
-        </n-descriptions-item>
-        <n-descriptions-item
-          v-if="container.args?.length"
-          label="启动参数"
-          :span="2"
-        >
-          {{ joinList(container.args) }}
-        </n-descriptions-item>
-        <n-descriptions-item v-if="container.volumes?.length" label="数据卷">
-          {{ volumesText }}
-        </n-descriptions-item>
-        <n-descriptions-item
-          v-if="ingressRows.length"
-          label="Ingress 规则"
-          :span="2"
-        >
-          <div class="ingress-table">
-            <div class="ingress-row ingress-head">
-              <span>域名</span>
-              <span>路径</span>
-              <span>转发到</span>
-            </div>
-            <div v-for="(r, i) in ingressRows" :key="i" class="ingress-row">
-              <span class="ingress-host">{{ r.host }}</span>
-              <span>{{ r.path }}</span>
-              <span class="ingress-target">{{ r.service }}:{{ r.port }}</span>
-            </div>
-          </div>
         </n-descriptions-item>
       </template>
       <template v-else>
@@ -433,29 +392,20 @@ async function saveEditor() {
       </n-descriptions-item>
     </n-descriptions>
 
-    <n-descriptions
-      v-if="isKube && longFields.length"
-      bordered
-      size="small"
-      label-placement="left"
-      :column="longFields.length"
-      style="margin-top: -1px"
-    >
-      <n-descriptions-item
-        v-for="f in longFields"
-        :key="f.key"
-        :label="f.label"
-      >
-        <n-tooltip :theme-overrides="tipOverrides">
-          <template #trigger>
-            <n-button text size="tiny" type="primary" @click="openEditor(f)">
-              <n-icon :component="FileIcon" size="16" />
-            </n-button>
-          </template>
-          <span class="tip-text">查看 / 编辑</span>
-        </n-tooltip>
-      </n-descriptions-item>
-    </n-descriptions>
+    <div v-if="isKube" class="manifest-card">
+      <div class="manifest-head">
+        <span class="manifest-title">资源清单</span>
+        <span class="manifest-hint">
+          按应用模板渲染的 K8s 资源，每个资源可单独编辑保存
+        </span>
+        <div class="manifest-actions">
+          <n-button size="small" @click="emit('rerender')">
+            按模板重新渲染
+          </n-button>
+        </div>
+      </div>
+      <ManifestDocsView :docs="manifestDocs" editable @edit="openDocEditor" />
+    </div>
 
     <EnvVarPanel
       :app-id="appConfig.id"
@@ -527,6 +477,36 @@ async function saveEditor() {
     </n-modal>
 
     <n-modal
+      v-model:show="docEditShow"
+      preset="card"
+      :title="docEditTitle"
+      :bordered="false"
+      style="width: 860px; max-width: 92vw"
+      class="doc-edit-dialog"
+    >
+      <ShellEditor
+        v-model="docEditValue"
+        lang="yaml"
+        label="YAML"
+        placeholder="单个 K8s 资源的 YAML"
+        height="70vh"
+      />
+      <template #footer>
+        <div class="dialog-footer">
+          <n-button size="small" @click="docEditShow = false">取消</n-button>
+          <n-button
+            size="small"
+            type="primary"
+            :loading="docEditSaving"
+            @click="saveDoc"
+          >
+            保存
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <n-modal
       v-model:show="editorShow"
       preset="card"
       :title="editorField?.label"
@@ -545,18 +525,10 @@ async function saveEditor() {
         height="380px"
       />
       <ShellEditor
-        v-else-if="editorField?.kind === 'text'"
+        v-else
         v-model="editorValue"
         label="DOCKERFILE"
         placeholder="Dockerfile 内容，如 FROM / COPY / RUN ..."
-        height="380px"
-      />
-      <ShellEditor
-        v-else
-        v-model="editorValue"
-        lang="json"
-        :label="editorField?.label"
-        placeholder="JSON 格式，留空则不配置"
         height="380px"
       />
       <template #footer>
@@ -712,44 +684,57 @@ async function saveEditor() {
   padding: 24px 0;
 }
 
-.ingress-table {
-  width: 100%;
-  overflow: hidden;
-  font-size: 13px;
-  border: 1px solid var(--n-border-color, #efeff5);
-  border-radius: 6px;
+.manifest-card {
+  margin-top: 20px;
 }
 
-.ingress-row {
-  display: grid;
-  grid-template-columns: 1.2fr 1fr 1fr;
-  gap: 12px;
+.manifest-head {
+  display: flex;
   align-items: center;
-  padding: 6px 12px;
+  margin-bottom: 12px;
 }
 
-.ingress-row + .ingress-row {
-  border-top: 1px solid var(--n-border-color, #efeff5);
+.manifest-title {
+  position: relative;
+  padding-left: 10px;
+  font-size: 15px;
+  font-weight: 600;
 }
 
-.ingress-head {
+.manifest-title::before {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 4px;
+  height: 14px;
+  content: "";
+  background: var(--primary-color, #18a058);
+  border-radius: 2px;
+  transform: translateY(-50%);
+}
+
+.manifest-hint {
+  margin-left: 12px;
   font-size: 12px;
   color: var(--n-text-color-disabled, #999);
-  background: rgba(250, 250, 252, 0.8);
 }
 
-.ingress-host {
-  font-weight: 500;
-  color: #2563eb;
-}
-
-.ingress-target {
-  font-family: monospace;
+.manifest-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
 }
 
 .dialog-footer {
   display: flex;
   gap: 12px;
   justify-content: flex-end;
+}
+</style>
+
+<!-- 弹窗被 teleport 到 body，需用非 scoped 样式覆盖 -->
+<style>
+.doc-edit-dialog .n-card-header__main {
+  font-size: 15px;
 }
 </style>
