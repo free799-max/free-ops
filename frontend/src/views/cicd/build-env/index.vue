@@ -42,6 +42,11 @@ function onTabChange(name: string) {
 </template>
 
 <style scoped>
+/* 撑满视口剩余高度，让内容区域紧贴底部（60px 顶栏 + 12/16px 内容 padding） */
+.page {
+  height: calc(100vh - 60px - 28px);
+}
+
 .build-env-tabs {
   display: flex;
   flex: 1;

@@ -10,6 +10,7 @@ import { useEventListener } from "@vueuse/core";
 import type { FormInst } from "naive-ui";
 import { useUserStoreHook } from "@/store/modules/user";
 import { initRouter, getTopMenu } from "@/router/utils";
+import { copyText } from "@/utils/copy";
 
 defineOptions({
   name: "Login"
@@ -26,6 +27,13 @@ const ruleForm = reactive({
   username: "admin",
   password: "admin123"
 });
+
+async function copyValue(text: string) {
+  const ok = await copyText(text);
+  message(ok ? `已复制：${text}` : "复制失败", {
+    type: ok ? "success" : "error"
+  });
+}
 
 const onLogin = async (formEl: FormInst | undefined) => {
   if (!formEl) return;
@@ -164,6 +172,20 @@ const inputThemeOverrides = {
             登录
           </n-button>
         </Motion>
+
+        <Motion :delay="300">
+          <p class="login-tip">
+            默认账号
+            <span class="copy-val" @click="copyValue(ruleForm.username)">
+              admin
+            </span>
+            密码
+            <span class="copy-val" @click="copyValue(ruleForm.password)">
+              admin123
+            </span>
+            （点击复制）
+          </p>
+        </Motion>
       </n-form>
     </div>
   </div>
@@ -299,6 +321,24 @@ const inputThemeOverrides = {
 
 .input-icon {
   color: #bbb;
+}
+
+.login-tip {
+  margin: 16px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.copy-val {
+  margin: 0 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--primary);
+  cursor: pointer;
+}
+
+.copy-val:hover {
+  text-decoration: underline;
 }
 
 .login-btn {

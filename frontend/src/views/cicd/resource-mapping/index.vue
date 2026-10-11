@@ -254,6 +254,26 @@ onMounted(load);
 </template>
 
 <style scoped>
+/* 撑满视口剩余高度，内容超出时在卡片区域内滚动（60px 顶栏 + 12/16px 内容 padding） */
+.page {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 60px - 28px);
+}
+
+.page :deep(.n-spin-container) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.page :deep(.n-spin-content) {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .rm-tip {
   display: flex;
   align-items: center;
