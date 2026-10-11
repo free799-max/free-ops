@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from "vue";
+import { computed, h, nextTick, onMounted, ref, watch } from "vue";
 import {
   NButton,
   NPopconfirm,
@@ -11,26 +11,36 @@ import {
   type FormInst,
   type FormRules
 } from "naive-ui";
+import Sortable from "sortablejs";
 import dayjs from "dayjs";
 import { message } from "@/utils/message";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import ShellEditor from "@/components/ShellEditor/index.vue";
+import CmdbResourceSelect from "../components/CmdbResourceSelect.vue";
 import {
   manageConfigExample,
   manageConfigLangLabel
 } from "../manageConfigExamples";
 import { BUILTIN_VARIABLES } from "../builtinVariables";
 import VariableDescTable from "../components/VariableDescTable.vue";
-import SnippetManageModal from "./SnippetManageModal.vue";
+import ContainerTemplateManageModal from "./ContainerTemplateManageModal.vue";
+import ResourceTemplateManageModal from "./ResourceTemplateManageModal.vue";
 import {
   createAppTemplate,
   deleteAppTemplate,
   getAppTemplates,
   getBaseImages,
+  getContainerTemplates,
+  getKubeResourceDefaults,
+  getResourceMappings,
   previewAppTemplate,
   updateAppTemplate,
+  type AppContainerTemplate,
   type AppTemplate,
-  type AppTemplateVariable
+  type AppTemplatePreviewKubeResult,
+  type AppTemplateVariable,
+  type KubeResourceKind,
+  type KubeResourcesConfig
 } from "@/api/cicd";
 
 defineOptions({ name: "CicdAppTemplate" });
@@ -46,37 +56,21 @@ interface VariableRow {
   default: any;
   required: boolean;
   choicesText: string;
+  /** type=choice 时的选项数据源（CMDB 资源类型 key），空 = 手动输入 choices */
+  resourceKey: string;
   description: string;
   /** 适用范围：all 通用 / server 仅服务器发布 / kube 仅容器发布 */
   scope: "all" | "server" | "kube";
-}
-
-interface ProbeForm {
-  path: string;
-  /** 端口号或 ${VAR} 参数引用，保存时数字转 number */
-  port: string;
-  initial_delay: number | null;
-  period: number | null;
-  timeout: number | null;
-  failure: number | null;
-}
-
-interface VolumeRow {
-  mountPath: string;
-  storage: string;
-  shared: boolean;
-}
-
-interface IngressRow {
-  host: string;
-  path: string;
-  port: string;
 }
 
 interface TemplateForm {
   name: string;
   dev_language: DevLanguage;
   description: string;
+  /** 适用区域（CMDB 区域标识），空 = 不限 */
+  origin: string;
+  /** 适用环境，空 = 不限 */
+  env: string;
   variables: VariableRow[];
   server: {
     build_command: string;
@@ -87,26 +81,16 @@ interface TemplateForm {
     manage_config: string;
   };
   kube: {
-    image_registry: string;
     base_image: string;
-    kube_cluster: string;
-    replicas: number | null;
-    /** 端口号或 ${VAR} 参数引用（如 ${APP_PORT}），保存时数字转 number */
-    ports: string[];
-    command: string;
-    args: string;
-    limits_cpu: string;
-    limits_memory: string;
-    requests_cpu: string;
-    requests_memory: string;
-    liveness: ProbeForm;
-    readiness: ProbeForm;
-    volumes: VolumeRow[];
-    ingress_rules: IngressRow[];
     build_command: string;
     dockerfile: string;
-    deploymentText: string;
-    serviceYamlText: string;
+    /** 镜像仓库 / K8s 集群（CMDB 资源标识） */
+    image_registry: string;
+    kube_cluster: string;
+    /** 6 种 K8s 资源开关与自定义模板（template 空串 = 用默认模板：平台级自定义优先，其次内置默认） */
+    resources: KubeResourcesConfig;
+    /** 附加容器：容器模板 name 列表 */
+    containers: string[];
   };
 }
 
@@ -147,6 +131,48 @@ const VAR_SCOPE_SUFFIX: Record<VariableRow["scope"], string> = {
   kube: "（仅容器发布）"
 };
 
+/** 适用环境选项（与应用发布的环境一致） */
+const ENV_OPTIONS = [
+  { label: "开发", value: "dev" },
+  { label: "测试", value: "test" },
+  { label: "预发", value: "staging" },
+  { label: "生产", value: "prod" }
+];
+
+/** 表单里的适用环境选项：「全部」存空串，应用模板时不限环境 */
+const ENV_FORM_OPTIONS = [{ label: "全部", value: "" }, ...ENV_OPTIONS];
+
+/** 资源清单：6 种 K8s 资源（顺序即展示顺序） */
+const KUBE_RESOURCE_KINDS: KubeResourceKind[] = [
+  "deployment",
+  "service",
+  "ingress",
+  "statefulset",
+  "configmap",
+  "secret"
+];
+
+const KUBE_RESOURCE_LABELS: Record<KubeResourceKind, string> = {
+  deployment: "Deployment",
+  service: "Service",
+  ingress: "Ingress",
+  statefulset: "StatefulSet",
+  configmap: "ConfigMap",
+  secret: "Secret"
+};
+
+/** 新建模板的默认资源组合：Deployment / Service 默认启用，模板空 = 用内置默认模板 */
+function defaultResources(): KubeResourcesConfig {
+  return {
+    deployment: { enabled: true, template: "" },
+    service: { enabled: true, template: "" },
+    ingress: { enabled: false, template: "" },
+    statefulset: { enabled: false, template: "" },
+    configmap: { enabled: false, template: "" },
+    secret: { enabled: false, template: "" }
+  };
+}
+
 const fmtTime = (v?: string) =>
   v ? dayjs(v).format("YYYY-MM-DD HH:mm:ss") : "-";
 
@@ -156,15 +182,18 @@ const rows = ref<AppTemplate[]>([]);
 const loading = ref(false);
 const keyword = ref("");
 const devLanguageFilter = ref<string>("");
-
-/** 模板片段管理弹窗 */
-const snippetDialog = ref(false);
+/** 适用范围过滤：区域 / 环境（空 = 不过滤；模板对应列表为空即「不限」时视为匹配） */
+const originFilter = ref<string | null>(null);
+const envFilter = ref<string | null>(null);
 
 const filteredRows = computed(() => {
   const kw = keyword.value.trim().toLowerCase();
   return rows.value.filter(r => {
     if (devLanguageFilter.value && r.dev_language !== devLanguageFilter.value)
       return false;
+    if (originFilter.value && r.origin && r.origin !== originFilter.value)
+      return false;
+    if (envFilter.value && r.env && r.env !== envFilter.value) return false;
     if (!kw) return true;
     return (
       r.name.toLowerCase().includes(kw) ||
@@ -192,22 +221,13 @@ const editing = ref<AppTemplate | null>(null);
 const saving = ref(false);
 const formRef = ref<FormInst | null>(null);
 
-function defaultProbe(): ProbeForm {
-  return {
-    path: "",
-    port: "",
-    initial_delay: 60,
-    period: 20,
-    timeout: 5,
-    failure: 1
-  };
-}
-
 function emptyForm(): TemplateForm {
   return {
     name: "",
     dev_language: "java",
     description: "",
+    origin: "",
+    env: "",
     variables: [],
     server: {
       build_command: "",
@@ -218,25 +238,13 @@ function emptyForm(): TemplateForm {
       manage_config: ""
     },
     kube: {
-      image_registry: "",
       base_image: "",
-      kube_cluster: "",
-      replicas: null,
-      ports: [],
-      command: "",
-      args: "",
-      limits_cpu: "",
-      limits_memory: "",
-      requests_cpu: "",
-      requests_memory: "",
-      liveness: defaultProbe(),
-      readiness: defaultProbe(),
-      volumes: [],
-      ingress_rules: [],
       build_command: "",
       dockerfile: "",
-      deploymentText: "",
-      serviceYamlText: ""
+      image_registry: "",
+      kube_cluster: "",
+      resources: defaultResources(),
+      containers: []
     }
   };
 }
@@ -261,15 +269,81 @@ const customVarItems = computed(() =>
     }))
 );
 
-/** 可引用的参数选项：配置项选择后以 ${VAR} 形式存储，应用模板时填写；仅容器发布的下拉不列服务器专用参数 */
+/** 可引用的自定义参数选项：配置项选择后以 ${VAR} 形式存储，应用模板时填写；仅容器发布的下拉不列服务器专用参数 */
 const varRefOptions = computed(() =>
   form.value.variables
     .filter(v => v.name.trim() && v.scope !== "server")
     .map(v => ({
-      label: `\${${v.name.trim()}}${v.label.trim() ? `（${v.label.trim()}）` : ""}`,
+      label: `\${${v.name.trim()}}`,
       value: `\${${v.name.trim()}}`
     }))
 );
+
+/** 自定义参数分组：镜像仓库 / K8s 集群等 CMDB 下拉中可引用 ${VAR} 参数 */
+const varRefGroup = computed(() =>
+  varRefOptions.value.length
+    ? [
+        {
+          type: "group" as const,
+          label: "自定义参数",
+          key: "vars",
+          children: varRefOptions.value
+        }
+      ]
+    : []
+);
+
+/** choice 参数的选项数据源：空 = 手动输入，其余为 CMDB 资源类型 */
+const resourceMappingOptions = ref<{ label: string; value: string }[]>([
+  { label: "手动输入", value: "" }
+]);
+let resourceMappingsLoaded = false;
+
+async function loadResourceMappings() {
+  if (resourceMappingsLoaded) return;
+  resourceMappingsLoaded = true;
+  try {
+    const r = await getResourceMappings();
+    resourceMappingOptions.value = [
+      { label: "手动输入", value: "" },
+      ...(r.data || []).map(m => ({ label: m.key_label, value: m.key }))
+    ];
+  } catch {
+    // 加载失败时仅保留手动输入
+  }
+}
+
+// ---------------- 参数定义：拖拽排序 ----------------
+
+const varListEl = ref<HTMLElement | null>(null);
+let varSortable: Sortable | null = null;
+
+function destroyVarSortable() {
+  varSortable?.destroy();
+  varSortable = null;
+}
+
+watch(dialog, async show => {
+  destroyVarSortable();
+  if (!show) return;
+  await nextTick();
+  if (!varListEl.value) return;
+  varSortable = Sortable.create(varListEl.value, {
+    animation: 150,
+    handle: ".var-drag",
+    onEnd: evt => {
+      const { oldIndex, newIndex } = evt;
+      if (oldIndex == null || newIndex == null || oldIndex === newIndex) return;
+      // 还原 sortable 的 DOM 改动，统一由 Vue 依据最新数据重渲染
+      (evt.from as HTMLElement).insertBefore(
+        evt.item,
+        evt.from.children[oldIndex] ?? null
+      );
+      const moved = form.value.variables.splice(oldIndex, 1)[0];
+      form.value.variables.splice(newIndex, 0, moved);
+    }
+  });
+});
 
 /** 变量说明默认折叠 */
 const varDescExpanded = ref<string[]>([]);
@@ -281,185 +355,129 @@ const rules: FormRules = {
   dev_language: { required: true, message: "请选择开发语言", trigger: "change" }
 };
 
-/** JSON 字段统一序列化为多行文本用于编辑 */
-function toJsonText(v: any): string {
-  if (v === null || v === undefined || v === "") return "";
-  if (typeof v === "string") return v;
-  return JSON.stringify(v, null, 2);
-}
+// ---------------- 资源清单：自定义模板编辑 ----------------
 
-// ---------------- 容器发布：容器配置（command/args/资源/探针/数据卷/Ingress） ----------------
+const resourceTplDialog = ref(false);
+const resourceTplKind = ref<KubeResourceKind>("deployment");
 
-/** 命令行拆分 / 拼接（空格分隔，引号可包裹带空格的元素） */
-function splitTokens(s: string): string[] {
-  const tokens: string[] = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(s))) tokens.push(m[1] ?? m[2] ?? m[3]);
-  return tokens;
-}
+/** 有效默认资源模板（平台级自定义优先于内置默认；首次打开弹窗时拉取，缓存全量 6 种） */
+const resourceDefaults = ref<Record<KubeResourceKind, string> | null>(null);
 
-function joinTokens(arr?: string[]): string {
-  return (arr || []).map(t => (/\s/.test(t) ? `"${t}"` : t)).join(" ");
-}
-
-function resetProbe(p: any): ProbeForm {
-  const d = defaultProbe();
-  if (!p) return d;
-  return {
-    path: p.httpGet?.path || "",
-    port: p.httpGet?.port != null ? String(p.httpGet.port) : "",
-    initial_delay: p.initialDelaySeconds ?? d.initial_delay,
-    period: p.periodSeconds ?? d.period,
-    timeout: p.timeoutSeconds ?? d.timeout,
-    failure: p.failureThreshold ?? d.failure
-  };
-}
-
-function buildProbe(p: ProbeForm) {
-  if (!p.path.trim()) return null;
-  const port = p.port.trim();
-  return {
-    httpGet: {
-      path: p.path.trim(),
-      port: EXACT_VAR_REF_RE.test(port) ? port : Number(port) || 80
-    },
-    initialDelaySeconds: p.initial_delay ?? 60,
-    periodSeconds: p.period ?? 20,
-    timeoutSeconds: p.timeout ?? 5,
-    failureThreshold: p.failure ?? 1
-  };
-}
-
-function parseIngressRules(ing: any): IngressRow[] {
-  const rows: IngressRow[] = [];
-  for (const r of ing?.spec?.rules || []) {
-    for (const p of r?.http?.paths || []) {
-      const port =
-        p?.backend?.service?.port?.number ?? p?.backend?.servicePort ?? "";
-      rows.push({
-        host: r.host || "",
-        path: p.path || "",
-        port: port === "" ? "" : String(port)
-      });
-    }
+async function loadResourceDefaults() {
+  if (resourceDefaults.value) return;
+  try {
+    const r = await getKubeResourceDefaults();
+    resourceDefaults.value = r.data || null;
+  } catch {
+    // 加载失败时退化为空白编辑
   }
-  return rows;
 }
 
-/** 高级配置默认折叠，有内容时自动展开 */
-const kubeAdvancedExpanded = ref<string[]>([]);
+/** 弹窗编辑缓冲：自定义模板原文，或默认模板的副本 */
+const resourceTplText = ref("");
 
-function syncKubeAdvanced() {
-  const k = form.value.kube;
-  kubeAdvancedExpanded.value =
-    k.volumes.length ||
-    k.ingress_rules.length ||
-    k.deploymentText.trim() ||
-    k.serviceYamlText.trim()
-      ? ["advanced"]
-      : [];
+async function openResourceTemplate(kind: KubeResourceKind) {
+  resourceTplKind.value = kind;
+  resourceTplDialog.value = true;
+  await loadResourceDefaults();
+  const custom = form.value.kube.resources[kind].template;
+  resourceTplText.value =
+    custom.trim() || !resourceDefaults.value
+      ? custom
+      : resourceDefaults.value[kind];
 }
 
-function addVolume(index: number) {
-  form.value.kube.volumes.splice(index + 1, 0, {
-    mountPath: "",
-    storage: "",
-    shared: false
-  });
+/** 当前弹窗内容是否与默认模板一致（一致则保存时仍记为默认模板） */
+const resourceTplIsDefault = computed(
+  () =>
+    !!resourceDefaults.value &&
+    resourceTplText.value === resourceDefaults.value[resourceTplKind.value]
+);
+
+/** 恢复默认：把编辑内容重置为默认模板副本 */
+function resetResourceTemplate() {
+  resourceTplText.value = resourceDefaults.value
+    ? resourceDefaults.value[resourceTplKind.value]
+    : "";
 }
 
-function removeVolume(index: number) {
-  form.value.kube.volumes.splice(index, 1);
+/** 完成：未修改默认内容或留空 → 存空串（继续用默认模板），否则存自定义文本 */
+function commitResourceTemplate() {
+  const text = resourceTplText.value;
+  form.value.kube.resources[resourceTplKind.value].template =
+    !text.trim() || resourceTplIsDefault.value ? "" : text;
+  resourceTplDialog.value = false;
 }
 
-function addIngressRule(index: number) {
-  form.value.kube.ingress_rules.splice(index + 1, 0, {
-    host: "",
-    path: "",
-    port: ""
-  });
-}
+// ---------------- 附加容器：容器模板选项 ----------------
 
-function removeIngressRule(index: number) {
-  form.value.kube.ingress_rules.splice(index, 1);
-}
+const containerTplOptions = ref<AppContainerTemplate[]>([]);
+let containerTplLoaded = false;
 
-/** 表单 → container JSON，全空时返回 undefined（不写入 kube_config） */
-function buildContainer(
-  k: TemplateForm["kube"]
-): Record<string, any> | undefined {
-  const c: Record<string, any> = {};
-  const command = splitTokens(k.command);
-  const args = splitTokens(k.args);
-  if (command.length) c.command = command;
-  if (args.length) c.args = args;
-  const limits = pickConfig({
-    cpu: k.limits_cpu.trim(),
-    memory: k.limits_memory.trim()
-  });
-  const requests = pickConfig({
-    cpu: k.requests_cpu.trim(),
-    memory: k.requests_memory.trim()
-  });
-  const resources: Record<string, any> = {};
-  if (Object.keys(limits).length) resources.limits = limits;
-  if (Object.keys(requests).length) resources.requests = requests;
-  if (Object.keys(resources).length) c.resources = resources;
-  const livenessProbe = buildProbe(k.liveness);
-  const readinessProbe = buildProbe(k.readiness);
-  if (livenessProbe) c.livenessProbe = livenessProbe;
-  if (readinessProbe) c.readinessProbe = readinessProbe;
-  const volumes = k.volumes
-    .filter(v => v.mountPath.trim())
-    .map(v => ({
-      mountPath: v.mountPath.trim(),
-      storage: v.storage.trim(),
-      shared: v.shared
-    }));
-  if (volumes.length) c.volumes = volumes;
-  return Object.keys(c).length ? c : undefined;
-}
-
-/** Ingress 规则行 → Ingress JSON（名称用 ${SYSTEM} 占位，应用模板时渲染） */
-function buildKubeIngress(rows: IngressRow[]): Record<string, any> | undefined {
-  const valid = rows.filter(r => r.host.trim());
-  if (!valid.length) return undefined;
-  const name = "${SYSTEM}";
-  const byHost: Record<string, any[]> = {};
-  for (const r of valid) {
-    const host = r.host.trim();
-    (byHost[host] ||= []).push({
-      path: r.path.trim() || "/",
-      pathType: "Prefix",
-      backend: {
-        service: { name, port: { number: Number(r.port) || 80 } }
-      }
-    });
+async function loadContainerTemplates(force = false) {
+  if (containerTplLoaded && !force) return;
+  containerTplLoaded = true;
+  try {
+    const r = await getContainerTemplates();
+    containerTplOptions.value = r.data || [];
+  } catch {
+    // 加载失败时仅不展示选项
   }
-  return {
-    kind: "Ingress",
-    metadata: { name, labels: { app: name } },
-    spec: {
-      rules: Object.entries(byHost).map(([host, paths]) => ({
-        host,
-        http: { paths }
-      }))
-    }
-  };
+}
+
+/** 按 init/sidecar 分组的附加容器选项（value 用 name，模板按名引用） */
+const containerSelectOptions = computed(() => {
+  const groups = [
+    { label: "初始化容器", key: "init", category: "init" },
+    { label: "边车容器", key: "sidecar", category: "sidecar" }
+  ] as const;
+  return groups
+    .map(g => ({
+      type: "group" as const,
+      label: g.label,
+      key: g.key,
+      children: containerTplOptions.value
+        .filter(t => t.category === g.category)
+        .map(t => ({
+          label: t.description ? `${t.name}（${t.description}）` : t.name,
+          value: t.name
+        }))
+    }))
+    .filter(g => g.children.length);
+});
+
+/** 容器模板管理弹窗 */
+const containerTplDialog = ref(false);
+
+/** 资源模板管理弹窗 */
+const resourceTplManageDialog = ref(false);
+
+/** 平台级资源模板变更后，清空默认模板缓存（下次打开「查看/自定义」重新拉取） */
+function onResourceTemplatesChanged() {
+  resourceDefaults.value = null;
 }
 
 function fillFromRow(row: AppTemplate): TemplateForm {
   const base = emptyForm();
   const s = row.server_config || {};
   const k = row.kube_config || {};
-  const container = k.container || {};
-  const resources = container.resources || {};
+  const resources = defaultResources();
+  for (const kind of KUBE_RESOURCE_KINDS) {
+    const r = k.resources?.[kind];
+    if (r && typeof r === "object") {
+      resources[kind] = {
+        enabled: r.enabled !== false,
+        template: typeof r.template === "string" ? r.template : ""
+      };
+    }
+  }
   return {
     ...base,
     name: row.name,
     dev_language: row.dev_language,
     description: row.description || "",
+    origin: row.origin || "",
+    env: row.env || "",
     variables: (row.variables || []).map(v => ({
       name: v.name,
       label: v.label || "",
@@ -467,6 +485,7 @@ function fillFromRow(row: AppTemplate): TemplateForm {
       default: v.default ?? (v.type === "bool" ? false : ""),
       required: !!v.required,
       choicesText: (v.choices || []).join(","),
+      resourceKey: v.resource_key || "",
       description: v.description || "",
       scope: v.scope ?? "all"
     })),
@@ -479,29 +498,13 @@ function fillFromRow(row: AppTemplate): TemplateForm {
       manage_config: s.manage_config ?? ""
     },
     kube: {
-      image_registry: k.image_registry ?? "",
       base_image: k.base_image ?? "",
-      kube_cluster: k.kube_cluster ?? "",
-      replicas: k.replicas ?? null,
-      ports: Array.isArray(k.ports) ? k.ports.map(String) : [],
-      command: joinTokens(container.command),
-      args: joinTokens(container.args),
-      limits_cpu: resources.limits?.cpu ?? "",
-      limits_memory: resources.limits?.memory ?? "",
-      requests_cpu: resources.requests?.cpu ?? "",
-      requests_memory: resources.requests?.memory ?? "",
-      liveness: resetProbe(container.livenessProbe),
-      readiness: resetProbe(container.readinessProbe),
-      volumes: (container.volumes || []).map((v: any) => ({
-        mountPath: v.mountPath || "",
-        storage: v.storage || "",
-        shared: !!v.shared
-      })),
-      ingress_rules: parseIngressRules(k.ingress),
       build_command: k.build_command ?? "",
       dockerfile: k.dockerfile ?? "",
-      deploymentText: toJsonText(k.deployment),
-      serviceYamlText: toJsonText(k.service_yaml)
+      image_registry: k.image_registry ?? "",
+      kube_cluster: k.kube_cluster ?? "",
+      resources,
+      containers: Array.isArray(k.containers) ? [...k.containers] : []
     }
   };
 }
@@ -509,18 +512,22 @@ function fillFromRow(row: AppTemplate): TemplateForm {
 function openCreate() {
   editing.value = null;
   form.value = emptyForm();
+  releaseTab.value = "server";
   debugResult.value = null;
-  kubeAdvancedExpanded.value = [];
   loadBaseImages();
+  loadContainerTemplates();
+  loadResourceMappings();
   dialog.value = true;
 }
 
 function openEdit(row: AppTemplate) {
   editing.value = row;
   form.value = fillFromRow(row);
-  initDebug();
-  syncKubeAdvanced();
+  releaseTab.value = "server";
+  debugResult.value = null;
   loadBaseImages();
+  loadContainerTemplates();
+  loadResourceMappings();
   dialog.value = true;
 }
 
@@ -528,9 +535,11 @@ function openCopy(row: AppTemplate) {
   editing.value = null;
   form.value = fillFromRow(row);
   form.value.name = `${row.name}-副本`;
+  releaseTab.value = "server";
   debugResult.value = null;
-  syncKubeAdvanced();
   loadBaseImages();
+  loadContainerTemplates();
+  loadResourceMappings();
   dialog.value = true;
 }
 
@@ -553,13 +562,13 @@ async function loadBaseImages() {
   }
 }
 
-/** 基础镜像选项：已定义参数（${VAR} 引用）+ 构建环境基础镜像，也可手动输入 */
+/** 基础镜像选项：自定义参数（${VAR} 引用）+ 构建环境基础镜像，也可手动输入 */
 const baseImageMergedOptions = computed(() => [
   ...(varRefOptions.value.length
     ? [
         {
           type: "group" as const,
-          label: "参数（应用模板时填写）",
+          label: "自定义参数",
           key: "vars",
           children: varRefOptions.value
         }
@@ -587,6 +596,7 @@ function addVariable() {
     default: "",
     required: false,
     choicesText: "",
+    resourceKey: "",
     description: "",
     scope: "all"
   });
@@ -609,19 +619,64 @@ function parseChoices(text: string): string[] {
 
 // ---------------- 渲染调试 ----------------
 
-const debugReleaseType = ref<"server" | "kube">("server");
+/** 当前发布配置 tab（server/kube），渲染调试跟随它 */
+const releaseTab = ref<"server" | "kube">("server");
+const debugDialog = ref(false);
 const debugParams = ref<Record<string, any>>({});
+/** 内置变量：真实发布时由系统注入，调试时手动指定 */
+const debugContext = ref<Record<string, any>>({});
 const debugResult = ref<Record<string, any> | null>(null);
 const debugging = ref(false);
 
-function initDebug() {
+/** 调试时可填的内置变量及演示值（与 build_template_context 注入一致 + IMAGE_TAG） */
+const DEBUG_BUILTIN_DEFAULTS: Record<string, string> = {
+  PROJECT: "demo-project",
+  SYSTEM: "demo-system",
+  APP_NAME: "demo-app"
+};
+
+/** 参数在当前发布类型下是否可见（与真实发布一致：all 通用，server/kube 专用） */
+function debugScopeVisible(v: VariableRow) {
+  const scope = v.scope ?? "all";
+  return scope === "all" || scope === releaseTab.value;
+}
+
+const debugVariables = computed(() =>
+  form.value.variables.filter(v => v.name.trim() && debugScopeVisible(v))
+);
+
+/** 切换发布类型时清空上次结果，避免 server/kube 结果混显 */
+watch(releaseTab, () => {
+  debugResult.value = null;
+});
+
+/** 参数/内置变量变化自动重新渲染（防抖），弹窗打开时才生效 */
+let debugTimer: ReturnType<typeof setTimeout> | null = null;
+watch(
+  [debugParams, debugContext],
+  () => {
+    if (!debugDialog.value) return;
+    if (debugTimer) clearTimeout(debugTimer);
+    debugTimer = setTimeout(runPreview, 500);
+  },
+  { deep: true }
+);
+
+function openDebug() {
   const params: Record<string, any> = {};
   for (const v of form.value.variables) {
-    if (!v.name.trim()) continue;
+    if (!v.name.trim() || !debugScopeVisible(v)) continue;
     params[v.name.trim()] = v.default ?? (v.type === "bool" ? false : "");
   }
   debugParams.value = params;
+  const ctx: Record<string, any> = {};
+  for (const b of BUILTIN_VARIABLES) {
+    ctx[b.name] = DEBUG_BUILTIN_DEFAULTS[b.name] ?? "";
+  }
+  debugContext.value = ctx;
   debugResult.value = null;
+  debugDialog.value = true;
+  runPreview();
 }
 
 async function runPreview() {
@@ -629,8 +684,9 @@ async function runPreview() {
   debugging.value = true;
   try {
     const r = await previewAppTemplate(editing.value.id, {
-      release_type: debugReleaseType.value,
-      params: debugParams.value
+      release_type: releaseTab.value,
+      params: debugParams.value,
+      context: debugContext.value
     });
     debugResult.value = r.data;
   } catch (e: any) {
@@ -639,6 +695,13 @@ async function runPreview() {
     debugging.value = false;
   }
 }
+
+/** kube 渲染结果：{config, manifest_yaml, documents} */
+const debugKubeResult = computed(() =>
+  releaseTab.value === "kube" && debugResult.value
+    ? (debugResult.value as AppTemplatePreviewKubeResult)
+    : null
+);
 
 // ---------------- 保存 ----------------
 
@@ -653,30 +716,6 @@ function pickConfig(obj: Record<string, any>): Record<string, any> {
   return out;
 }
 
-/**
- * 解析对象类配置文本框：空文本 → undefined（不写入）；合法 JSON → 解析为
- * 对象；其余按 Jinja/YAML 模板文本原样保存，由后端渲染时校验并解析回对象
- */
-function parseJsonField(text: string): any {
-  const t = text.trim();
-  if (!t) return undefined;
-  try {
-    return JSON.parse(t);
-  } catch {
-    return t;
-  }
-}
-
-/** 整体恰为单个 ${VAR} 参数引用（端口等需保留类型、延后渲染的场景） */
-const EXACT_VAR_REF_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/;
-
-/** Deployment / Service YAML 文本框使用说明（{{ }} 写在字符串里避免被 Vue 误判为插值） */
-const KUBE_TPL_HELP_1 =
-  '可填 JSON 或 Jinja + YAML 模板文本：{{ VAR }} 输出参数值，{% if %} / {% for %} 控制结构；引用「模板片段」用 {{ include("片段名") | indent(2, true) }}（indent 数字换成目标层级的缩进空格数）或语句式 {% include "片段名" %}（片段按原样插入，需自行对齐缩进）；渲染结果为空（如 {% if %} 条件未命中）表示不生成该资源';
-const KUBE_TPL_HELP_2 =
-  '条件开关：kube_config 中加 <key>_enabled 兄弟键（如 deployment_enabled），值为 false / "false" / "0" 或 ${VAR} 引用 bool 参数时不生成该资源；${VAR} 整体引用保留类型（端口等场景）';
-
-/** 扫描 server/kube 配置中引用了但未在「参数定义」里声明的参数名（内置变量除外） */
 /** 收集配置对象中引用的全部 ${VAR} 变量名 */
 function collectVarRefs(obj: any): Set<string> {
   const refs = new Set<string>();
@@ -694,6 +733,7 @@ function collectVarRefs(obj: any): Set<string> {
   return refs;
 }
 
+/** 扫描 server/kube 配置中引用了但未在「参数定义」里声明的参数名（内置变量除外） */
 function findMissingVarRefs(): string[] {
   const defined = new Set([
     ...BUILTIN_VARIABLES.map(v => v.name),
@@ -706,18 +746,11 @@ function findMissingVarRefs(): string[] {
   return [...refs].filter(n => !defined.has(n));
 }
 
-/** 把配置中引用但未声明的参数加入「参数定义」；端口类引用推断为数字类型，适用范围按引用位置推断 */
+/** 把配置中引用但未声明的参数加入「参数定义」；适用范围按引用位置推断 */
 function addMissingVariables(names: string[]) {
-  const k = form.value.kube;
-  const numberRefs = new Set([
-    ...k.ports.map(p => p.trim()),
-    k.liveness.port.trim(),
-    k.readiness.port.trim()
-  ]);
   const serverRefs = collectVarRefs(form.value.server);
   const kubeRefs = collectVarRefs(form.value.kube);
   for (const name of names) {
-    const isNumber = numberRefs.has(`\${${name}}`);
     const scope: VariableRow["scope"] = serverRefs.has(name)
       ? kubeRefs.has(name)
         ? "all"
@@ -726,10 +759,11 @@ function addMissingVariables(names: string[]) {
     form.value.variables.push({
       name,
       label: "",
-      type: isNumber ? "number" : "string",
-      default: isNumber ? null : "",
+      type: "string",
+      default: "",
       required: false,
       choicesText: "",
+      resourceKey: "",
       description: "",
       scope
     });
@@ -752,7 +786,7 @@ async function save() {
   if (missingRefs.length) {
     nDialog.warning({
       title: "存在未定义的参数",
-      content: `配置中引用了未定义的参数：${missingRefs.map(n => `\${${n}}`).join("、")}。可自动加入「参数定义」（端口处引用按数字类型）并继续保存，或取消后手动调整。`,
+      content: `配置中引用了未定义的参数：${missingRefs.map(n => `\${${n}}`).join("、")}。可自动加入「参数定义」并继续保存，或取消后手动调整。`,
       positiveText: "自动添加并保存",
       negativeText: "取消",
       onPositiveClick: () => {
@@ -762,67 +796,44 @@ async function save() {
     });
     return;
   }
-  const kubeExtra: Record<string, any> = {};
-  const deployment = parseJsonField(form.value.kube.deploymentText);
-  const serviceYaml = parseJsonField(form.value.kube.serviceYamlText);
-  if (deployment !== undefined) kubeExtra.deployment = deployment;
-  if (serviceYaml !== undefined) kubeExtra.service_yaml = serviceYaml;
   const variables: AppTemplateVariable[] = form.value.variables.map(v => ({
     name: v.name.trim(),
     label: v.label.trim(),
     type: v.type,
     default: v.default,
     required: v.required,
-    choices: v.type === "choice" ? parseChoices(v.choicesText) : [],
+    choices:
+      v.type === "choice" && !v.resourceKey ? parseChoices(v.choicesText) : [],
+    ...(v.type === "choice" && v.resourceKey
+      ? { resource_key: v.resourceKey }
+      : {}),
     description: v.description.trim(),
     scope: v.scope
   }));
   const k = form.value.kube;
-  const isValidPort = (p: string) =>
-    EXACT_VAR_REF_RE.test(p) ||
-    (Number.isInteger(Number(p)) && Number(p) > 0 && Number(p) <= 65535);
-  const badPort = k.ports
-    .map(p => String(p).trim())
-    .filter(Boolean)
-    .find(p => !isValidPort(p));
-  if (badPort) {
-    message(`端口「${badPort}」无效：请填端口号或 \${VAR} 参数引用`, {
-      type: "warning"
-    });
-    return;
-  }
-  const badProbePort = (
-    [
-      ["存活", k.liveness],
-      ["就绪", k.readiness]
-    ] as const
-  ).find(
-    ([, probe]) =>
-      probe.path.trim() && probe.port.trim() && !isValidPort(probe.port.trim())
-  );
-  if (badProbePort) {
-    message(
-      `健康检查（${badProbePort[0]}）端口「${badProbePort[1].port.trim()}」无效：请填端口号或 \${VAR} 参数引用`,
-      { type: "warning" }
-    );
-    return;
-  }
-  const ports = k.ports
-    .map(p => String(p).trim())
-    .filter(Boolean)
-    .map(p => (EXACT_VAR_REF_RE.test(p) ? p : Number(p)));
   const server_config = pickConfig(form.value.server);
+  const resources: KubeResourcesConfig = {
+    deployment: { enabled: false, template: "" },
+    service: { enabled: false, template: "" },
+    ingress: { enabled: false, template: "" },
+    statefulset: { enabled: false, template: "" },
+    configmap: { enabled: false, template: "" },
+    secret: { enabled: false, template: "" }
+  };
+  for (const kind of KUBE_RESOURCE_KINDS) {
+    resources[kind] = {
+      enabled: k.resources[kind].enabled,
+      template: k.resources[kind].template.trim()
+    };
+  }
   const kube_config = pickConfig({
-    image_registry: k.image_registry,
     base_image: k.base_image,
-    kube_cluster: k.kube_cluster,
-    replicas: k.replicas ?? undefined,
-    ports,
-    container: buildContainer(k),
-    ingress: buildKubeIngress(k.ingress_rules),
     build_command: k.build_command,
     dockerfile: k.dockerfile,
-    ...kubeExtra
+    image_registry: k.image_registry,
+    kube_cluster: k.kube_cluster,
+    resources,
+    containers: k.containers
   });
   saving.value = true;
   try {
@@ -830,6 +841,8 @@ async function save() {
       name: form.value.name.trim(),
       dev_language: form.value.dev_language,
       description: form.value.description,
+      origin: form.value.origin,
+      env: form.value.env,
       variables,
       server_config,
       kube_config
@@ -1024,12 +1037,34 @@ onMounted(load);
         style="width: 130px"
         :options="LANGUAGE_OPTIONS"
       />
+      <CmdbResourceSelect
+        :value="originFilter"
+        resource-key="region"
+        size="small"
+        placeholder="适用区域"
+        style="width: 160px"
+        @update:value="v => (originFilter = (v as string) || null)"
+      />
+      <n-select
+        v-model:value="envFilter"
+        clearable
+        size="small"
+        placeholder="适用环境"
+        style="width: 120px"
+        :options="ENV_OPTIONS"
+      />
       <div class="toolbar-right">
-        <n-button size="small" @click="snippetDialog = true">
+        <n-button size="small" @click="containerTplDialog = true">
           <template #icon>
-            <IconifyIconOnline icon="ri:puzzle-line" />
+            <IconifyIconOnline icon="ri:instance-line" />
           </template>
-          模板片段
+          容器模板
+        </n-button>
+        <n-button size="small" @click="resourceTplManageDialog = true">
+          <template #icon>
+            <IconifyIconOnline icon="ri:file-list-3-line" />
+          </template>
+          资源模板
         </n-button>
         <n-button type="primary" size="small" @click="openCreate">
           新建应用模板
@@ -1082,6 +1117,24 @@ onMounted(load);
               <n-radio-button value="rust">Rust</n-radio-button>
             </n-radio-group>
           </n-form-item-gi>
+          <n-form-item-gi label="适用区域">
+            <CmdbResourceSelect
+              :value="form.origin"
+              resource-key="region"
+              :extra-options="[{ label: '全部', value: '' }]"
+              placeholder="全部 = 不限区域"
+              @update:value="v => (form.origin = (v as string) || '')"
+            />
+          </n-form-item-gi>
+          <n-form-item-gi label="适用环境">
+            <n-select
+              :value="form.env"
+              clearable
+              :options="ENV_FORM_OPTIONS"
+              placeholder="全部 = 不限环境"
+              @update:value="v => (form.env = (v as string) || '')"
+            />
+          </n-form-item-gi>
           <n-form-item-gi label="描述" :span="2">
             <n-input
               v-model:value="form.description"
@@ -1096,86 +1149,97 @@ onMounted(load);
           <div class="var-panel">
             <template v-if="form.variables.length">
               <div class="var-row var-row--head">
+                <span class="var-cell var-drag" />
                 <span class="var-cell var-name">变量名</span>
                 <span class="var-cell var-label">展示名</span>
                 <span class="var-cell var-type">类型</span>
                 <span class="var-cell var-scope">适用范围</span>
                 <span class="var-cell var-default">默认值</span>
                 <span class="var-cell var-required">必填</span>
-                <span class="var-cell var-choices">可选项（逗号分隔）</span>
-                <span class="var-cell var-desc">参数说明</span>
+                <span class="var-cell var-choices">可选项</span>
                 <span class="var-cell var-op" />
               </div>
-              <div
-                v-for="(v, idx) in form.variables"
-                :key="idx"
-                class="var-row"
-              >
-                <n-input
-                  v-model:value="v.name"
-                  placeholder="如 PROFILE"
-                  class="var-cell var-name"
-                />
-                <n-input
-                  v-model:value="v.label"
-                  placeholder="展示名"
-                  class="var-cell var-label"
-                />
-                <n-select
-                  v-model:value="v.type"
-                  :options="VAR_TYPE_OPTIONS"
-                  class="var-cell var-type"
-                  @update:value="onVarTypeChange(v)"
-                />
-                <n-select
-                  v-model:value="v.scope"
-                  :options="VAR_SCOPE_OPTIONS"
-                  class="var-cell var-scope"
-                />
-                <n-switch
-                  v-if="v.type === 'bool'"
-                  v-model:value="v.default"
-                  class="var-cell var-default"
-                />
-                <n-input-number
-                  v-else-if="v.type === 'number'"
-                  v-model:value="v.default"
-                  class="var-cell var-default"
-                  :show-button="false"
-                />
-                <n-input
-                  v-else
-                  v-model:value="v.default"
-                  placeholder="默认值"
-                  class="var-cell var-default"
-                />
-                <n-switch
-                  v-model:value="v.required"
-                  class="var-cell var-required"
-                />
-                <n-input
-                  v-model:value="v.choicesText"
-                  :disabled="v.type !== 'choice'"
-                  placeholder="如 test,prod"
-                  class="var-cell var-choices"
-                />
-                <n-input
-                  v-model:value="v.description"
-                  placeholder="说明该参数的含义与用途"
-                  class="var-cell var-desc"
-                />
-                <n-button
-                  quaternary
-                  circle
-                  size="small"
-                  type="error"
-                  class="var-cell var-op"
-                  @click="removeVariable(idx)"
+              <div ref="varListEl">
+                <div
+                  v-for="(v, idx) in form.variables"
+                  :key="idx"
+                  class="var-row"
                 >
-                  <template #icon>
-                    <IconifyIconOnline icon="ri:delete-bin-line" />
-                  </template>
-                </n-button>
+                  <span class="var-cell var-drag" title="拖拽排序">
+                    <IconifyIconOnline icon="ri:draggable" />
+                  </span>
+                  <n-input
+                    v-model:value="v.name"
+                    placeholder="如 PROFILE"
+                    class="var-cell var-name"
+                  />
+                  <n-input
+                    v-model:value="v.label"
+                    placeholder="展示名"
+                    class="var-cell var-label"
+                  />
+                  <n-select
+                    v-model:value="v.type"
+                    :options="VAR_TYPE_OPTIONS"
+                    class="var-cell var-type"
+                    @update:value="onVarTypeChange(v)"
+                  />
+                  <n-select
+                    v-model:value="v.scope"
+                    :options="VAR_SCOPE_OPTIONS"
+                    class="var-cell var-scope"
+                  />
+                  <n-switch
+                    v-if="v.type === 'bool'"
+                    v-model:value="v.default"
+                    class="var-cell var-default"
+                  />
+                  <n-input-number
+                    v-else-if="v.type === 'number'"
+                    v-model:value="v.default"
+                    class="var-cell var-default"
+                    :show-button="false"
+                  />
+                  <n-input
+                    v-else
+                    v-model:value="v.default"
+                    placeholder="默认值"
+                    class="var-cell var-default"
+                  />
+                  <n-switch
+                    v-model:value="v.required"
+                    class="var-cell var-required"
+                  />
+                  <div class="var-cell var-choices">
+                    <template v-if="v.type === 'choice'">
+                      <n-select
+                        v-model:value="v.resourceKey"
+                        :options="resourceMappingOptions"
+                        placeholder="来源"
+                        class="var-choices-source"
+                      />
+                      <n-input
+                        v-if="!v.resourceKey"
+                        v-model:value="v.choicesText"
+                        placeholder="如 test,prod"
+                        class="var-choices-text"
+                      />
+                    </template>
+                    <n-input v-else disabled placeholder="单选类型可配" />
+                  </div>
+                  <n-button
+                    quaternary
+                    circle
+                    size="small"
+                    type="error"
+                    class="var-cell var-op"
+                    @click="removeVariable(idx)"
+                  >
+                    <template #icon>
+                      <IconifyIconOnline icon="ri:delete-bin-line" />
+                    </template>
+                  </n-button>
+                </div>
               </div>
             </template>
             <n-empty
@@ -1220,7 +1284,7 @@ onMounted(load);
           </n-collapse-item>
         </n-collapse>
 
-        <n-tabs type="line">
+        <n-tabs v-model:value="releaseTab" type="line">
           <n-tab-pane name="server" tab="服务器发布">
             <n-grid :cols="2" :x-gap="20">
               <n-form-item-gi label="构建命令" :span="2">
@@ -1285,7 +1349,7 @@ onMounted(load);
                     tag
                     clearable
                     :options="baseImageMergedOptions"
-                    placeholder="选择参数（${VAR}）、基础镜像，或手动输入"
+                    placeholder="选择自定义参数（${VAR}）、基础镜像，或手动输入"
                   />
                 </n-form-item-gi>
                 <n-form-item-gi label="构建命令" :span="2">
@@ -1309,367 +1373,106 @@ onMounted(load);
               <div class="section-title">部署配置</div>
               <n-grid :cols="2" :x-gap="20">
                 <n-form-item-gi label="镜像仓库">
-                  <n-select
-                    v-model:value="form.kube.image_registry"
-                    filterable
-                    tag
-                    clearable
-                    :options="varRefOptions"
-                    placeholder="选择参数（${VAR}）或手动输入"
+                  <CmdbResourceSelect
+                    :value="form.kube.image_registry"
+                    resource-key="image_registry"
+                    :extra-options="varRefGroup"
+                    placeholder="选择自定义参数（${VAR}）或镜像仓库（CMDB）"
+                    @update:value="
+                      v => (form.kube.image_registry = (v as string) || '')
+                    "
                   />
                 </n-form-item-gi>
                 <n-form-item-gi label="K8s 集群">
-                  <n-select
-                    v-model:value="form.kube.kube_cluster"
-                    filterable
-                    tag
-                    clearable
-                    :options="varRefOptions"
-                    placeholder="选择参数（${VAR}）或手动输入"
+                  <CmdbResourceSelect
+                    :value="form.kube.kube_cluster"
+                    resource-key="k8s_cluster"
+                    :extra-options="varRefGroup"
+                    placeholder="选择自定义参数（${VAR}）或 K8s 集群（CMDB）"
+                    @update:value="
+                      v => (form.kube.kube_cluster = (v as string) || '')
+                    "
                   />
-                </n-form-item-gi>
-                <n-form-item-gi label="副本数">
-                  <n-input-number
-                    v-model:value="form.kube.replicas"
-                    :min="1"
-                    placeholder="如 1"
-                    style="width: 100%"
-                  />
-                </n-form-item-gi>
-                <n-form-item-gi>
-                  <template #label>
-                    端口
-                    <n-tooltip>
-                      <template #trigger>
-                        <IconifyIconOnline
-                          icon="ri:question-line"
-                          class="hint-icon"
-                        />
-                      </template>
-                      可填端口号或自定义参数（${参数名}）
-                    </n-tooltip>
-                  </template>
-                  <n-dynamic-tags v-model:value="form.kube.ports" :max="20" />
                 </n-form-item-gi>
               </n-grid>
             </div>
 
             <div class="form-section">
-              <div class="section-title">容器配置</div>
-              <n-grid :cols="2" :x-gap="20">
-                <n-form-item-gi label="启动命令">
-                  <n-input
-                    v-model:value="form.kube.command"
-                    placeholder="如 java -Xms512m -Xmx1024m -jar /app/app.jar，可留空"
+              <div class="section-title">
+                资源清单
+                <n-tooltip :style="{ maxWidth: '340px' }">
+                  <template #trigger>
+                    <n-icon class="help-icon">
+                      <IconifyIconOnline icon="ri:information-line" />
+                    </n-icon>
+                  </template>
+                  勾选需要生成的资源，默认按平台级资源模板渲染，点「查看/自定义」为本模板单独修改。模板支持
+                  ${VAR} 占位符与 Jinja
+                  语法；副本数、端口等在「参数定义」中声明为自定义参数（如
+                  REPLICAS、APP_PORT），在资源模板中直接引用。
+                </n-tooltip>
+              </div>
+              <div class="resource-table">
+                <div
+                  v-for="kind in KUBE_RESOURCE_KINDS"
+                  :key="kind"
+                  class="resource-row"
+                >
+                  <span class="resource-name">
+                    {{ KUBE_RESOURCE_LABELS[kind] }}
+                  </span>
+                  <n-switch
+                    v-model:value="form.kube.resources[kind].enabled"
+                    size="small"
                   />
-                </n-form-item-gi>
-                <n-form-item-gi label="启动参数">
-                  <n-input
-                    v-model:value="form.kube.args"
-                    placeholder="如 --spring.profiles.active=prod，可留空"
-                  />
-                </n-form-item-gi>
-                <n-form-item-gi label="资源限额" :span="2">
-                  <div class="inline-fields">
-                    <span class="sub-label">CPU</span>
-                    <n-input
-                      v-model:value="form.kube.limits_cpu"
-                      class="sub-input"
-                      placeholder="如 1"
-                    />
-                    <span class="sub-label">内存</span>
-                    <n-input
-                      v-model:value="form.kube.limits_memory"
-                      class="sub-input"
-                      placeholder="如 1024M"
-                    />
-                  </div>
-                </n-form-item-gi>
-                <n-form-item-gi label="资源请求" :span="2">
-                  <div class="inline-fields">
-                    <span class="sub-label">CPU</span>
-                    <n-input
-                      v-model:value="form.kube.requests_cpu"
-                      class="sub-input"
-                      placeholder="如 100m"
-                    />
-                    <span class="sub-label">内存</span>
-                    <n-input
-                      v-model:value="form.kube.requests_memory"
-                      class="sub-input"
-                      placeholder="如 512M"
-                    />
-                  </div>
-                </n-form-item-gi>
-                <n-form-item-gi label="健康检查" :span="2">
-                  <div class="probe-table">
-                    <span class="probe-th" />
-                    <span class="probe-th th-grow">检测路径</span>
-                    <span class="probe-th">端口</span>
-                    <span class="probe-th th-sec">延迟（秒）</span>
-                    <span class="probe-th th-sec">频率（秒）</span>
-                    <span class="probe-th th-sec">超时（秒）</span>
-                    <span class="probe-th">阈值</span>
-
-                    <span class="probe-rh">存活</span>
-                    <n-input
-                      v-model:value="form.kube.liveness.path"
-                      placeholder="如 /healthz，留空则不启用"
-                    />
-                    <n-input
-                      v-model:value="form.kube.liveness.port"
-                      placeholder="80"
-                    />
-                    <n-input-number
-                      v-model:value="form.kube.liveness.initial_delay"
-                      :show-button="false"
-                      :min="0"
-                    />
-                    <n-input-number
-                      v-model:value="form.kube.liveness.period"
-                      :show-button="false"
-                      :min="1"
-                    />
-                    <n-input-number
-                      v-model:value="form.kube.liveness.timeout"
-                      :show-button="false"
-                      :min="1"
-                    />
-                    <n-input-number
-                      v-model:value="form.kube.liveness.failure"
-                      :show-button="false"
-                      :min="1"
-                    />
-
-                    <span class="probe-rh">就绪</span>
-                    <n-input
-                      v-model:value="form.kube.readiness.path"
-                      placeholder="如 /healthz，留空则不启用"
-                    />
-                    <n-input
-                      v-model:value="form.kube.readiness.port"
-                      placeholder="80"
-                    />
-                    <n-input-number
-                      v-model:value="form.kube.readiness.initial_delay"
-                      :show-button="false"
-                      :min="0"
-                    />
-                    <n-input-number
-                      v-model:value="form.kube.readiness.period"
-                      :show-button="false"
-                      :min="1"
-                    />
-                    <n-input-number
-                      v-model:value="form.kube.readiness.timeout"
-                      :show-button="false"
-                      :min="1"
-                    />
-                    <n-input-number
-                      v-model:value="form.kube.readiness.failure"
-                      :show-button="false"
-                      :min="1"
-                    />
-                  </div>
-                </n-form-item-gi>
-              </n-grid>
+                  <n-tag
+                    v-if="form.kube.resources[kind].template.trim()"
+                    size="small"
+                    type="warning"
+                    :bordered="false"
+                  >
+                    自定义
+                  </n-tag>
+                  <n-tag v-else size="small" :bordered="false">默认模板</n-tag>
+                  <n-button
+                    size="tiny"
+                    secondary
+                    @click="openResourceTemplate(kind)"
+                  >
+                    查看/自定义
+                  </n-button>
+                </div>
+              </div>
             </div>
 
-            <n-collapse
-              v-model:expanded-names="kubeAdvancedExpanded"
-              arrow-placement="right"
-              class="advanced-collapse"
-            >
-              <n-collapse-item name="advanced">
-                <template #header>
-                  <div class="section-title collapse-title">高级配置</div>
-                </template>
-                <n-form-item label="数据卷">
-                  <div class="kv-table">
-                    <div class="kv-table-head">
-                      <span class="col-grow">容器内路径</span>
-                      <span class="col-mid">数据卷大小(G)</span>
-                      <span class="col-switch">是否共享</span>
-                      <span class="col-action" />
-                    </div>
-                    <div
-                      v-for="(row, index) in form.kube.volumes"
-                      :key="index"
-                      class="kv-table-row"
-                    >
-                      <n-input
-                        v-model:value="row.mountPath"
-                        class="col-grow"
-                        placeholder="请输入容器内路径"
-                      />
-                      <n-input
-                        v-model:value="row.storage"
-                        class="col-mid"
-                        placeholder="如 10G"
-                      />
-                      <n-switch v-model:value="row.shared" class="col-switch" />
-                      <span class="col-action">
-                        <IconifyIconOnline
-                          icon="ri:indeterminate-circle-line"
-                          class="row-icon"
-                          @click="removeVolume(index)"
-                        />
-                      </span>
-                    </div>
-                    <n-button
-                      dashed
-                      size="small"
-                      class="kv-table-add"
-                      @click="addVolume(form.kube.volumes.length - 1)"
-                    >
-                      <template #icon>
-                        <IconifyIconOnline icon="ri:add-line" />
-                      </template>
-                      添加数据卷
-                    </n-button>
-                  </div>
-                </n-form-item>
-                <n-form-item label="Ingress">
-                  <div class="kv-table">
-                    <div class="kv-table-head">
-                      <span class="col-grow">域名</span>
-                      <span class="col-mid">路径</span>
-                      <span class="col-port">端口</span>
-                      <span class="col-action" />
-                    </div>
-                    <div
-                      v-for="(row, index) in form.kube.ingress_rules"
-                      :key="index"
-                      class="kv-table-row"
-                    >
-                      <n-input
-                        v-model:value="row.host"
-                        class="col-grow"
-                        placeholder="请输入域名"
-                      />
-                      <n-input
-                        v-model:value="row.path"
-                        class="col-mid"
-                        placeholder="请输入路径，如 /"
-                      />
-                      <n-input
-                        v-model:value="row.port"
-                        class="col-port"
-                        placeholder="端口"
-                      />
-                      <span class="col-action">
-                        <IconifyIconOnline
-                          icon="ri:indeterminate-circle-line"
-                          class="row-icon"
-                          @click="removeIngressRule(index)"
-                        />
-                      </span>
-                    </div>
-                    <n-button
-                      dashed
-                      size="small"
-                      class="kv-table-add"
-                      @click="
-                        addIngressRule(form.kube.ingress_rules.length - 1)
-                      "
-                    >
-                      <template #icon>
-                        <IconifyIconOnline icon="ri:add-line" />
-                      </template>
-                      添加规则
-                    </n-button>
-                  </div>
-                </n-form-item>
-                <n-grid :cols="2" :x-gap="20">
-                  <n-form-item-gi label="Deployment" :span="2">
-                    <n-input
-                      v-model:value="form.kube.deploymentText"
-                      type="textarea"
-                      :rows="4"
-                      class="mono"
-                      placeholder="自定义 Deployment，选填：JSON 或 Jinja + YAML 模板文本，支持 ${VAR} 占位符"
-                    />
-                  </n-form-item-gi>
-                  <n-form-item-gi label="Service YAML" :span="2">
-                    <n-input
-                      v-model:value="form.kube.serviceYamlText"
-                      type="textarea"
-                      :rows="4"
-                      class="mono"
-                      placeholder="自定义 Service，选填：JSON 或 Jinja + YAML 模板文本，支持 ${VAR} 占位符"
-                    />
-                  </n-form-item-gi>
-                </n-grid>
-                <p class="tpl-help">{{ KUBE_TPL_HELP_1 }}</p>
-                <p class="tpl-help">{{ KUBE_TPL_HELP_2 }}</p>
-              </n-collapse-item>
-            </n-collapse>
+            <div class="form-section">
+              <div class="section-title">附加容器</div>
+              <n-select
+                v-model:value="form.kube.containers"
+                multiple
+                filterable
+                :options="containerSelectOptions"
+                placeholder="选择容器模板，渲染进 Deployment/StatefulSet 的 Pod（在列表页「容器模板」中维护）；挂载的未定义卷自动创建 emptyDir 并挂进业务容器同路径，日志收集路径可在「参数定义」声明 APP_LOG_PATH 调整"
+              />
+            </div>
           </n-tab-pane>
         </n-tabs>
-
-        <n-collapse class="debug-collapse">
-          <n-collapse-item title="渲染调试" name="debug">
-            <n-empty v-if="!editing" description="保存后可调试" class="my-4" />
-            <template v-else>
-              <n-form
-                size="small"
-                label-placement="left"
-                label-width="130"
-                :show-feedback="false"
-              >
-                <n-form-item label="发布类型">
-                  <n-radio-group v-model:value="debugReleaseType">
-                    <n-radio-button value="server">服务器</n-radio-button>
-                    <n-radio-button value="kube">容器</n-radio-button>
-                  </n-radio-group>
-                </n-form-item>
-                <n-form-item
-                  v-for="v in form.variables.filter(x => x.name.trim())"
-                  :key="v.name"
-                  :label="`${v.label || v.name}${v.required ? ' *' : ''}`"
-                >
-                  <n-select
-                    v-if="v.type === 'choice'"
-                    v-model:value="debugParams[v.name.trim()]"
-                    :options="
-                      parseChoices(v.choicesText).map(c => ({
-                        label: c,
-                        value: c
-                      }))
-                    "
-                    clearable
-                  />
-                  <n-switch
-                    v-else-if="v.type === 'bool'"
-                    v-model:value="debugParams[v.name.trim()]"
-                  />
-                  <n-input-number
-                    v-else-if="v.type === 'number'"
-                    v-model:value="debugParams[v.name.trim()]"
-                  />
-                  <n-input v-else v-model:value="debugParams[v.name.trim()]" />
-                </n-form-item>
-              </n-form>
-              <n-button
-                type="primary"
-                size="small"
-                :loading="debugging"
-                @click="runPreview"
-              >
-                渲染
-              </n-button>
-              <template v-if="debugResult">
-                <div class="result-title">渲染结果</div>
-                <pre class="result-json">{{
-                  JSON.stringify(debugResult, null, 2)
-                }}</pre>
-              </template>
-            </template>
-          </n-collapse-item>
-        </n-collapse>
       </n-form>
       <template #footer>
         <div class="dialog-footer">
+          <n-tooltip :disabled="!!editing">
+            <template #trigger>
+              <n-button
+                size="small"
+                class="mr-auto"
+                :disabled="!editing"
+                @click="openDebug"
+              >
+                渲染调试
+              </n-button>
+            </template>
+            保存后可调试
+          </n-tooltip>
           <n-button size="small" @click="dialog = false">取消</n-button>
           <n-button size="small" type="primary" :loading="saving" @click="save">
             保存
@@ -1678,11 +1481,175 @@ onMounted(load);
       </template>
     </n-modal>
 
-    <SnippetManageModal v-model:show="snippetDialog" />
+    <n-modal
+      v-model:show="debugDialog"
+      preset="card"
+      :title="`渲染调试（${releaseTab === 'kube' ? '容器' : '服务器'}）`"
+      style="width: 900px; max-width: 94vw"
+    >
+      <n-form
+        size="small"
+        label-placement="left"
+        label-width="130"
+        :show-feedback="false"
+        class="debug-form"
+      >
+        <div class="debug-group-title">
+          内置变量（真实发布时由系统注入，调试时手动指定）
+        </div>
+        <n-grid :cols="3" :x-gap="16">
+          <n-form-item-gi
+            v-for="b in BUILTIN_VARIABLES"
+            :key="b.name"
+            :label="b.name"
+          >
+            <n-input
+              v-model:value="debugContext[b.name]"
+              :placeholder="b.desc"
+            />
+          </n-form-item-gi>
+        </n-grid>
+        <template v-if="debugVariables.length">
+          <div class="debug-group-title debug-group-title--sub">模板参数</div>
+          <n-grid :cols="2" :x-gap="16">
+            <n-form-item-gi
+              v-for="v in debugVariables"
+              :key="v.name"
+              :label="`${v.label || v.name}${v.required ? ' *' : ''}`"
+            >
+              <CmdbResourceSelect
+                v-if="v.type === 'choice' && v.resourceKey"
+                :value="debugParams[v.name.trim()]"
+                :resource-key="v.resourceKey"
+                size="small"
+                @update:value="
+                  val => (debugParams[v.name.trim()] = (val as string) || '')
+                "
+              />
+              <n-select
+                v-else-if="v.type === 'choice'"
+                v-model:value="debugParams[v.name.trim()]"
+                :options="
+                  parseChoices(v.choicesText).map(c => ({
+                    label: c,
+                    value: c
+                  }))
+                "
+                clearable
+              />
+              <n-switch
+                v-else-if="v.type === 'bool'"
+                v-model:value="debugParams[v.name.trim()]"
+              />
+              <n-input-number
+                v-else-if="v.type === 'number'"
+                v-model:value="debugParams[v.name.trim()]"
+              />
+              <n-input v-else v-model:value="debugParams[v.name.trim()]" />
+            </n-form-item-gi>
+          </n-grid>
+        </template>
+      </n-form>
+      <n-spin :show="debugging">
+        <template v-if="debugKubeResult">
+          <div class="result-title">
+            资源清单
+            <n-tag
+              v-for="doc in debugKubeResult.documents || []"
+              :key="`${doc.kind}/${doc.name}`"
+              size="small"
+              :bordered="false"
+              class="doc-tag"
+            >
+              {{ doc.kind }} / {{ doc.name }}
+            </n-tag>
+          </div>
+          <ShellEditor
+            :model-value="debugKubeResult.manifest_yaml"
+            lang="yaml"
+            label="MANIFEST"
+            readonly
+            height="420px"
+          />
+        </template>
+        <template v-else-if="debugResult">
+          <div class="result-title">渲染结果</div>
+          <pre class="result-json">{{
+            JSON.stringify(debugResult, null, 2)
+          }}</pre>
+        </template>
+        <n-empty v-else description="填写参数后自动渲染" class="my-4" />
+      </n-spin>
+    </n-modal>
+
+    <ContainerTemplateManageModal
+      v-model:show="containerTplDialog"
+      @changed="loadContainerTemplates(true)"
+    />
+
+    <ResourceTemplateManageModal
+      v-model:show="resourceTplManageDialog"
+      @changed="onResourceTemplatesChanged"
+    />
+
+    <n-modal
+      v-model:show="resourceTplDialog"
+      preset="card"
+      :title="`资源模板 - ${KUBE_RESOURCE_LABELS[resourceTplKind]}`"
+      style="width: 860px; max-width: 94vw"
+    >
+      <ShellEditor
+        v-model="resourceTplText"
+        lang="yaml"
+        label="YAML + JINJA"
+        placeholder="Jinja + YAML 模板文本，支持 ${VAR} 占位符"
+        height="70vh"
+      />
+      <template #footer>
+        <div class="dialog-footer">
+          <n-tag
+            v-if="resourceDefaults"
+            size="small"
+            :type="resourceTplIsDefault ? 'default' : 'warning'"
+            :bordered="false"
+            class="mr-auto"
+          >
+            {{ resourceTplIsDefault ? "默认模板（未修改）" : "已自定义" }}
+          </n-tag>
+          <n-popconfirm @positive-click="resetResourceTemplate">
+            <template #trigger>
+              <n-button size="small">恢复默认</n-button>
+            </template>
+            重置为默认模板内容？
+          </n-popconfirm>
+          <n-button size="small" type="primary" @click="commitResourceTemplate">
+            完成
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
   </div>
 </template>
 
 <style scoped>
+/* 撑满视口剩余高度，让表格紧贴底部（60px 顶栏 + 12/16px 内容 padding） */
+.page {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 60px - 28px);
+}
+
+.page :deep(.n-data-table) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.page :deep(.n-data-table-wrapper) {
+  flex: 1;
+  min-height: 0;
+}
+
 .toolbar {
   display: flex;
   gap: 12px;
@@ -1721,134 +1688,33 @@ onMounted(load);
   border-radius: 2px;
 }
 
-.collapse-title {
-  margin: 0;
-}
-
-.advanced-collapse {
-  margin-bottom: 8px;
-}
-
-.advanced-collapse :deep(.n-collapse-item__header) {
-  padding: 8px 0;
-}
-
-.advanced-collapse :deep(.n-collapse-item__content-inner) {
-  padding: 12px 0 4px;
-}
-
-.inline-fields {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  width: 100%;
-}
-
-.sub-label {
-  flex-shrink: 0;
-  font-size: 13px;
-  opacity: 0.7;
-}
-
-.sub-input {
-  width: 180px;
-}
-
-.probe-table {
-  display: grid;
-  grid-template-columns: 40px minmax(200px, 1fr) 92px repeat(3, 66px) 56px;
-  gap: 8px 10px;
-  align-items: center;
-  width: 100%;
-}
-
-.probe-th {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 12px;
-  text-align: center;
-  white-space: nowrap;
-  opacity: 0.6;
-}
-
-.probe-th.th-grow {
-  padding-left: 8px;
-  text-align: left;
-}
-
-.probe-rh {
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.kv-table {
+.resource-table {
   width: 100%;
   overflow: hidden;
   border: 1px solid var(--n-border-color, #efeff5);
   border-radius: 6px;
 }
 
-.kv-table-head {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  padding: 8px 12px;
-  font-size: 13px;
-  font-weight: 500;
-  background: rgba(250, 250, 252, 0.8);
-  border-bottom: 1px solid var(--n-border-color, #efeff5);
-}
-
-.kv-table-row {
+.resource-row {
   display: flex;
   gap: 12px;
   align-items: center;
   padding: 8px 12px;
 }
 
-.kv-table-row + .kv-table-row {
+.resource-row + .resource-row {
   border-top: 1px solid var(--n-border-color, #efeff5);
 }
 
-.col-grow {
+.resource-name {
   flex: 1;
   min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
 }
 
-.col-mid {
-  width: 220px;
-}
-
-.col-switch {
-  display: flex;
-  justify-content: center;
-  width: 100px;
-}
-
-.col-port {
-  width: 100px;
-}
-
-.col-action {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  justify-content: center;
-  width: 60px;
-}
-
-.row-icon {
-  font-size: 18px;
-  color: var(--primary-color, #18a058);
-  cursor: pointer;
-}
-
-.kv-table-add {
-  width: 100%;
-  border: none;
-  border-top: 1px dashed var(--n-border-color, #efeff5);
-  border-radius: 0;
+.doc-tag {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 .toolbar-right {
@@ -1931,13 +1797,34 @@ onMounted(load);
   text-align: center;
 }
 
-.var-choices {
-  width: 150px;
+.var-drag {
+  width: 24px;
+  color: var(--el-text-color-secondary, #909399);
+  text-align: center;
+  cursor: grab;
 }
 
-.var-desc {
+.var-row--head .var-drag {
+  cursor: default;
+}
+
+.var-choices {
+  display: flex;
+  gap: 6px;
+  width: 280px;
+}
+
+.var-choices > :only-child {
   flex: 1;
-  min-width: 140px;
+}
+
+.var-choices-source {
+  flex-shrink: 0;
+  width: 110px;
+}
+
+.var-choices-text {
+  flex: 1;
 }
 
 .var-op {
@@ -1971,22 +1858,38 @@ onMounted(load);
   margin-top: 12px;
 }
 
-.mono :deep(textarea) {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+.help-icon {
+  font-size: 14px;
+  color: var(--text-color-3, #999);
+  cursor: help;
 }
 
-.tpl-help {
-  margin: 2px 0 0;
+.mr-auto {
+  margin-right: auto;
+}
+
+/* show-feedback=false 后表单项无底部间距，这里统一补上 */
+.debug-form :deep(.n-form-item) {
+  margin-bottom: 14px;
+}
+
+.debug-group-title {
+  margin: 0 0 12px;
   font-size: 12px;
-  line-height: 1.6;
-  opacity: 0.6;
+  font-weight: 600;
+  opacity: 0.7;
 }
 
-.debug-collapse {
-  margin-top: 12px;
+.debug-group-title--sub {
+  padding-top: 6px;
+  border-top: 1px dashed var(--n-border-color, #efeff5);
 }
 
 .result-title {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
   margin: 12px 0 6px;
   font-size: 13px;
   font-weight: 600;

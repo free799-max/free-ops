@@ -14,37 +14,45 @@ import { message } from "@/utils/message";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import ShellEditor from "@/components/ShellEditor/index.vue";
 import {
-  createAppTemplateSnippet,
-  deleteAppTemplateSnippet,
-  getAppTemplateSnippets,
-  updateAppTemplateSnippet,
-  type AppTemplateSnippet
+  createContainerTemplate,
+  deleteContainerTemplate,
+  getContainerTemplates,
+  updateContainerTemplate,
+  type AppContainerTemplate
 } from "@/api/cicd";
 
-defineOptions({ name: "SnippetManageModal" });
+defineOptions({ name: "ContainerTemplateManageModal" });
 
 const props = defineProps<{ show: boolean }>();
-const emit = defineEmits<{ (e: "update:show", v: boolean): void }>();
+const emit = defineEmits<{
+  (e: "update:show", v: boolean): void;
+  (e: "changed"): void;
+}>();
 
 const fmtTime = (v?: string) =>
   v ? dayjs(v).format("YYYY-MM-DD HH:mm:ss") : "-";
 
-/** 片段用法说明（{{ }} 写在字符串里避免被 Vue 误判为插值） */
+/** 模板写法说明（{{ }} 写在字符串里避免被 Vue 误判为插值） */
 const USAGE_HELP =
-  '片段内容按 0 缩进书写；在应用模板的模板文本中用 {{ include("片段名") | indent(N, true) }} 引用（N 为目标层级的缩进空格数），语句式 {% include "片段名" %} 则按原样插入不调整缩进';
+  "模板为一个容器 spec 列表项（以 - name: 开头），支持 Jinja 与 ${VAR} 占位符；在应用模板「附加容器」中勾选后，渲染进 Deployment/StatefulSet 的 initContainers / containers";
+
+const CATEGORY_LABEL: Record<AppContainerTemplate["category"], string> = {
+  init: "初始化容器",
+  sidecar: "边车容器"
+};
 
 // ---------------- 列表 ----------------
 
-const rows = ref<AppTemplateSnippet[]>([]);
+const rows = ref<AppContainerTemplate[]>([]);
 const loading = ref(false);
 
 async function load() {
   loading.value = true;
   try {
-    const r = await getAppTemplateSnippets();
+    const r = await getContainerTemplates();
     rows.value = r.data || [];
   } catch (e: any) {
-    message(e?.message || "加载模板片段失败", { type: "error" });
+    message(e?.message || "加载容器模板失败", { type: "error" });
   } finally {
     loading.value = false;
   }
@@ -60,35 +68,42 @@ watch(
 // ---------------- 新建 / 编辑 ----------------
 
 const dialog = ref(false);
-const editing = ref<AppTemplateSnippet | null>(null);
+const editing = ref<AppContainerTemplate | null>(null);
 const saving = ref(false);
 const formRef = ref<FormInst | null>(null);
-const form = ref({ name: "", description: "", body: "" });
+const form = ref<{
+  name: string;
+  category: AppContainerTemplate["category"];
+  description: string;
+  template: string;
+}>({ name: "", category: "sidecar", description: "", template: "" });
 
 const rules: FormRules = {
   name: [
-    { required: true, message: "请填写片段名称", trigger: "blur" },
+    { required: true, message: "请填写模板名称", trigger: "blur" },
     {
       pattern: /^[A-Za-z_][A-Za-z0-9_-]*$/,
-      message: "片段名称须为字母/下划线开头，可含数字、中划线",
+      message: "名称须为字母/下划线开头，可含数字、中划线",
       trigger: "blur"
     }
   ],
-  body: { required: true, message: "请填写片段内容", trigger: "blur" }
+  category: { required: true, message: "请选择类型", trigger: "change" },
+  template: { required: true, message: "请填写模板内容", trigger: "blur" }
 };
 
 function openCreate() {
   editing.value = null;
-  form.value = { name: "", description: "", body: "" };
+  form.value = { name: "", category: "sidecar", description: "", template: "" };
   dialog.value = true;
 }
 
-function openEdit(row: AppTemplateSnippet) {
+function openEdit(row: AppContainerTemplate) {
   editing.value = row;
   form.value = {
     name: row.name,
+    category: row.category,
     description: row.description || "",
-    body: row.body || ""
+    template: row.template || ""
   };
   dialog.value = true;
 }
@@ -101,19 +116,21 @@ async function save() {
   }
   saving.value = true;
   try {
-    const data: Partial<AppTemplateSnippet> = {
+    const data: Partial<AppContainerTemplate> = {
       name: form.value.name.trim(),
+      category: form.value.category,
       description: form.value.description,
-      body: form.value.body
+      template: form.value.template
     };
     if (editing.value) {
-      await updateAppTemplateSnippet(editing.value.id, data);
+      await updateContainerTemplate(editing.value.id, data);
     } else {
-      await createAppTemplateSnippet(data);
+      await createContainerTemplate(data);
     }
     message("已保存", { type: "success" });
     dialog.value = false;
     load();
+    emit("changed");
   } catch (e: any) {
     message(e?.message || "保存失败", { type: "error" });
   } finally {
@@ -121,11 +138,12 @@ async function save() {
   }
 }
 
-async function remove(row: AppTemplateSnippet) {
+async function remove(row: AppContainerTemplate) {
   try {
-    await deleteAppTemplateSnippet(row.id);
+    await deleteContainerTemplate(row.id);
     message("已删除", { type: "success" });
     load();
+    emit("changed");
   } catch (e: any) {
     message(e?.message || "删除失败", { type: "error" });
   }
@@ -136,7 +154,7 @@ async function remove(row: AppTemplateSnippet) {
 const EditIcon = useRenderIcon("ri:edit-2-line");
 const DeleteIcon = useRenderIcon("ri:delete-bin-6-line");
 
-const columns: DataTableColumns<AppTemplateSnippet> = [
+const columns: DataTableColumns<AppContainerTemplate> = [
   {
     title: "名称",
     key: "name",
@@ -144,9 +162,21 @@ const columns: DataTableColumns<AppTemplateSnippet> = [
     render: row => h("code", row.name)
   },
   {
+    title: "类型",
+    key: "category",
+    width: 110,
+    align: "center",
+    render: row =>
+      h(
+        NTag,
+        { size: "small", type: row.category === "init" ? "info" : "success" },
+        { default: () => CATEGORY_LABEL[row.category] || row.category }
+      )
+  },
+  {
     title: "描述",
     key: "description",
-    minWidth: 200,
+    minWidth: 180,
     ellipsis: { tooltip: true },
     render: row => row.description || "-"
   },
@@ -178,7 +208,7 @@ const columns: DataTableColumns<AppTemplateSnippet> = [
         { trigger: "hover" },
         {
           default: () =>
-            row.is_builtin ? "编辑（内置片段，谨慎修改）" : "编辑",
+            row.is_builtin ? "编辑（内置模板，谨慎修改）" : "编辑",
           trigger: () =>
             h(
               NButton,
@@ -210,7 +240,7 @@ const columns: DataTableColumns<AppTemplateSnippet> = [
             NTooltip,
             { trigger: "hover" },
             {
-              default: () => "内置片段不允许删除",
+              default: () => "内置容器模板不允许删除",
               trigger: deleteTrigger
             }
           )
@@ -218,7 +248,7 @@ const columns: DataTableColumns<AppTemplateSnippet> = [
             NPopconfirm,
             { onPositiveClick: () => remove(row) },
             {
-              default: () => `确认删除模板片段「${row.name}」？`,
+              default: () => `确认删除容器模板「${row.name}」？`,
               trigger: () =>
                 h(
                   NTooltip,
@@ -237,8 +267,8 @@ const columns: DataTableColumns<AppTemplateSnippet> = [
   <n-modal
     :show="show"
     preset="card"
-    class="snippet-manage-dialog"
-    title="模板片段"
+    class="container-template-manage-dialog"
+    title="容器模板"
     style="width: 900px; max-width: 94vw"
     @update:show="emit('update:show', $event)"
   >
@@ -248,7 +278,7 @@ const columns: DataTableColumns<AppTemplateSnippet> = [
         <template #icon>
           <IconifyIconOnline icon="ri:add-line" />
         </template>
-        新建片段
+        新建容器模板
       </n-button>
     </div>
 
@@ -259,14 +289,14 @@ const columns: DataTableColumns<AppTemplateSnippet> = [
       :loading="loading"
       :pagination="{ pageSize: 10 }"
       :bordered="false"
-      :scroll-x="760"
+      :scroll-x="860"
       striped
     />
 
     <n-modal
       v-model:show="dialog"
       preset="card"
-      :title="editing ? '编辑模板片段' : '新建模板片段'"
+      :title="editing ? '编辑容器模板' : '新建容器模板'"
       style="width: 720px; max-width: 92vw"
     >
       <n-alert
@@ -275,7 +305,7 @@ const columns: DataTableColumns<AppTemplateSnippet> = [
         :bordered="false"
         class="builtin-alert"
       >
-        内置片段被所有应用模板共享，修改会影响所有引用它的模板
+        内置容器模板被所有应用模板共享，修改会影响所有引用它的模板
       </n-alert>
       <n-form
         ref="formRef"
@@ -289,20 +319,27 @@ const columns: DataTableColumns<AppTemplateSnippet> = [
           <n-input
             v-model:value="form.name"
             :disabled="!!editing?.is_builtin"
-            placeholder="如 app_labels，字母/下划线开头，可含数字、中划线"
+            placeholder="如 filebeat-sidecar，字母/下划线开头，可含数字、中划线"
           />
+        </n-form-item>
+        <n-form-item label="类型" path="category">
+          <n-radio-group v-model:value="form.category">
+            <n-radio-button value="init">初始化容器</n-radio-button>
+            <n-radio-button value="sidecar">边车容器</n-radio-button>
+          </n-radio-group>
         </n-form-item>
         <n-form-item label="描述">
           <n-input
             v-model:value="form.description"
-            placeholder="说明片段的用途与适用位置，选填"
+            placeholder="说明容器模板的用途，选填"
           />
         </n-form-item>
-        <n-form-item label="内容" path="body">
+        <n-form-item label="模板" path="template">
           <ShellEditor
-            v-model="form.body"
+            v-model="form.template"
+            lang="yaml"
             label="YAML + JINJA"
-            placeholder="YAML + Jinja 模板文本，按 0 缩进书写，引用处用 indent 过滤器嵌入目标层级"
+            placeholder="一个容器 spec 列表项，以 - name: 开头，支持 Jinja 与 ${VAR} 占位符"
             height="320px"
           />
         </n-form-item>
@@ -355,7 +392,7 @@ const columns: DataTableColumns<AppTemplateSnippet> = [
 
 <!-- 弹窗被 teleport 到 body，需用非 scoped 样式覆盖 -->
 <style>
-.snippet-manage-dialog .n-form-item-label {
+.container-template-manage-dialog .n-form-item-label {
   font-size: 13px;
   white-space: nowrap;
 }
