@@ -49,6 +49,14 @@ class Pipeline(models.Model):
                   "为 CMDB 实例 ID，执行时解析为实例属性",
     )
     is_active = models.BooleanField("启用", default=True)
+    notify_on_failure = models.BooleanField(
+        "失败时通知", default=True,
+        help_text="任一节点失败导致流水线终止时发送通知",
+    )
+    notify_on_success = models.BooleanField("成功时通知", default=False)
+    notify_channels = models.ManyToManyField(
+        "notify.NotifyChannel", verbose_name="通知渠道", blank=True,
+        related_name="pipelines")
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True,
         on_delete=models.SET_NULL, related_name="pipelines",

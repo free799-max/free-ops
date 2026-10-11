@@ -1149,3 +1149,49 @@ class PipelineAtomicNodeApiTests(APITestCase):
         resp = self.client.post("/api/cicd/atomic-nodes/",
                                 {"code": "custom", "name": "重复编码"})
         self.assertEqual(resp.status_code, 400)
+
+
+class PipelineNotifyApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_superuser(
+            username="admin", password="admin123", nickname="管理员")
+
+    def login(self):
+        resp = self.client.post("/api/auth/login/",
+                                {"username": "admin", "password": "admin123"})
+        assert resp.status_code == 200 and resp.data["code"] == 0, resp.data
+        token = resp.data["data"]["accessToken"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def test_notify_defaults_and_update(self):
+        from apps.notify.models import NotifyChannel
+
+        self.login()
+        resp = self.client.post("/api/cicd/pipelines/", {"name": "发布"},
+                                format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        pid = resp.data["id"]
+        self.assertTrue(resp.data["notify_on_failure"])
+        self.assertFalse(resp.data["notify_on_success"])
+        self.assertEqual(resp.data["notify_channels"], [])
+
+        channel = NotifyChannel.objects.create(
+            name="钉钉群", channel_type="dingtalk",
+            config={"webhook": "https://oapi.dingtalk.com/robot/send?access_token=x"})
+        channel2 = NotifyChannel.objects.create(
+            name="自建钩子", channel_type="webhook",
+            config={"url": "https://example.com/hook"})
+        resp = self.client.patch(
+            f"/api/cicd/pipelines/{pid}/",
+            {"notify_on_success": True,
+             "notify_channels": [channel.id, channel2.id]},
+            format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertTrue(resp.data["notify_on_success"])
+        self.assertCountEqual(resp.data["notify_channels"],
+                              [channel.id, channel2.id])
+
+        resp = self.client.get(f"/api/cicd/pipelines/{pid}/")
+        self.assertCountEqual(resp.data["notify_channels"],
+                              [channel.id, channel2.id])

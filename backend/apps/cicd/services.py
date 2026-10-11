@@ -856,3 +856,35 @@ def resolve_system_server_groups(system_value):
             "rows": rows,
         })
     return groups
+
+
+def send_pipeline_notification(pipeline, success: bool, detail: str = ""):
+    """流水线执行结束通知：按开关向关联的启用渠道发送 markdown 通知。
+
+    未开启对应开关（失败 notify_on_failure / 成功 notify_on_success）
+    或未关联任何启用渠道时不发送，直接返回 []。
+    返回 notify_send 的逐渠道结果列表。
+    """
+    from django.utils import timezone
+
+    from apps.notify.senders import notify_send
+
+    if success and not pipeline.notify_on_success:
+        return []
+    if not success and not pipeline.notify_on_failure:
+        return []
+    channels = pipeline.notify_channels.filter(enabled=True)
+    if not channels.exists():
+        return []
+    result = "成功" if success else "失败"
+    title = f"流水线「{pipeline.name}」执行{result}"
+    lines = [
+        f"流水线: {pipeline.name}",
+        f"结果: {result}",
+    ]
+    if detail:
+        lines.append(f"详情: {detail}")
+    lines.append(
+        f"时间: {timezone.localtime(timezone.now()):%Y-%m-%d %H:%M:%S}")
+    return notify_send(channels, title, "\n".join(lines),
+                       source="cicd.pipeline")

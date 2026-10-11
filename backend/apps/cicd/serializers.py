@@ -1,5 +1,7 @@
 from rest_framework import serializers
 
+from apps.notify.models import NotifyChannel
+
 from .models import (
     AppConfig,
     AppContainerTemplate,
@@ -34,6 +36,9 @@ class PipelineSerializer(serializers.ModelSerializer):
     created_by_name = serializers.CharField(
         source="created_by.username", read_only=True, default=None
     )
+    notify_channels = serializers.PrimaryKeyRelatedField(
+        many=True, queryset=NotifyChannel.objects.all(), required=False
+    )
 
     class Meta:
         model = Pipeline
@@ -41,6 +46,7 @@ class PipelineSerializer(serializers.ModelSerializer):
             "id", "name", "description", "jenkins_instance",
             "jenkins_instance_name", "job_template", "job_template_name",
             "graph", "variables", "is_active",
+            "notify_on_failure", "notify_on_success", "notify_channels",
             "created_by", "created_by_name", "created_at", "updated_at",
         ]
         read_only_fields = ["created_by"]
