@@ -31,6 +31,12 @@ export interface Pipeline {
   id: number;
   name: string;
   description: string;
+  /** 接入平台（Jenkins 实例），在基本设置中维护 */
+  jenkins_instance: number | null;
+  jenkins_instance_name: string | null;
+  /** 应用配置同步 Jenkins Job 使用的模板，须属于接入平台 */
+  job_template: number | null;
+  job_template_name: string | null;
   graph: PipelineGraph;
   variables: PipelineVariable[];
   is_active: boolean;
@@ -47,6 +53,23 @@ export interface PipelineTemplate {
   description: string;
   graph: PipelineGraph;
   is_builtin: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 流水线原子节点类型：设计器左侧面板可拖拽的节点定义（纯编排元数据） */
+export interface PipelineAtomicNode {
+  id: number;
+  code: string;
+  name: string;
+  /** Iconify 图标名 */
+  icon: string;
+  color: string;
+  description: string;
+  sort: number;
+  is_active: boolean;
+  created_by: number | null;
+  created_by_name: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -99,6 +122,25 @@ export const deletePipelineTemplate = (id: number) =>
 export const applyPipelineTemplate = (id: number, data: { name?: string }) =>
   http.post<R<Pipeline>, any>(`${base}/templates/${id}/apply/`, { data });
 
+// ---------------- 原子节点 ----------------
+
+export const getAtomicNodes = (params?: Record<string, any>) =>
+  http.get<R<PipelineAtomicNode[]>, any>(`${base}/atomic-nodes/`, { params });
+
+export const createAtomicNode = (data: Partial<PipelineAtomicNode>) =>
+  http.post<R<PipelineAtomicNode>, any>(`${base}/atomic-nodes/`, { data });
+
+export const updateAtomicNode = (
+  id: number,
+  data: Partial<PipelineAtomicNode>
+) =>
+  http.request<R<PipelineAtomicNode>>("patch", `${base}/atomic-nodes/${id}/`, {
+    data
+  });
+
+export const deleteAtomicNode = (id: number) =>
+  http.request<R>("delete", `${base}/atomic-nodes/${id}/`);
+
 // ---------------- 应用模板 ----------------
 
 /** 应用模板参数定义（流水线参数的子集） */
@@ -111,26 +153,54 @@ export interface AppTemplateVariable {
   required?: boolean;
   /** type=choice 时的可选项 */
   choices?: string[];
+  /** type=choice 时的选项数据源（CMDB 资源类型 key）；设置后忽略手动 choices */
+  resource_key?: string;
   description?: string;
   /** 适用范围：all 通用 / server 仅服务器发布 / kube 仅容器发布，缺省 all */
   scope?: "all" | "server" | "kube";
 }
 
+/** kube_config.resources 的资源种类 */
+export type KubeResourceKind =
+  | "deployment"
+  | "service"
+  | "ingress"
+  | "statefulset"
+  | "configmap"
+  | "secret";
+
+/** 单个 K8s 资源条目：enabled 开关 + 自定义模板文本（空串 = 用后端内置默认模板） */
+export interface KubeResourceConfig {
+  enabled: boolean;
+  template: string;
+}
+
+/** AppTemplate.kube_config.resources：6 种资源按需组合 */
+export type KubeResourcesConfig = Record<KubeResourceKind, KubeResourceConfig>;
+
 /**
  * 应用模板：按开发语言预置 服务器/容器 两套构建发布配置，
  * 文本字段支持 ${VAR} 占位符（内置变量 PROJECT/SYSTEM/APP_NAME/GIT_URL/
- * RELEASE_TYPE/DEV_LANGUAGE/DEV_STAGE/GRAY_TYPE/BUILD_REGION/BUILD_VERSION/
- * ORIGIN/ENV + variables 定义的参数）。
+ * RELEASE_TYPE/DEV_LANGUAGE/DEV_STAGE/GRAY_TYPE/BUILD_REGION/REGION_CODE/
+ * BUILD_VERSION/RUNTIME_CODE/ORIGIN/ENV + variables 定义的参数）。
  */
 export interface AppTemplate {
   id: number;
   name: string;
   dev_language: "java" | "node" | "python" | "go" | "rust";
   description: string;
+  /** 适用区域（CMDB 区域标识），空 = 不限区域 */
+  origin: string;
+  /** 适用环境（dev/test/staging/prod 等），空 = 不限环境 */
+  env: string;
   variables: AppTemplateVariable[];
   /** 键对齐 AppDeployConfig 的 server 型字段 */
   server_config: Record<string, any>;
-  /** 键对齐 AppDeployConfig 的 kube 型字段 */
+  /**
+   * 键对齐 AppDeployConfig 的 kube 型字段：标量键（base_image/
+   * image_registry/kube_cluster/replicas/ports/build_command/dockerfile）+
+   * resources（6 种资源开关与模板）+ containers（附加容器模板名列表）
+   */
   kube_config: Record<string, any>;
   is_builtin: boolean;
   created_by: number | null;
@@ -156,7 +226,17 @@ export const updateAppTemplate = (id: number, data: Partial<AppTemplate>) =>
 export const deleteAppTemplate = (id: number) =>
   http.request<R>("delete", `${base}/app-templates/${id}/`);
 
-/** 渲染调试：{release_type, params?, context?} → 渲染后的配置 */
+/** preview 返回：release_type=kube 时的资源清单产物 */
+export interface AppTemplatePreviewKubeResult {
+  /** 渲染后的标量配置 */
+  config: Record<string, any>;
+  /** 拼装好的 multi-doc YAML */
+  manifest_yaml: string;
+  /** 产物中的资源文档列表 */
+  documents: Array<{ kind: string; name: string }>;
+}
+
+/** 渲染调试：{release_type, params?, context?} → server 返回渲染后的扁平配置 dict；kube 返回 {config, manifest_yaml, documents} */
 export const previewAppTemplate = (
   id: number,
   data: {
@@ -165,25 +245,31 @@ export const previewAppTemplate = (
     context?: Record<string, any>;
   }
 ) =>
-  http.post<R<Record<string, any>>, any>(
+  http.post<R<Record<string, any> | AppTemplatePreviewKubeResult>, any>(
     `${base}/app-templates/${id}/preview/`,
     { data }
   );
 
-// ---------------- 应用模板片段 ----------------
+/** 内置默认资源模板：{kind: 模板文本}，供查看、复制修改 */
+export const getKubeResourceDefaults = () =>
+  http.get<R<Record<KubeResourceKind, string>>, any>(
+    `${base}/app-templates/kube-resource-defaults/`
+  );
+
+// ---------------- 容器模板 ----------------
 
 /**
- * 模板片段：应用模板 kube_config 的对象类键（container/deployment/
- * service_yaml/ingress）写成 Jinja/YAML 模板文本时，用 {% include "name" %}
- * 引用的可复用片段（类似 Helm 的 _helpers.tpl）。
+ * 容器模板：可复用的附加容器库（初始化容器 / 边车容器），应用模板
+ * kube_config.containers 按 name 引用，渲染进 Deployment/StatefulSet 的 Pod
  */
-export interface AppTemplateSnippet {
+export interface AppContainerTemplate {
   id: number;
-  /** 字母/下划线开头，可含数字、中划线 */
   name: string;
+  /** init 初始化容器 / sidecar 边车容器 */
+  category: "init" | "sidecar";
   description: string;
-  /** YAML + Jinja 模板文本，保存时后端做 Jinja 语法编译校验 */
-  body: string;
+  /** YAML + Jinja 模板文本：一个容器 spec 列表项 */
+  template: string;
   is_builtin: boolean;
   created_by: number | null;
   created_by_name: string | null;
@@ -191,27 +277,66 @@ export interface AppTemplateSnippet {
   updated_at: string;
 }
 
-/** 列表无分页，data 为片段数组 */
-export const getAppTemplateSnippets = () =>
-  http.get<R<AppTemplateSnippet[]>, any>(`${base}/app-template-snippets/`);
+/** 列表无分页，data 为数组 */
+export const getContainerTemplates = () =>
+  http.get<R<AppContainerTemplate[]>, any>(`${base}/container-templates/`);
 
-export const createAppTemplateSnippet = (data: Partial<AppTemplateSnippet>) =>
-  http.post<R<AppTemplateSnippet>, any>(`${base}/app-template-snippets/`, {
+export const createContainerTemplate = (data: Partial<AppContainerTemplate>) =>
+  http.post<R<AppContainerTemplate>, any>(`${base}/container-templates/`, {
     data
   });
 
-export const updateAppTemplateSnippet = (
+export const updateContainerTemplate = (
   id: number,
-  data: Partial<AppTemplateSnippet>
+  data: Partial<AppContainerTemplate>
 ) =>
-  http.request<R<AppTemplateSnippet>>(
+  http.request<R<AppContainerTemplate>>(
     "patch",
-    `${base}/app-template-snippets/${id}/`,
+    `${base}/container-templates/${id}/`,
     { data }
   );
 
-export const deleteAppTemplateSnippet = (id: number) =>
-  http.request<R>("delete", `${base}/app-template-snippets/${id}/`);
+export const deleteContainerTemplate = (id: number) =>
+  http.request<R>("delete", `${base}/container-templates/${id}/`);
+
+// ---------------- 资源模板 ----------------
+
+/**
+ * 资源模板：6 种 K8s 资源的平台级默认模板维护。渲染优先级：
+ * 应用模板自定义（resources.<kind>.template）> 平台级自定义 > 内置默认
+ */
+export interface AppResourceTemplate {
+  id: number | null;
+  kind: KubeResourceKind;
+  kind_label: string;
+  /** 有效模板文本（is_custom 时为平台级自定义，否则为内置默认模板） */
+  template: string;
+  /** 是否平台级自定义 */
+  is_custom: boolean;
+  updated_by: number | null;
+  updated_by_name: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+/** 列表无分页，固定返回 6 种资源 */
+export const getResourceTemplates = () =>
+  http.get<R<AppResourceTemplate[]>, any>(`${base}/resource-templates/`);
+
+/** 保存平台级自定义模板（按 kind 创建或更新） */
+export const saveResourceTemplate = (
+  kind: KubeResourceKind,
+  template: string
+) =>
+  http.request<R<AppResourceTemplate>>(
+    "put",
+    `${base}/resource-templates/${kind}/`,
+    { data: { template } }
+  );
+
+/** 恢复内置默认模板（删除平台级自定义） */
+export const resetResourceTemplate = (kind: KubeResourceKind) =>
+  http.request<R>("delete", `${base}/resource-templates/${kind}/`);
 
 // ---------------- 应用配置 ----------------
 
@@ -228,10 +353,13 @@ export interface AppConfig {
   is_offline: boolean;
   build_region: string;
   build_version: string;
-  template: number | null;
-  template_name: string | null;
-  /** 绑定应用模板时填写的参数值 {NAME: value} */
-  template_params: Record<string, any>;
+  pipeline: number | null;
+  pipeline_name: string | null;
+  /** Jenkins Job 同步状态（关联流水线的接入平台是 Jenkins 时自动同步） */
+  sync_status: "never" | "success" | "failed";
+  sync_status_label: string;
+  sync_message: string;
+  synced_at: string | null;
   description: string;
   created_by: number | null;
   created_by_name: string | null;
@@ -258,12 +386,17 @@ export interface AppDeployConfig {
   kube_cluster: string;
   replicas: number;
   ports: number[];
-  container: Record<string, any>;
-  deployment: Record<string, any> | null;
-  service_yaml: Record<string, any> | null;
-  ingress: Record<string, any> | null;
+  /** apply-template 渲染产出的 K8s 资源文档列表，每个资源独立展示与编辑 */
+  manifest_docs: AppManifestDoc[];
   // 通用
   dockerfile: string;
+}
+
+/** 资源清单中的单个 K8s 资源文档 */
+export interface AppManifestDoc {
+  kind: string;
+  name: string;
+  yaml: string;
 }
 
 export interface AppEnvVar {
@@ -305,16 +438,34 @@ export const updateAppConfig = (id: number, data: Partial<AppConfig>) =>
 export const deleteAppConfig = (id: number) =>
   http.request<R>("delete", `${base}/app-configs/${id}/`);
 
+/** 手动重新同步 Jenkins Job（同步失败时重试） */
+export const syncAppConfigJenkins = (id: number) =>
+  http.post<R<AppConfig>, any>(`${base}/app-configs/${id}/sync-jenkins/`);
+
 /** 应用配置聚合详情（含 deploy_configs 与 env_vars，不分页） */
 export const getAppConfigDetail = (id: number) =>
   http.get<R<AppConfigDetail>, any>(`${base}/app-configs/${id}/detail-config/`);
 
-/** 按绑定的应用模板渲染并写入指定 (origin, env) 的部署配置 */
+/** 从模板创建/重渲染指定 (origin, env) 的部署配置；preview=true 只返回渲染结果不落库 */
+export interface AppTemplateApplyPreview {
+  config: Record<string, any>;
+  manifest_docs?: AppManifestDoc[];
+  documents?: Array<{ kind: string; name: string }>;
+}
+
 export const applyAppConfigTemplate = (
   id: number,
-  data: { origin: string; env: string; params?: Record<string, any> }
+  data: {
+    template_id: number;
+    origin: string;
+    env: string;
+    params?: Record<string, any>;
+    preview?: boolean;
+    /** true = 按模板重新渲染已有配置（deploy_targets 保留） */
+    overwrite?: boolean;
+  }
 ) =>
-  http.post<R<AppDeployConfig>, any>(
+  http.post<R<AppDeployConfig | AppTemplateApplyPreview>, any>(
     `${base}/app-configs/${id}/apply-template/`,
     { data }
   );
