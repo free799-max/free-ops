@@ -9,7 +9,7 @@ export interface NodeConfig {
   timeout: number;
   /** 失败重试次数 */
   retries: number;
-  /** 失败策略：abort 终止流水线 / continue 继续后续节点 */
+  /** 失败策略：abort 终止流水线 / continue 继续流水线 */
   onFailure: "abort" | "continue";
 }
 

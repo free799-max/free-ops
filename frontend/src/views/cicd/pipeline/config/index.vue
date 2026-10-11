@@ -32,6 +32,7 @@ import {
   type Pipeline,
   type PipelineAtomicNode
 } from "@/api/cicd";
+import { getNotifyChannels } from "@/api/notify";
 import PipelineNode from "./components/PipelineNode.vue";
 import PipelineEdge from "./components/PipelineEdge.vue";
 import VariablesDrawer from "./components/VariablesDrawer.vue";
@@ -323,6 +324,51 @@ const varsVisible = ref(false);
 
 function onVarsSaved(savedVars: Pipeline["variables"]) {
   if (current.value) current.value.variables = savedVars;
+}
+
+// ---------------- 通知设置 ----------------
+
+const notifyVisible = ref(false);
+const notifySaving = ref(false);
+const notifyChannelOptions = ref<Array<{ label: string; value: number }>>([]);
+const notifyForm = reactive({
+  notify_on_failure: true,
+  notify_on_success: false,
+  notify_channels: [] as number[]
+});
+
+async function openNotify() {
+  if (!current.value) return;
+  notifyForm.notify_on_failure = current.value.notify_on_failure;
+  notifyForm.notify_on_success = current.value.notify_on_success;
+  notifyForm.notify_channels = [...(current.value.notify_channels ?? [])];
+  try {
+    const r = await getNotifyChannels({ page_size: 500 });
+    notifyChannelOptions.value = (r.data?.list || []).map(x => ({
+      label: x.name,
+      value: x.id
+    }));
+  } catch {
+    message("加载通知渠道失败", { type: "error" });
+  }
+  notifyVisible.value = true;
+}
+
+async function saveNotify() {
+  if (!current.value) return;
+  notifySaving.value = true;
+  try {
+    const res = await updatePipeline(current.value.id, {
+      notify_on_failure: notifyForm.notify_on_failure,
+      notify_on_success: notifyForm.notify_on_success,
+      notify_channels: notifyForm.notify_channels
+    });
+    current.value = res.data;
+    notifyVisible.value = false;
+    message("通知设置已保存", { type: "success" });
+  } finally {
+    notifySaving.value = false;
+  }
 }
 
 // ---------------- 原子节点维护 ----------------
@@ -733,6 +779,7 @@ function clearCanvas() {
           <div class="toolbar-actions">
             <n-button size="small" @click="autoLayout">自动排列</n-button>
             <n-button size="small" @click="varsVisible = true">参数</n-button>
+            <n-button size="small" @click="openNotify">通知</n-button>
             <n-popconfirm @positive-click="clearCanvas">
               <template #trigger>
                 <n-button size="small">清空画布</n-button>
@@ -849,10 +896,10 @@ function clearCanvas() {
                 />
               </n-form-item-gi>
             </n-grid>
-            <n-form-item label="失败策略">
+            <n-form-item label="失败策略" class="failure-policy">
               <n-radio-group v-model:value="editForm.onFailure">
                 <n-radio-button value="abort">终止流水线</n-radio-button>
-                <n-radio-button value="continue">继续后续节点</n-radio-button>
+                <n-radio-button value="continue">继续流水线</n-radio-button>
               </n-radio-group>
             </n-form-item>
           </n-form>
@@ -875,6 +922,50 @@ function clearCanvas() {
         :pipeline="current"
         @saved="onVarsSaved"
       />
+      <!-- 通知设置弹窗 -->
+      <n-modal
+        v-model:show="notifyVisible"
+        preset="card"
+        class="pipeline-notify-dialog"
+        title="通知设置"
+        style="width: 560px"
+      >
+        <n-form
+          label-placement="left"
+          label-width="90px"
+          :show-feedback="false"
+        >
+          <n-form-item label="失败时通知">
+            <n-switch v-model:value="notifyForm.notify_on_failure" />
+            <span class="notify-tip">任一节点失败导致流水线终止时发送</span>
+          </n-form-item>
+          <n-form-item label="成功时通知">
+            <n-switch v-model:value="notifyForm.notify_on_success" />
+          </n-form-item>
+          <n-form-item label="通知渠道">
+            <n-select
+              v-model:value="notifyForm.notify_channels"
+              multiple
+              clearable
+              filterable
+              :options="notifyChannelOptions"
+              placeholder="选择通知渠道（系统管理-通知管理中维护）"
+            />
+          </n-form-item>
+        </n-form>
+        <template #footer>
+          <div class="modal-footer">
+            <n-button @click="notifyVisible = false">取消</n-button>
+            <n-button
+              type="primary"
+              :loading="notifySaving"
+              @click="saveNotify"
+            >
+              保存
+            </n-button>
+          </div>
+        </template>
+      </n-modal>
     </template>
 
     <!-- 新建流水线弹窗 -->
@@ -1315,6 +1406,12 @@ function clearCanvas() {
 .drawer-footer {
   justify-content: space-between;
 }
+
+.notify-tip {
+  margin-left: 10px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+}
 </style>
 
 <!-- 弹窗被 teleport 到 body，需用非 scoped 样式覆盖 -->
@@ -1354,16 +1451,19 @@ function clearCanvas() {
   width: 100%;
 }
 
+/* 失败策略：与上一行拉开间距，按钮组按内容自适应宽度 */
+.node-form .failure-policy {
+  margin-top: 20px;
+}
+
 /* 失败策略按钮组：与应用配置一致的主题色填充选中态，去掉光晕 */
 .node-form .n-radio-group {
-  display: flex;
-  width: 100%;
+  display: inline-flex;
+  width: auto;
 }
 
 .node-form .n-radio-group .n-radio-button {
-  flex: 1;
-  min-width: 0;
-  text-align: center;
+  padding: 0 16px;
   transition:
     color 0.2s ease,
     background-color 0.2s ease,

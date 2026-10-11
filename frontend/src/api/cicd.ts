@@ -40,6 +40,12 @@ export interface Pipeline {
   graph: PipelineGraph;
   variables: PipelineVariable[];
   is_active: boolean;
+  /** 任一节点失败导致流水线终止时发送通知 */
+  notify_on_failure: boolean;
+  /** 流水线全部成功时发送通知 */
+  notify_on_success: boolean;
+  /** 通知渠道 ID 列表（系统管理-通知管理中维护） */
+  notify_channels: number[];
   created_by: number | null;
   created_by_name: string | null;
   created_at: string;
