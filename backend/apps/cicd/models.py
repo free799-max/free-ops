@@ -7,10 +7,38 @@ def default_graph():
     return {"nodes": [], "edges": []}
 
 
+class JenkinsSyncMixin(models.Model):
+    """可同步到 Jenkins 的配置公共同步状态字段。"""
+
+    SYNC_STATUS_CHOICES = [("never", "未同步"), ("success", "同步成功"),
+                           ("failed", "同步失败")]
+
+    sync_status = models.CharField("同步状态", max_length=16,
+                                   choices=SYNC_STATUS_CHOICES,
+                                   default="never")
+    sync_message = models.TextField("同步信息", blank=True, default="")
+    synced_at = models.DateTimeField("最近同步时间", null=True, blank=True)
+
+    class Meta:
+        abstract = True
+
+
 class Pipeline(models.Model):
-    """流水线：名称 + 可视化编排图（nodes 的 data 中携带节点执行配置）。"""
+    """流水线：名称 + 接入平台 + 可视化编排图（nodes 的 data 中携带节点执行配置）。"""
 
     name = models.CharField("流水线名称", max_length=128)
+    jenkins_instance = models.ForeignKey(
+        "JenkinsInstance", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="pipelines", verbose_name="接入平台",
+        help_text="流水线执行的接入平台（Jenkins 实例），在基本设置中维护",
+    )
+    job_template = models.ForeignKey(
+        "JenkinsJobTemplate", null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="pipelines",
+        verbose_name="Job 模板",
+        help_text="应用配置同步 Jenkins Job 时使用的模板，须属于本流水线的"
+                  "接入平台；未关联时应用配置不同步",
+    )
     description = models.CharField("描述", max_length=255, blank=True, default="")
     graph = models.JSONField("编排图", default=default_graph)
     variables = models.JSONField(
@@ -36,6 +64,40 @@ class Pipeline(models.Model):
         return self.name
 
 
+class PipelineAtomicNode(models.Model):
+    """流水线原子节点类型：设计器左侧面板可拖拽的节点定义，纯编排元数据。
+
+    节点的执行控制（脚本、调度等）不在这里维护，仅维护节点类型的
+    名称/图标/颜色等展示信息。
+    """
+
+    code = models.CharField("节点编码", max_length=64, unique=True,
+                            help_text="唯一标识，如 git-checkout")
+    name = models.CharField("节点名称", max_length=64)
+    icon = models.CharField("图标", max_length=128,
+                            default="ri:terminal-box-line",
+                            help_text="Iconify 图标名，如 ri:git-branch-line")
+    color = models.CharField("颜色", max_length=16, default="#64748b")
+    description = models.CharField("描述", max_length=255, blank=True,
+                                   default="")
+    sort = models.IntegerField("排序", default=0,
+                               help_text="面板中从小到大排列")
+    is_active = models.BooleanField("启用", default=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="pipeline_atomic_nodes",
+        verbose_name="创建人",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["sort", "id"]
+
+    def __str__(self):
+        return self.name
+
+
 class PipelineTemplate(models.Model):
     """流水线模板：可复用的流水线编排模板，可一键生成流水线。"""
 
@@ -54,8 +116,16 @@ class PipelineTemplate(models.Model):
         return self.name
 
 
-class AppConfig(models.Model):
-    """应用发布配置：应用基础信息 + 关联应用模板，发布参数的来源。"""
+class AppConfig(JenkinsSyncMixin):
+    """应用发布配置：应用基础信息 + 关联流水线，发布参数的来源。
+
+    发布配置（AppDeployConfig）一律由「从模板创建」产生：创建时
+    选择对应开发语言的应用模板并填写参数，渲染结果按 (origin, env)
+    写入；应用配置本身不绑定模板。
+    关联流水线的接入平台是 Jenkins 时，创建/编辑应用配置会以配置名称
+    为 Job 名、按流水线关联的 Job 模板同步 Jenkins Job，同步状态记录
+    在 sync_* 字段。
+    """
 
     RELEASE_TYPE_CHOICES = [("server", "服务器"), ("kube", "容器")]
     DEV_LANGUAGE_CHOICES = [("java", "Java"), ("node", "Node"),
@@ -66,7 +136,8 @@ class AppConfig(models.Model):
                          ("blue_green", "蓝绿"), ("rolling", "滚动")]
 
     name = models.CharField("配置名称", max_length=255,
-                            help_text="发布 Job 名，约定 {项目}/{系统}/{部署类型}")
+                            help_text="发布 Job 名，约定 {项目}/{系统}/{部署类型}，"
+                                      "/ 对应 Jenkins 目录层级")
     project = models.CharField("项目名", max_length=128)
     system = models.CharField("系统名", max_length=128)
     git_url = models.CharField("Git 仓库地址", max_length=512)
@@ -83,13 +154,9 @@ class AppConfig(models.Model):
                                     default="")
     build_version = models.CharField("构建环境", max_length=64, blank=True,
                                      default="")
-    template = models.ForeignKey(
-        "AppTemplate", null=True, blank=True, on_delete=models.SET_NULL,
-        related_name="app_configs", verbose_name="应用模板",
-    )
-    template_params = models.JSONField(
-        "模板参数值", default=dict, blank=True,
-        help_text="绑定应用模板时填写的参数值 {NAME: value}，渲染时注入",
+    pipeline = models.ForeignKey(
+        "Pipeline", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="app_configs", verbose_name="关联流水线",
     )
     description = models.CharField("描述", max_length=255, blank=True,
                                    default="")
@@ -149,13 +216,11 @@ class AppDeployConfig(models.Model):
     replicas = models.PositiveSmallIntegerField("副本数", default=1)
     ports = models.JSONField("端口", default=list,
                              help_text="端口列表，如 [8080, 9090]")
-    container = models.JSONField(
-        "容器配置", default=dict,
-        help_text="{command, args, resources, livenessProbe, readinessProbe}",
-    )
-    deployment = models.JSONField("Deployment 配置", default=dict)
-    service_yaml = models.JSONField("Service 配置", default=dict)
-    ingress = models.JSONField("Ingress 配置", default=dict)
+    manifest_docs = models.JSONField(
+        "资源清单", default=list,
+        help_text="按应用模板渲染出的 K8s 资源文档列表 "
+                  "[{kind, name, yaml}]；每个资源独立展示与编辑，"
+                  "重新渲染会覆盖")
     # 通用脚本
     dockerfile = models.TextField("Dockerfile", blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
@@ -199,10 +264,10 @@ class AppEnvVar(models.Model):
 class AppTemplate(models.Model):
     """应用模板：按开发语言预置 服务器/容器 两套构建发布配置。
 
-    配置文本支持 ${VAR} 占位符与 Jinja 语法（{{ VAR }}、{% if %}、
-    {% include "片段" %}，见 AppTemplateSnippet），对象类配置键还可
-    通过 <key>_enabled 开关条件生成；应用配置绑定模板后按参数渲染出
-    真实的 AppDeployConfig。
+    配置文本支持 ${VAR} 占位符与 Jinja 语法（{{ VAR }}、{% if %} 等）；
+    kube_config 另含 resources（6 种 K8s 资源的开关 + 模板）与
+    containers（附加容器模板名列表，见 AppContainerTemplate），应用
+    模板时渲染成 K8s 资源文档列表写入 AppDeployConfig.manifest_docs。
     """
 
     LANGUAGE_CHOICES = AppConfig.DEV_LANGUAGE_CHOICES
@@ -212,6 +277,14 @@ class AppTemplate(models.Model):
                                     choices=LANGUAGE_CHOICES)
     description = models.CharField("描述", max_length=255, blank=True,
                                    default="")
+    origin = models.CharField(
+        "适用区域", max_length=64, blank=True, default="",
+        help_text="CMDB 区域标识；空 = 不限区域",
+    )
+    env = models.CharField(
+        "适用环境", max_length=32, blank=True, default="",
+        help_text="如 dev/test/staging/prod；空 = 不限环境",
+    )
     variables = models.JSONField(
         "参数定义", default=list,
         help_text="模板参数列表，元素形如 {name, label, type, default, "
@@ -225,10 +298,10 @@ class AppTemplate(models.Model):
     )
     kube_config = models.JSONField(
         "容器发布配置", default=dict,
-        help_text="键对齐 AppDeployConfig：image_registry/base_image/"
-                  "kube_cluster/"
-                  "replicas/ports/container/deployment/service_yaml/ingress/"
-                  "build_command/dockerfile",
+        help_text="标量键对齐 AppDeployConfig：image_registry/base_image/"
+                  "kube_cluster/replicas/ports/build_command/dockerfile；"
+                  "resources 为 6 种 K8s 资源的 {enabled, template} 开关组合，"
+                  "containers 为附加容器模板名列表",
     )
     is_builtin = models.BooleanField("内置", default=False)
     created_by = models.ForeignKey(
@@ -246,36 +319,88 @@ class AppTemplate(models.Model):
         return f"{self.name}({self.dev_language})"
 
 
-class AppTemplateSnippet(models.Model):
-    """模板片段：可复用的 Jinja 片段，对应 Helm _helpers.tpl 的复用思想。
+class AppContainerTemplate(models.Model):
+    """容器模板：可复用的容器 spec 片段（初始化容器 / 边车容器）。
 
-    应用模板配置文本中用 {% include "片段名" %} 引用，渲染时共享上下文
-    变量；片段内容里也可再 include 其它片段（禁止循环引用）。
+    template 为 Jinja YAML 文本，描述一个容器 spec 列表项，如：
+      - name: filebeat
+        image: "..."
+    应用模板 kube_config 的 containers 列表按名称引用，渲染进
+    Deployment/StatefulSet 的 Pod spec（init 类进 initContainers，
+    sidecar 类追加到 containers）。容器 volumeMounts 引用而 Pod
+    未定义的卷由渲染层自动补 emptyDir 并以相同路径挂进业务容器
+    （如日志收集 sidecar 的 app-logs 卷），无需在资源模板里手工
+    维护 volumes；挂载路径跟随容器渲染后的 mountPath，可在模板里
+    参数化（如内置 filebeat 的 {{ APP_LOG_PATH }}，默认
+    /var/log/app），在应用模板「参数定义」中声明即可调整。
     """
 
-    name = models.CharField("片段名称", max_length=64, unique=True,
+    CATEGORY_CHOICES = [("init", "初始化容器"), ("sidecar", "边车容器")]
+
+    name = models.CharField("模板名称", max_length=64, unique=True,
                             help_text="字母/下划线开头，可含数字、中划线")
+    category = models.CharField("类型", max_length=16,
+                                choices=CATEGORY_CHOICES, default="sidecar")
     description = models.CharField("描述", max_length=255, blank=True,
                                    default="")
-    body = models.TextField(
-        "片段内容",
-        help_text="Jinja 模板文本，可引用渲染上下文变量（{{ VAR }}/"
-                  "${VAR}），也可 {% include %} 其它片段",
+    template = models.TextField(
+        "容器模板",
+        help_text="Jinja YAML 文本，一个容器 spec 列表项；可引用渲染"
+                  "上下文变量（{{ VAR }}/${VAR}、CFG/IMAGE 等）",
     )
     is_builtin = models.BooleanField("内置", default=False)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True,
-        on_delete=models.SET_NULL, related_name="app_template_snippets",
+        on_delete=models.SET_NULL, related_name="app_container_templates",
         verbose_name="创建人",
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ["name"]
+        ordering = ["category", "name"]
 
     def __str__(self):
         return self.name
+
+
+class AppResourceTemplate(models.Model):
+    """资源模板：6 种 K8s 资源的平台级默认模板，每种资源至多一条。
+
+    template 为 Jinja YAML 文本。渲染优先级：应用模板自定义
+    （kube_config.resources.<kind>.template）> 本表的平台级模板 >
+    default_manifests 的内置默认模板；本表无记录即未自定义。
+    """
+
+    KIND_CHOICES = [
+        ("configmap", "ConfigMap"),
+        ("secret", "Secret"),
+        ("deployment", "Deployment"),
+        ("statefulset", "StatefulSet"),
+        ("service", "Service"),
+        ("ingress", "Ingress"),
+    ]
+
+    kind = models.CharField("资源类型", max_length=32, unique=True,
+                            choices=KIND_CHOICES)
+    template = models.TextField(
+        "资源模板",
+        help_text="Jinja YAML 文本；可引用渲染上下文变量"
+                  "（{{ VAR }}/${VAR}、CFG/IMAGE/ENV_VARS 等）",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="app_resource_templates",
+        verbose_name="更新人",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["kind"]
+
+    def __str__(self):
+        return self.kind
 
 
 class BuildRegion(models.Model):
@@ -333,22 +458,6 @@ class JenkinsInstance(models.Model):
 
     def __str__(self):
         return self.name
-
-
-class JenkinsSyncMixin(models.Model):
-    """可同步到 Jenkins 的配置公共同步状态字段。"""
-
-    SYNC_STATUS_CHOICES = [("never", "未同步"), ("success", "同步成功"),
-                           ("failed", "同步失败")]
-
-    sync_status = models.CharField("同步状态", max_length=16,
-                                   choices=SYNC_STATUS_CHOICES,
-                                   default="never")
-    sync_message = models.TextField("同步信息", blank=True, default="")
-    synced_at = models.DateTimeField("最近同步时间", null=True, blank=True)
-
-    class Meta:
-        abstract = True
 
 
 class JenkinsCloud(JenkinsSyncMixin):
@@ -455,7 +564,10 @@ class JenkinsAgent(JenkinsSyncMixin):
 
 
 class JenkinsJobTemplate(JenkinsSyncMixin):
-    """Jenkins Job 模板：config.xml + {{变量}}，同步时创建/更新 Jenkins job。"""
+    """Jenkins Job 模板：config.xml + {{变量}}，同步时创建/更新 Jenkins job。
+
+    应用配置同步 Jenkins Job 时使用其关联流水线上配置的 Job 模板渲染。
+    """
 
     instance = models.ForeignKey(
         JenkinsInstance, on_delete=models.CASCADE, related_name="job_templates",

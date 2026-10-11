@@ -1,15 +1,36 @@
-"""应用模板 Jinja 渲染与模板片段的测试。"""
+"""应用模板 Jinja 渲染、资源清单渲染与容器模板的测试。"""
 
+from unittest import mock
+
+import yaml
 from django.test import TestCase
 from rest_framework.test import APITestCase
 
 from apps.users.models import User
 
-from .models import AppConfig, AppDeployConfig, AppTemplate, AppTemplateSnippet
+from .jenkins import JenkinsClient, JenkinsError
+from .legacy_translate import (
+    deploy_config_to_manifest,
+    translate_kube_config,
+)
+from .models import (
+    AppConfig,
+    AppContainerTemplate,
+    AppDeployConfig,
+    AppEnvVar,
+    AppResourceTemplate,
+    AppTemplate,
+    JenkinsInstance,
+    JenkinsJobTemplate,
+    Pipeline,
+)
 from .services import (
     TemplateRenderError,
     render_app_template,
     render_config_value,
+    render_jinja,
+    render_kube_manifest,
+    sync_app_jenkins_job,
     validate_jinja_source,
 )
 
@@ -62,153 +83,416 @@ class ValidateJinjaSourceTests(TestCase):
         self.assertIn("语法错误", validate_jinja_source("{% for %}"))
 
 
-class RenderAppTemplateTests(TestCase):
-    def test_structured_json_unchanged(self):
-        tpl = make_template(
-            replicas=2,
-            container={"resources": {"limits": {"cpu": "${CPU}"}}},
-        )
-        out = render_app_template(tpl, "kube", {"CPU": "500m"})
-        self.assertEqual(out["replicas"], 2)
-        self.assertEqual(out["container"],
-                         {"resources": {"limits": {"cpu": "500m"}}})
+class JinjaFilterTests(TestCase):
+    def test_to_yaml(self):
+        out = render_jinja('{{ V | to_yaml }}',
+                           {"V": {"a": 1, "b": ["x", "y"]}})
+        self.assertEqual(yaml.safe_load(out), {"a": 1, "b": ["x", "y"]})
+        self.assertFalse(out.endswith("\n"))
 
-    def test_object_key_jinja_yaml_text(self):
+    def test_nindent(self):
+        out = render_jinja('spec:{{ "a: 1" | nindent(2) }}', {})
+        self.assertEqual(out, "spec:\n  a: 1")
+
+    def test_quote(self):
+        self.assertEqual(render_jinja('{{ V | quote }}', {"V": "a b"}),
+                         '"a b"')
+
+
+class RenderAppTemplateTests(TestCase):
+    def test_scalar_rendering(self):
         tpl = make_template(
-            deployment=(
-                "kind: Deployment\n"
-                "metadata:\n"
-                "  name: \"{{ APP_NAME }}\"\n"
-                "spec:\n"
-                "  replicas: {{ REPLICAS }}\n"
-            ),
+            replicas="${REPLICAS}",
+            ports=["${APP_PORT}"],
+            image_registry="reg.example.com",
         )
         out = render_app_template(
-            tpl, "kube", {"APP_NAME": "demo", "REPLICAS": 3})
-        self.assertEqual(out["deployment"]["metadata"]["name"], "demo")
-        self.assertEqual(out["deployment"]["spec"]["replicas"], 3)
+            tpl, "kube", {"REPLICAS": 2, "APP_PORT": 8080})
+        self.assertEqual(out["replicas"], 2)
+        self.assertEqual(out["ports"], [8080])
+        self.assertEqual(out["image_registry"], "reg.example.com")
 
-    def test_object_key_json_text_without_jinja(self):
-        # 无 Jinja 标记的 JSON/YAML 文本同样解析回对象
-        tpl = make_template(ingress='{"kind": "Ingress"}')
-        out = render_app_template(tpl, "kube", {})
-        self.assertEqual(out["ingress"], {"kind": "Ingress"})
-
-    def test_object_key_jinja_empty_renders_empty_dict(self):
+    def test_resources_containers_keys_skipped(self):
+        # resources/containers 由 render_kube_manifest 单独处理
         tpl = make_template(
-            ingress="{% if INGRESS_ON %}kind: Ingress{% endif %}")
-        out = render_app_template(tpl, "kube", {"INGRESS_ON": False})
-        self.assertEqual(out["ingress"], {})
-        out = render_app_template(tpl, "kube", {"INGRESS_ON": True})
-        self.assertEqual(out["ingress"], {"kind": "Ingress"})
-
-    def test_enabled_switch(self):
-        tpl = make_template(
-            ingress={"kind": "Ingress"},
-            ingress_enabled=False,
-            deployment={"kind": "Deployment"},
-            deployment_enabled="${DEPLOY_ON}",
+            replicas=1,
+            resources={"deployment": {"enabled": True, "template": ""}},
+            containers=["wait-db-init"],
         )
-        out = render_app_template(tpl, "kube", {"DEPLOY_ON": True})
-        self.assertEqual(out["ingress"], {})
-        self.assertEqual(out["deployment"], {"kind": "Deployment"})
-        self.assertNotIn("ingress_enabled", out)
-        self.assertNotIn("deployment_enabled", out)
-        out = render_app_template(tpl, "kube", {"DEPLOY_ON": False})
-        self.assertEqual(out["deployment"], {})
-
-    def test_enabled_switch_string_false(self):
-        tpl = make_template(ingress={"kind": "Ingress"},
-                            ingress_enabled="false")
         out = render_app_template(tpl, "kube", {})
-        self.assertEqual(out["ingress"], {})
-
-    def test_object_key_invalid_yaml(self):
-        tpl = make_template(deployment="kind: [unclosed")
-        with self.assertRaises(TemplateRenderError):
-            render_app_template(tpl, "kube", {})
-
-    def test_object_key_scalar_result(self):
-        tpl = make_template(deployment="{{ 'just-a-string' }}")
-        with self.assertRaises(TemplateRenderError):
-            render_app_template(tpl, "kube", {})
+        self.assertNotIn("resources", out)
+        self.assertNotIn("containers", out)
+        self.assertEqual(out["replicas"], 1)
 
 
 class SnippetRenderTests(TestCase):
-    def test_include_snippet(self):
-        AppTemplateSnippet.objects.create(
-            name="labels", body='  app: "{{ APP_NAME }}"')
-        tpl = make_template(
-            deployment="metadata:\n  {% include \"labels\" %}\n")
-        out = render_app_template(tpl, "kube", {"APP_NAME": "demo"})
-        self.assertEqual(out["deployment"],
-                         {"metadata": {"app": "demo"}})
+    def test_include_no_longer_supported(self):
+        # 模板片段功能已移除：include 语句/表达式均按渲染错误处理
+        with self.assertRaises(TemplateRenderError):
+            render_jinja('{% include "labels" %}', {})
+        with self.assertRaises(TemplateRenderError):
+            render_jinja('{{ include("labels") }}', {})
 
-    def test_include_function_with_indent(self):
-        # 表达式写法：片段内容按 Column 0 书写，indent 过滤器嵌入目标层级
-        AppTemplateSnippet.objects.create(
-            name="labels", body='app: "{{ APP_NAME }}"\nsystem: "{{ SYSTEM }}"')
-        tpl = make_template(
-            deployment=(
-                "metadata:\n"
-                '  name: "{{ APP_NAME }}"\n'
-                '{{ include("labels") | indent(2, true) }}\n'
-            ),
-        )
-        out = render_app_template(
-            tpl, "kube", {"APP_NAME": "demo", "SYSTEM": "shop"})
+
+class ContainerTemplateTests(TestCase):
+    def test_builtin_container_templates_seeded(self):
+        rows = {t.name: t for t in
+                AppContainerTemplate.objects.filter(is_builtin=True)}
+        self.assertEqual(rows["wait-db-init"].category, "init")
+        self.assertEqual(rows["filebeat-sidecar"].category, "sidecar")
+
+    def test_container_function_embed(self):
+        AppContainerTemplate.objects.create(
+            name="my-init", category="init",
+            template='- name: init\n  image: "{{ IMG }}"')
+        out = render_jinja(
+            'initContainers:\n{{ container("my-init") | nindent(2) }}',
+            {"IMG": "busybox:1.36"})
+        data = yaml.safe_load(out)
+        self.assertEqual(data["initContainers"],
+                         [{"name": "init", "image": "busybox:1.36"}])
+
+    def test_container_function_missing(self):
+        with self.assertRaises(TemplateRenderError) as cm:
+            render_jinja('{{ container("nope") }}', {})
+        self.assertIn("容器模板不存在: nope", str(cm.exception))
+
+
+class RenderKubeManifestTests(TestCase):
+    def render(self, kube_config, cfg=None, ctx=None, env_vars=None):
+        cfg = {"replicas": 2, "ports": [8080], "image_registry": "reg.io",
+               **(cfg or {})}
+        ctx = {"APP_NAME": "demo", "SYSTEM": "shop", "PROJECT": "mall",
+               **(ctx or {})}
+        return render_kube_manifest(kube_config, cfg, ctx, env_vars)
+
+    def test_enabled_resources_combined(self):
+        kube_config = {"resources": {
+            "deployment": {"enabled": True, "template": ""},
+            "service": {"enabled": True, "template": ""},
+        }}
+        result = self.render(kube_config)
+        manifest = result["manifest_yaml"]
+        self.assertIn("# --- Deployment", manifest)
+        self.assertIn("# --- Service", manifest)
+        docs = list(yaml.safe_load_all(manifest))
+        self.assertEqual([d["kind"] for d in docs],
+                         ["Deployment", "Service"])
+        self.assertEqual(result["documents"],
+                         [{"kind": "Deployment", "name": "shop"},
+                          {"kind": "Service", "name": "shop"}])
+        # docs：逐资源独立 YAML 文本（供按资源存储/编辑）
+        self.assertEqual([d["kind"] for d in result["docs"]],
+                         ["Deployment", "Service"])
         self.assertEqual(
-            out["deployment"],
-            {"metadata": {"name": "demo", "app": "demo", "system": "shop"}})
+            yaml.safe_load(result["docs"][0]["yaml"])["kind"], "Deployment")
+        deploy = docs[0]
+        # name/app 标签用 SYSTEM，namespace 用 PROJECT
+        self.assertEqual(deploy["metadata"]["namespace"], "mall")
+        self.assertEqual(deploy["metadata"]["labels"]["app"], "shop")
+        self.assertEqual(
+            deploy["spec"]["template"]["metadata"]["labels"]["app"], "shop")
+        self.assertEqual(deploy["spec"]["replicas"], 2)
+        container = deploy["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(container["image"], "reg.io/shop:latest")
+        self.assertEqual(container["ports"],
+                         [{"containerPort": 8080}])
 
-    def test_include_function_missing_snippet(self):
-        tpl = make_template(container='{{ include("nope") }}')
+    def test_fixed_order(self):
+        kube_config = {"resources": {
+            kind: {"enabled": True, "template": ""}
+            for kind in ("ingress", "service", "deployment",
+                         "statefulset", "secret", "configmap")
+        }}
+        result = self.render(kube_config)
+        self.assertEqual(
+            [d["kind"] for d in result["documents"]],
+            ["ConfigMap", "Secret", "Deployment", "StatefulSet", "Service",
+             "Ingress"])
+
+    def test_custom_template(self):
+        kube_config = {"resources": {"deployment": {
+            "enabled": True,
+            "template": (
+                "apiVersion: apps/v1\nkind: Deployment\n"
+                "metadata:\n  name: custom-{{ SYSTEM }}\n"),
+        }}}
+        result = self.render(kube_config)
+        self.assertEqual(result["documents"],
+                         [{"kind": "Deployment", "name": "custom-shop"}])
+
+    def test_disabled_and_empty_render_skipped(self):
+        kube_config = {"resources": {
+            "deployment": {"enabled": False, "template": ""},
+            "service": {"enabled": True,
+                        "template": "{% if ON %}kind: Service{% endif %}"},
+        }}
+        result = self.render(kube_config, ctx={"ON": False})
+        self.assertEqual(result["documents"], [])
+        self.assertEqual(result["manifest_yaml"], "")
+
+    def test_init_sidecar_injected_into_pod_spec(self):
+        kube_config = {
+            "resources": {"deployment": {"enabled": True, "template": ""}},
+            "containers": ["wait-db-init", "filebeat-sidecar"],
+        }
+        result = self.render(kube_config)
+        deploy = list(yaml.safe_load_all(result["manifest_yaml"]))[0]
+        pod_spec = deploy["spec"]["template"]["spec"]
+        self.assertEqual(pod_spec["initContainers"][0]["name"], "wait-db")
+        names = [c["name"] for c in pod_spec["containers"]]
+        self.assertEqual(names, ["shop", "filebeat"])
+
+    def test_sidecar_volume_associated_with_main(self):
+        """日志收集 sidecar 引用未定义卷：自动补 emptyDir 并挂进业务容器。"""
+        kube_config = {
+            "resources": {"deployment": {"enabled": True, "template": ""}},
+            "containers": ["filebeat-sidecar"],
+        }
+        result = self.render(kube_config)
+        pod_spec = list(yaml.safe_load_all(
+            result["manifest_yaml"]))[0]["spec"]["template"]["spec"]
+        main, sidecar = pod_spec["containers"]
+        self.assertEqual(main["name"], "shop")
+        self.assertEqual(
+            sidecar["volumeMounts"],
+            [{"name": "app-logs", "mountPath": "/var/log/app"}])
+        self.assertEqual(
+            main["volumeMounts"],
+            [{"name": "app-logs", "mountPath": "/var/log/app"}])
+        self.assertEqual(pod_spec["volumes"],
+                         [{"name": "app-logs", "emptyDir": {}}])
+
+    def test_defined_volume_not_associated(self):
+        """Pod 已定义的同名卷不重复创建、不自动挂进业务容器。"""
+        kube_config = {
+            "resources": {"deployment": {
+                "enabled": True,
+                "template": """\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+spec:
+  template:
+    spec:
+      containers:
+        - name: shop
+          image: img
+{% if SIDECARS %}{{ SIDECARS | to_yaml | indent(8, true) }}
+{% endif %}
+      volumes:
+        - name: app-logs
+          persistentVolumeClaim:
+            claimName: logs
+""",
+            }},
+            "containers": ["filebeat-sidecar"],
+        }
+        result = self.render(kube_config)
+        pod_spec = list(yaml.safe_load_all(
+            result["manifest_yaml"]))[0]["spec"]["template"]["spec"]
+        self.assertEqual(
+            pod_spec["volumes"],
+            [{"name": "app-logs",
+              "persistentVolumeClaim": {"claimName": "logs"}}])
+        self.assertNotIn("volumeMounts", pod_spec["containers"][0])
+        self.assertEqual(pod_spec["containers"][1]["name"], "filebeat")
+
+    def test_init_container_volume_associated(self):
+        """init 容器引用的未定义卷同样补 emptyDir 并挂进业务容器。"""
+        AppContainerTemplate.objects.create(
+            name="prep-data", category="init",
+            template="- name: prep\n  image: busybox\n  volumeMounts:\n"
+                     "    - name: app-data\n      mountPath: /data\n")
+        kube_config = {
+            "resources": {"deployment": {"enabled": True, "template": ""}},
+            "containers": ["prep-data"],
+        }
+        result = self.render(kube_config)
+        pod_spec = list(yaml.safe_load_all(
+            result["manifest_yaml"]))[0]["spec"]["template"]["spec"]
+        self.assertEqual(pod_spec["initContainers"][0]["name"], "prep")
+        self.assertEqual(
+            pod_spec["containers"][0]["volumeMounts"],
+            [{"name": "app-data", "mountPath": "/data"}])
+        self.assertEqual(pod_spec["volumes"],
+                         [{"name": "app-data", "emptyDir": {}}])
+
+    def test_log_path_param_changes_mount(self):
+        """APP_LOG_PATH 参数覆盖日志卷挂载路径，业务容器同步关联。"""
+        kube_config = {
+            "resources": {"deployment": {"enabled": True, "template": ""}},
+            "containers": ["filebeat-sidecar"],
+        }
+        result = self.render(kube_config, ctx={"APP_LOG_PATH": "/app/logs"})
+        pod_spec = list(yaml.safe_load_all(
+            result["manifest_yaml"]))[0]["spec"]["template"]["spec"]
+        main, sidecar = pod_spec["containers"]
+        self.assertEqual(
+            sidecar["volumeMounts"],
+            [{"name": "app-logs", "mountPath": "/app/logs"}])
+        self.assertEqual(
+            main["volumeMounts"],
+            [{"name": "app-logs", "mountPath": "/app/logs"}])
+        self.assertEqual(pod_spec["volumes"],
+                         [{"name": "app-logs", "emptyDir": {}}])
+
+    def test_env_vars_into_configmap(self):
+        kube_config = {"resources": {
+            "configmap": {"enabled": True, "template": ""},
+        }}
+        result = self.render(kube_config, env_vars={"FOO": "bar"})
+        cm = list(yaml.safe_load_all(result["manifest_yaml"]))[0]
+        self.assertEqual(cm["data"], {"FOO": "bar"})
+
+    def test_missing_kind_error(self):
+        kube_config = {"resources": {"deployment": {
+            "enabled": True, "template": "foo: bar\n"}}}
         with self.assertRaises(TemplateRenderError) as cm:
-            render_app_template(tpl, "kube", {})
-        self.assertIn("nope", str(cm.exception))
+            self.render(kube_config)
+        self.assertIn("deployment", str(cm.exception))
+        self.assertIn("apiVersion", str(cm.exception))
 
-    def test_include_function_cycle(self):
-        AppTemplateSnippet.objects.create(
-            name="fa", body='{{ include("fb") }}')
-        AppTemplateSnippet.objects.create(
-            name="fb", body='{{ include("fa") }}')
-        tpl = make_template(container='{{ include("fa") }}')
+    def test_missing_metadata_name_error(self):
+        kube_config = {"resources": {"deployment": {
+            "enabled": True,
+            "template": "apiVersion: v1\nkind: Pod\n"}}}
         with self.assertRaises(TemplateRenderError) as cm:
-            render_app_template(tpl, "kube", {})
-        self.assertIn("循环引用", str(cm.exception))
+            self.render(kube_config)
+        self.assertIn("metadata.name", str(cm.exception))
 
-    def test_nested_include(self):
-        AppTemplateSnippet.objects.create(name="inner", body="v: 1")
-        AppTemplateSnippet.objects.create(
-            name="outer", body='{% include "inner" %}')
-        tpl = make_template(container='{% include "outer" %}')
-        out = render_app_template(tpl, "kube", {})
-        self.assertEqual(out["container"], {"v": 1})
-
-    def test_missing_snippet(self):
-        tpl = make_template(container='{% include "nope" %}')
+    def test_unknown_container_template_error(self):
+        kube_config = {
+            "resources": {"deployment": {"enabled": True, "template": ""}},
+            "containers": ["nope"],
+        }
         with self.assertRaises(TemplateRenderError) as cm:
-            render_app_template(tpl, "kube", {})
-        self.assertIn("nope", str(cm.exception))
+            self.render(kube_config)
+        self.assertIn("容器模板不存在: nope", str(cm.exception))
 
-    def test_snippet_cycle(self):
-        AppTemplateSnippet.objects.create(
-            name="a", body='{% include "b" %}')
-        AppTemplateSnippet.objects.create(
-            name="b", body='{% include "a" %}')
-        tpl = make_template(container='{% include "a" %}')
-        with self.assertRaises(TemplateRenderError) as cm:
-            render_app_template(tpl, "kube", {})
-        self.assertIn("循环引用", str(cm.exception))
+    def test_global_override_fallback(self):
+        """模板自定义留空时回退到平台级资源模板（AppResourceTemplate）。"""
+        AppResourceTemplate.objects.create(
+            kind="service",
+            template="apiVersion: v1\nkind: Service\n"
+                     "metadata:\n  name: global-{{ SYSTEM }}\n")
+        kube_config = {"resources": {
+            "service": {"enabled": True, "template": ""}}}
+        result = self.render(kube_config)
+        self.assertEqual(result["documents"],
+                         [{"kind": "Service", "name": "global-shop"}])
 
-    def test_builtin_snippets_seeded(self):
-        names = set(AppTemplateSnippet.objects.filter(is_builtin=True)
-                    .values_list("name", flat=True))
-        self.assertIn("app_labels", names)
-        self.assertIn("container_resources", names)
+    def test_template_custom_beats_global_override(self):
+        """应用模板自定义优先级高于平台级资源模板。"""
+        AppResourceTemplate.objects.create(
+            kind="service",
+            template="apiVersion: v1\nkind: Service\n"
+                     "metadata:\n  name: global-{{ SYSTEM }}\n")
+        kube_config = {"resources": {"service": {
+            "enabled": True,
+            "template": "apiVersion: v1\nkind: Service\n"
+                        "metadata:\n  name: tpl-{{ SYSTEM }}\n"}}}
+        result = self.render(kube_config)
+        self.assertEqual(result["documents"],
+                         [{"kind": "Service", "name": "tpl-shop"}])
+
+    def test_replicas_app_port_params(self):
+        """副本数/端口走自定义参数 REPLICAS/APP_PORT（CFG 无标量配置时）。"""
+        kube_config = {"resources": {
+            "deployment": {"enabled": True, "template": ""},
+            "service": {"enabled": True, "template": ""},
+        }}
+        result = render_kube_manifest(
+            kube_config, {"image_registry": "reg.io"},
+            {"SYSTEM": "shop", "PROJECT": "mall",
+             "REPLICAS": 3, "APP_PORT": 9090})
+        deploy, svc = yaml.safe_load_all(result["manifest_yaml"])
+        self.assertEqual(deploy["spec"]["replicas"], 3)
+        container = deploy["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(container["ports"], [{"containerPort": 9090}])
+        self.assertEqual(svc["spec"]["ports"],
+                         [{"port": 9090, "targetPort": 9090,
+                           "protocol": "TCP"}])
+
+    def test_replicas_app_port_defaults(self):
+        """REPLICAS/APP_PORT 与 CFG 都没有时：副本数默认 1、Service 端口默认 80、容器不写 ports。"""
+        kube_config = {"resources": {
+            "deployment": {"enabled": True, "template": ""},
+            "service": {"enabled": True, "template": ""},
+        }}
+        result = render_kube_manifest(kube_config, {}, {"SYSTEM": "shop"})
+        deploy, svc = yaml.safe_load_all(result["manifest_yaml"])
+        self.assertEqual(deploy["spec"]["replicas"], 1)
+        container = deploy["spec"]["template"]["spec"]["containers"][0]
+        self.assertNotIn("ports", container)
+        self.assertEqual(svc["spec"]["ports"][0]["port"], 80)
 
 
-class SnippetApiTests(APITestCase):
+class LegacyTranslateTests(TestCase):
+    def test_translate_kube_config(self):
+        old = {
+            "replicas": 1,
+            "mirror_name": "${SYSTEM}",
+            "entrypoint": "java -jar app.jar",
+            "kube_namespace": "default",
+            "build_script": "mvn package",
+            "deployment": "kind: Deployment\nmetadata:\n  name: demo\n",
+            "service_yaml": {"kind": "Service", "spec": {"type": "NodePort"}},
+            "ingress": {"kind": "Ingress"},
+            "ingress_enabled": False,
+        }
+        new = translate_kube_config(old)
+        for key in ("mirror_name", "entrypoint", "kube_namespace",
+                    "build_script", "deployment", "service_yaml",
+                    "ingress", "ingress_enabled"):
+            self.assertNotIn(key, new)
+        self.assertEqual(new["replicas"], 1)
+        self.assertEqual(new["containers"], [])
+        resources = new["resources"]
+        self.assertTrue(resources["deployment"]["enabled"])
+        self.assertIn("kind: Deployment",
+                      resources["deployment"]["template"])
+        self.assertTrue(resources["service"]["enabled"])
+        self.assertEqual(
+            yaml.safe_load(resources["service"]["template"]),
+            {"kind": "Service", "spec": {"type": "NodePort"}})
+        # ingress 有旧值但开关为假
+        self.assertFalse(resources["ingress"]["enabled"])
+        self.assertIn("kind: Ingress", resources["ingress"]["template"])
+        # 缺省种类补齐
+        self.assertEqual(resources["configmap"],
+                         {"enabled": False, "template": ""})
+        self.assertEqual(resources["statefulset"],
+                         {"enabled": False, "template": ""})
+
+    def test_translate_container_dict(self):
+        old = {"container": {"command": ["java", "-jar", "app.jar"],
+                             "resources": {"limits": {"cpu": "1"}}}}
+        new = translate_kube_config(old)
+        deploy = new["resources"]["deployment"]
+        self.assertTrue(deploy["enabled"])
+        self.assertIn("command:", deploy["template"])
+        self.assertIn("- java", deploy["template"])
+        self.assertNotIn("container", new)
+
+    def test_deploy_config_to_manifest(self):
+        manifest = deploy_config_to_manifest(
+            {"command": ["java"]},
+            {"kind": "Deployment"},
+            {"kind": "Service"},
+            {},
+        )
+        self.assertTrue(manifest.startswith("# --- migrated"))
+        docs = list(yaml.safe_load_all(manifest))
+        self.assertEqual(len(docs), 2)
+        self.assertEqual(docs[0]["kind"], "Deployment")
+        self.assertEqual(docs[0]["container"], {"command": ["java"]})
+        self.assertEqual(docs[1]["kind"], "Service")
+        self.assertEqual(deploy_config_to_manifest({}, {}, {}, {}), "")
+
+
+class ContainerTemplateApiTests(APITestCase):
     @classmethod
     def setUpTestData(cls):
         cls.admin = User.objects.create_superuser(
@@ -225,42 +509,120 @@ class SnippetApiTests(APITestCase):
 
     def test_crud_and_permission(self):
         self.login("bob", "pass1234")
-        resp = self.client.get("/api/cicd/app-template-snippets/")
+        resp = self.client.get("/api/cicd/container-templates/")
         self.assertEqual(resp.status_code, 200)
-        resp = self.client.post("/api/cicd/app-template-snippets/",
-                                {"name": "s1", "body": "v: 1"})
+        # 内置种子列表可见
+        names = [r["name"] for r in resp.data]
+        self.assertIn("wait-db-init", names)
+        resp = self.client.post("/api/cicd/container-templates/",
+                                {"name": "c1", "category": "init",
+                                 "template": "- name: c1"})
         self.assertEqual(resp.status_code, 403)
 
         self.login("admin", "admin123")
-        resp = self.client.post("/api/cicd/app-template-snippets/",
-                                {"name": "s1", "body": "v: 1"})
+        resp = self.client.post("/api/cicd/container-templates/",
+                                {"name": "c1", "category": "init",
+                                 "template": "- name: c1"})
         self.assertEqual(resp.status_code, 201, resp.data)
-        sid = resp.data["id"]
-        resp = self.client.patch(f"/api/cicd/app-template-snippets/{sid}/",
-                                 {"body": "v: 2"})
+        cid = resp.data["id"]
+        resp = self.client.patch(f"/api/cicd/container-templates/{cid}/",
+                                 {"template": "- name: c2"})
         self.assertEqual(resp.status_code, 200, resp.data)
-        resp = self.client.delete(f"/api/cicd/app-template-snippets/{sid}/")
+        resp = self.client.delete(f"/api/cicd/container-templates/{cid}/")
         self.assertEqual(resp.status_code, 204)
 
-    def test_name_validation(self):
+    def test_template_syntax_validation(self):
         self.login("admin", "admin123")
-        resp = self.client.post("/api/cicd/app-template-snippets/",
-                                {"name": "1bad name", "body": "x"})
+        resp = self.client.post("/api/cicd/container-templates/",
+                                {"name": "bad", "template": "{% if %}"})
         self.assertEqual(resp.status_code, 400)
 
-    def test_body_syntax_validation(self):
+    def test_builtin_not_deletable(self):
         self.login("admin", "admin123")
-        resp = self.client.post("/api/cicd/app-template-snippets/",
-                                {"name": "s2", "body": "{% if %}"})
-        self.assertEqual(resp.status_code, 400)
-
-    def test_builtin_snippet_not_deletable(self):
-        self.login("admin", "admin123")
-        snip = AppTemplateSnippet.objects.create(
-            name="locked", body="x", is_builtin=True)
+        tpl = AppContainerTemplate.objects.get(name="wait-db-init")
         resp = self.client.delete(
-            f"/api/cicd/app-template-snippets/{snip.id}/")
+            f"/api/cicd/container-templates/{tpl.id}/")
         self.assertEqual(resp.status_code, 403)
+
+
+class ResourceTemplateApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_superuser(
+            username="admin", password="admin123", nickname="管理员")
+        cls.user = User.objects.create_user(
+            username="bob", password="pass1234")
+
+    def login(self, username, password):
+        resp = self.client.post("/api/auth/login/",
+                                {"username": username, "password": password})
+        assert resp.status_code == 200 and resp.data["code"] == 0, resp.data
+        token = resp.data["data"]["accessToken"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    CUSTOM_SERVICE = ("apiVersion: v1\nkind: Service\n"
+                      "metadata:\n  name: svc-{{ SYSTEM }}\n")
+
+    def test_list_returns_six_effective_templates(self):
+        self.login("bob", "pass1234")
+        resp = self.client.get("/api/cicd/resource-templates/")
+        self.assertEqual(resp.status_code, 200)
+        rows = resp.data
+        self.assertEqual([r["kind"] for r in rows],
+                         ["configmap", "secret", "deployment", "statefulset",
+                          "service", "ingress"])
+        self.assertTrue(all(not r["is_custom"] for r in rows))
+        dep = next(r for r in rows if r["kind"] == "deployment")
+        self.assertIn("kind: Deployment", dep["template"])
+
+    def test_save_reset_and_permission(self):
+        self.login("bob", "pass1234")
+        resp = self.client.put("/api/cicd/resource-templates/service/",
+                               {"template": self.CUSTOM_SERVICE})
+        self.assertEqual(resp.status_code, 403)
+
+        self.login("admin", "admin123")
+        resp = self.client.put("/api/cicd/resource-templates/service/",
+                               {"template": self.CUSTOM_SERVICE})
+        self.assertEqual(resp.status_code, 200, resp.data)
+        resp = self.client.get("/api/cicd/resource-templates/")
+        svc = next(r for r in resp.data if r["kind"] == "service")
+        self.assertTrue(svc["is_custom"])
+        self.assertEqual(svc["template"], self.CUSTOM_SERVICE.rstrip())
+        self.assertEqual(svc["updated_by_name"], "admin")
+        # kube-resource-defaults 返回有效默认模板（含平台级自定义）
+        resp = self.client.get("/api/cicd/app-templates/kube-resource-defaults/")
+        self.assertEqual(resp.data["data"]["service"],
+                         self.CUSTOM_SERVICE.rstrip())
+        self.assertIn("kind: Deployment", resp.data["data"]["deployment"])
+        # 渲染调试走平台级自定义
+        tpl = make_template(
+            resources={"service": {"enabled": True, "template": ""}})
+        resp = self.client.post(f"/api/cicd/app-templates/{tpl.id}/preview/",
+                                {"release_type": "kube", "params": {},
+                                 "context": {"SYSTEM": "shop"}},
+                                format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["data"]["documents"],
+                         [{"kind": "Service", "name": "svc-shop"}])
+        # 恢复内置默认
+        resp = self.client.delete("/api/cicd/resource-templates/service/")
+        self.assertEqual(resp.status_code, 200)
+        resp = self.client.get("/api/cicd/resource-templates/")
+        svc = next(r for r in resp.data if r["kind"] == "service")
+        self.assertFalse(svc["is_custom"])
+
+    def test_unknown_kind_404(self):
+        self.login("admin", "admin123")
+        resp = self.client.put("/api/cicd/resource-templates/nope/",
+                               {"template": "x"})
+        self.assertEqual(resp.status_code, 404)
+
+    def test_template_syntax_validation(self):
+        self.login("admin", "admin123")
+        resp = self.client.put("/api/cicd/resource-templates/service/",
+                               {"template": "{% if %}"})
+        self.assertEqual(resp.status_code, 400)
 
 
 class PreviewAndApplyApiTests(APITestCase):
@@ -281,29 +643,47 @@ class PreviewAndApplyApiTests(APITestCase):
                         "required": False}],
             kube_config={
                 "replicas": "${REPLICAS}",
-                "deployment": (
-                    "kind: Deployment\n"
-                    "spec:\n"
-                    "  replicas: {{ REPLICAS }}\n"
-                ),
-                "ingress": "{% if INGRESS_ON %}kind: Ingress{% endif %}",
+                "ports": [8080],
+                "resources": {
+                    "deployment": {"enabled": True, "template": ""},
+                    "service": {"enabled": True, "template": ""},
+                    "configmap": {"enabled": True, "template": ""},
+                },
+                "containers": [],
             },
+            server_config={"build_command": "make build"},
         )
 
-    def test_preview_jinja(self):
+    def test_preview_kube(self):
         resp = self.client.post(
             f"/api/cicd/app-templates/{self.tpl.id}/preview/",
             {"release_type": "kube",
-             "params": {"REPLICAS": 4, "INGRESS_ON": True}},
+             "params": {"REPLICAS": 4},
+             "context": {"APP_NAME": "demo", "SYSTEM": "shop"}},
             format="json")
         self.assertEqual(resp.data["code"], 0, resp.data)
         data = resp.data["data"]
-        self.assertEqual(data["replicas"], 4)
-        self.assertEqual(data["deployment"]["spec"]["replicas"], 4)
-        self.assertEqual(data["ingress"], {"kind": "Ingress"})
+        self.assertEqual(data["config"]["replicas"], 4)
+        docs = list(yaml.safe_load_all(data["manifest_yaml"]))
+        self.assertEqual([d["kind"] for d in docs],
+                         ["ConfigMap", "Deployment", "Service"])
+        self.assertEqual(docs[1]["spec"]["replicas"], 4)
+        self.assertEqual(data["documents"],
+                         [{"kind": "ConfigMap", "name": "shop"},
+                          {"kind": "Deployment", "name": "shop"},
+                          {"kind": "Service", "name": "shop"}])
+
+    def test_preview_server_unchanged(self):
+        resp = self.client.post(
+            f"/api/cicd/app-templates/{self.tpl.id}/preview/",
+            {"release_type": "server"}, format="json")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        self.assertEqual(resp.data["data"],
+                         {"build_command": "make build"})
 
     def test_preview_render_error(self):
-        self.tpl.kube_config = {"deployment": "{% if %}"}
+        self.tpl.kube_config = {"resources": {
+            "deployment": {"enabled": True, "template": "{% if %}"}}}
         self.tpl.save(update_fields=["kube_config"])
         resp = self.client.post(
             f"/api/cicd/app-templates/{self.tpl.id}/preview/",
@@ -311,22 +691,461 @@ class PreviewAndApplyApiTests(APITestCase):
         self.assertNotEqual(resp.data["code"], 0)
         self.assertIn("模板渲染失败", resp.data["message"])
 
-    def test_apply_template_writes_and_clears(self):
-        app = AppConfig.objects.create(
+    def make_app(self, **kwargs):
+        fields = dict(
             name="p/s", project="p", system="s",
             git_url="https://example.com/a.git", release_type="kube",
-            dev_language="java", template=self.tpl)
-        cfg = AppDeployConfig.objects.create(
-            app=app, origin="cn", env="test",
-            ingress={"kind": "Ingress", "old": True})
+            dev_language="java")
+        fields.update(kwargs)
+        return AppConfig.objects.create(**fields)
+
+    def test_apply_template_writes_manifest_docs(self):
+        app = self.make_app()
+        AppEnvVar.objects.create(
+            app=app, origin="cn", env="test", env_key="FOO",
+            env_value="bar", var_type="text")
         resp = self.client.post(
             f"/api/cicd/app-configs/{app.id}/apply-template/",
-            {"origin": "cn", "env": "test",
-             "params": {"REPLICAS": 2, "INGRESS_ON": False}},
+            {"template_id": self.tpl.id, "origin": "cn", "env": "test",
+             "params": {"REPLICAS": 2}},
+            format="json")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        cfg = AppDeployConfig.objects.get(app=app, origin="cn", env="test")
+        self.assertEqual(cfg.replicas, 2)
+        kinds = [d["kind"] for d in cfg.manifest_docs]
+        self.assertEqual(kinds, ["ConfigMap", "Deployment", "Service"])
+        cm = yaml.safe_load(cfg.manifest_docs[0]["yaml"])
+        self.assertEqual(cm["data"], {"FOO": "bar"})
+        deploy = yaml.safe_load(cfg.manifest_docs[1]["yaml"])
+        self.assertEqual(deploy["spec"]["replicas"], 2)
+        # 返回体携带 manifest_docs
+        self.assertEqual(resp.data["data"]["manifest_docs"],
+                         cfg.manifest_docs)
+
+    def test_apply_template_preview_not_saved(self):
+        """preview=true 只返回渲染结果，不落库。"""
+        app = self.make_app()
+        resp = self.client.post(
+            f"/api/cicd/app-configs/{app.id}/apply-template/",
+            {"template_id": self.tpl.id, "origin": "cn", "env": "test",
+             "params": {"REPLICAS": 3}, "preview": True},
+            format="json")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        data = resp.data["data"]
+        self.assertEqual(data["config"]["replicas"], 3)
+        self.assertEqual([d["kind"] for d in data["manifest_docs"]],
+                         ["ConfigMap", "Deployment", "Service"])
+        self.assertEqual(data["documents"],
+                         [{"kind": "ConfigMap", "name": "s"},
+                          {"kind": "Deployment", "name": "s"},
+                          {"kind": "Service", "name": "s"}])
+        self.assertFalse(
+            AppDeployConfig.objects.filter(app=app).exists())
+
+    def test_apply_template_existing_config_rejected(self):
+        """该区域环境已有发布配置时报错，不覆盖；preview 不受影响。"""
+        app = self.make_app()
+        AppDeployConfig.objects.create(
+            app=app, origin="cn", env="test", replicas=1)
+        resp = self.client.post(
+            f"/api/cicd/app-configs/{app.id}/apply-template/",
+            {"template_id": self.tpl.id, "origin": "cn", "env": "test",
+             "params": {"REPLICAS": 5}},
+            format="json")
+        self.assertNotEqual(resp.data["code"], 0)
+        self.assertIn("已存在发布配置", resp.data["message"])
+        self.assertEqual(
+            AppDeployConfig.objects.get(app=app, origin="cn",
+                                        env="test").replicas, 1)
+        resp = self.client.post(
+            f"/api/cicd/app-configs/{app.id}/apply-template/",
+            {"template_id": self.tpl.id, "origin": "cn", "env": "test",
+             "params": {"REPLICAS": 5}, "preview": True},
+            format="json")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+
+    def test_apply_template_overwrite_rerenders(self):
+        """overwrite=true 时按模板重新渲染已有配置，deploy_targets 保留。"""
+        app = self.make_app()
+        cfg = AppDeployConfig.objects.create(
+            app=app, origin="cn", env="test", replicas=1,
+            deploy_targets=[{"resource": "server", "value": "10.0.0.1"}])
+        resp = self.client.post(
+            f"/api/cicd/app-configs/{app.id}/apply-template/",
+            {"template_id": self.tpl.id, "origin": "cn", "env": "test",
+             "params": {"REPLICAS": 5}, "overwrite": True},
             format="json")
         self.assertEqual(resp.data["code"], 0, resp.data)
         cfg.refresh_from_db()
-        # Jinja 条件未命中 → 清空已有的 ingress
-        self.assertEqual(cfg.ingress, {})
-        self.assertEqual(cfg.deployment["spec"]["replicas"], 2)
-        self.assertEqual(cfg.replicas, 2)
+        self.assertEqual(cfg.replicas, 5)
+        self.assertEqual(cfg.deploy_targets,
+                         [{"resource": "server", "value": "10.0.0.1"}])
+        self.assertEqual(
+            AppDeployConfig.objects.filter(app=app).count(), 1)
+
+    def test_apply_template_requires_template_id(self):
+        app = self.make_app()
+        resp = self.client.post(
+            f"/api/cicd/app-configs/{app.id}/apply-template/",
+            {"origin": "cn", "env": "test"}, format="json")
+        self.assertNotEqual(resp.data["code"], 0)
+        self.assertIn("模板", resp.data["message"])
+
+    def test_apply_template_language_mismatch(self):
+        app = self.make_app(dev_language="go")
+        resp = self.client.post(
+            f"/api/cicd/app-configs/{app.id}/apply-template/",
+            {"template_id": self.tpl.id, "origin": "cn", "env": "test"},
+            format="json")
+        self.assertNotEqual(resp.data["code"], 0)
+        self.assertIn("开发语言", resp.data["message"])
+
+    def test_apply_template_scope_mismatch(self):
+        self.tpl.origin = "hz"
+        self.tpl.save(update_fields=["origin"])
+        app = self.make_app()
+        resp = self.client.post(
+            f"/api/cicd/app-configs/{app.id}/apply-template/",
+            {"template_id": self.tpl.id, "origin": "cn", "env": "test"},
+            format="json")
+        self.assertNotEqual(resp.data["code"], 0)
+        self.assertIn("不适用于区域", resp.data["message"])
+
+
+class AppConfigJenkinsSyncTests(APITestCase):
+    """创建/编辑应用配置时按关联流水线的接入平台 + Job 模板同步 Jenkins Job。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_superuser(
+            username="admin", password="admin123", nickname="管理员")
+        cls.instance = JenkinsInstance.objects.create(
+            name="jenkins-a", base_url="http://jenkins.local",
+            username="u", api_token="t")
+        cls.job_template = JenkinsJobTemplate.objects.create(
+            instance=cls.instance, name="发布模板",
+            variables=[{"name": "GIT_URL", "default": "", "required": True}],
+            config_xml="<project>{{ GIT_URL }}</project>")
+        cls.pipeline = Pipeline.objects.create(
+            name="流水线A", jenkins_instance=cls.instance,
+            job_template=cls.job_template)
+        cls.no_tpl_pipeline = Pipeline.objects.create(
+            name="流水线C", jenkins_instance=cls.instance)
+        cls.plain_pipeline = Pipeline.objects.create(name="流水线B")
+
+    def setUp(self):
+        resp = self.client.post(
+            "/api/auth/login/",
+            {"username": "admin", "password": "admin123"})
+        token = resp.data["data"]["accessToken"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def make_payload(self, **kwargs):
+        payload = {
+            "name": "shop/order/server",
+            "project": "shop",
+            "system": "order",
+            "git_url": "https://git.example.com/shop/order.git",
+            "release_type": "server",
+            "dev_language": "java",
+            "pipeline": self.pipeline.id,
+        }
+        payload.update(kwargs)
+        return payload
+
+    def test_create_syncs_job_with_pipeline_job_template(self):
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.create_or_update_job.return_value = "Job 已创建"
+            resp = self.client.post("/api/cicd/app-configs/",
+                                    self.make_payload(), format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        client_cls.assert_called_once_with(self.instance)
+        args, _ = client.create_or_update_job.call_args
+        self.assertEqual(args[0], "shop/order/server")
+        self.assertEqual(
+            args[1], "<project>https://git.example.com/shop/order.git</project>")
+        app = AppConfig.objects.get(id=resp.data["id"])
+        self.assertEqual(app.sync_status, "success")
+        self.assertIsNotNone(app.synced_at)
+
+    def test_create_without_platform_skips_sync(self):
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            resp = self.client.post(
+                "/api/cicd/app-configs/",
+                self.make_payload(pipeline=self.plain_pipeline.id),
+                format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        client_cls.assert_not_called()
+        app = AppConfig.objects.get(id=resp.data["id"])
+        self.assertEqual(app.sync_status, "never")
+
+    def test_create_without_job_template_fails_sync(self):
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            resp = self.client.post(
+                "/api/cicd/app-configs/",
+                self.make_payload(pipeline=self.no_tpl_pipeline.id),
+                format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        client_cls.assert_not_called()
+        app = AppConfig.objects.get(id=resp.data["id"])
+        self.assertEqual(app.sync_status, "failed")
+        self.assertIn("未关联 Job 模板", app.sync_message)
+
+    def test_inactive_job_template_fails_sync(self):
+        self.job_template.is_active = False
+        self.job_template.save(update_fields=["is_active"])
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            resp = self.client.post("/api/cicd/app-configs/",
+                                    self.make_payload(), format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        client_cls.assert_not_called()
+        app = AppConfig.objects.get(id=resp.data["id"])
+        self.assertEqual(app.sync_status, "failed")
+        self.assertIn("未启用", app.sync_message)
+
+    def test_update_rename_deletes_old_job(self):
+        app = AppConfig.objects.create(
+            name="shop/order/server", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="server", dev_language="java",
+            pipeline=self.pipeline)
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.create_or_update_job.return_value = "Job 已更新"
+            resp = self.client.patch(
+                f"/api/cicd/app-configs/{app.id}/",
+                {"name": "shop/order-api/server"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        client.create_or_update_job.assert_called_once()
+        self.assertEqual(
+            client.create_or_update_job.call_args[0][0],
+            "shop/order-api/server")
+        client.delete_job.assert_called_once_with("shop/order/server")
+
+    def test_sync_failure_does_not_block_save(self):
+        from .jenkins import JenkinsError
+
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client_cls.return_value.create_or_update_job.side_effect = (
+                JenkinsError("无法连接 Jenkins"))
+            resp = self.client.post("/api/cicd/app-configs/",
+                                    self.make_payload(), format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(resp.data["sync_status"], "failed")
+        self.assertIn("无法连接 Jenkins", resp.data["sync_message"])
+
+    def test_lowercase_template_vars_resolve_from_app(self):
+        from .models import BuildRegion
+
+        BuildRegion.objects.create(name="华东-上海", code="cn-east-1")
+        JenkinsJobTemplate.objects.create(
+            instance=self.instance, name="小写模板",
+            variables=[
+                {"name": "git_url", "default": "", "required": True},
+                {"name": "region_code", "default": "", "required": True},
+                {"name": "runtime_code", "default": "", "required": True},
+            ],
+            config_xml="<project>{{ git_url }}|{{ region_code }}|"
+                       "{{ runtime_code }}</project>")
+        pipeline = Pipeline.objects.create(
+            name="流水线D", jenkins_instance=self.instance,
+            job_template=JenkinsJobTemplate.objects.get(name="小写模板"))
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.create_or_update_job.return_value = "Job 已创建"
+            resp = self.client.post(
+                "/api/cicd/app-configs/",
+                self.make_payload(
+                    pipeline=pipeline.id, build_region="华东-上海",
+                    build_version="go-1.20.14"),
+                format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        xml = client.create_or_update_job.call_args[0][1]
+        self.assertEqual(
+            xml,
+            "<project>https://git.example.com/shop/order.git|cn-east-1|"
+            "go-1.20.14</project>")
+
+    def test_pipeline_job_template_must_belong_to_instance(self):
+        other = JenkinsInstance.objects.create(
+            name="jenkins-b", base_url="http://jenkins-b.local")
+        resp = self.client.post(
+            "/api/cicd/pipelines/",
+            {"name": "流水线X", "jenkins_instance": other.id,
+             "job_template": self.job_template.id}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+
+    def test_sync_jenkins_action(self):
+        app = AppConfig.objects.create(
+            name="shop/order/server", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="server", dev_language="java",
+            pipeline=self.pipeline)
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client_cls.return_value.create_or_update_job.return_value = "ok"
+            resp = self.client.post(
+                f"/api/cicd/app-configs/{app.id}/sync-jenkins/")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+
+    def test_sync_jenkins_action_without_platform(self):
+        app = AppConfig.objects.create(
+            name="shop/order/server", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="server", dev_language="java",
+            pipeline=self.plain_pipeline)
+        resp = self.client.post(
+            f"/api/cicd/app-configs/{app.id}/sync-jenkins/")
+        self.assertNotEqual(resp.data["code"], 0)
+        self.assertIn("接入平台", resp.data["message"])
+
+
+class _FakeResponse:
+    text = ""
+
+    def __init__(self, data=None):
+        self._data = data or {}
+
+    def json(self):
+        return self._data
+
+
+def make_fake_jenkins(existing, plugins=("cloudbees-folder",)):
+    """构造 JenkinsClient._request 的伪实现：existing 为已存在的 URL 路径集合。
+
+    返回 (写请求记录列表, fake 函数)。GET .../api/json 模拟存在性检查，
+    POST 只记录不执行。
+    """
+    calls = []
+
+    def fake(method, path, **kwargs):
+        if method == "GET" and path.startswith("/pluginManager/"):
+            return _FakeResponse(
+                {"plugins": [{"shortName": p} for p in plugins]})
+        if method == "GET" and path.endswith("/api/json"):
+            if path[: -len("/api/json")] in existing:
+                return _FakeResponse({})
+            raise JenkinsError("Jenkins 返回 HTTP 404")
+        calls.append((method, path, kwargs.get("params")))
+        return _FakeResponse({})
+
+    return calls, fake
+
+
+class JenkinsClientFolderTests(TestCase):
+    """Job 名中的 / 映射为 Jenkins 目录层级。"""
+
+    def setUp(self):
+        self.instance = JenkinsInstance(
+            name="j", base_url="http://jenkins.local")
+        self.client = JenkinsClient(self.instance)
+
+    def run_client(self, existing, method, *args, plugins=("cloudbees-folder",)):
+        calls, fake = make_fake_jenkins(existing, plugins)
+        with mock.patch.object(self.client, "_request", side_effect=fake):
+            result = method(*args)
+        return calls, result
+
+    def test_flat_name_creates_at_root(self):
+        calls, message = self.run_client(
+            set(), self.client.create_or_update_job, "deploy", "<project/>")
+        self.assertEqual(calls, [("POST", "/createItem", {"name": "deploy"})])
+        self.assertIn("已创建", message)
+
+    def test_nested_name_creates_folders(self):
+        calls, message = self.run_client(
+            set(), self.client.create_or_update_job,
+            "shop/order/server", "<project/>")
+        self.assertEqual(calls, [
+            ("POST", "/createItem", {"name": "shop"}),
+            ("POST", "/job/shop/createItem", {"name": "order"}),
+            ("POST", "/job/shop/job/order/createItem", {"name": "server"}),
+        ])
+        self.assertIn("已创建", message)
+
+    def test_existing_nested_job_is_updated(self):
+        existing = {"/job/shop", "/job/shop/job/order",
+                    "/job/shop/job/order/job/server"}
+        calls, message = self.run_client(
+            existing, self.client.create_or_update_job,
+            "shop/order/server", "<project/>")
+        self.assertEqual(
+            calls,
+            [("POST", "/job/shop/job/order/job/server/config.xml", None)])
+        self.assertIn("已更新", message)
+
+    def test_nested_name_requires_folder_plugin(self):
+        with self.assertRaises(JenkinsError) as ctx:
+            self.run_client(set(), self.client.create_or_update_job,
+                            "shop/order", "<project/>", plugins=())
+        self.assertIn("cloudbees-folder", str(ctx.exception))
+
+    def test_delete_nested_job(self):
+        job_path = "/job/shop/job/order/job/server"
+        calls, _ = self.run_client(
+            {job_path}, self.client.delete_job, "shop/order/server")
+        self.assertEqual(calls, [("POST", f"{job_path}/doDelete", None)])
+
+    def test_delete_missing_job_is_noop(self):
+        calls, _ = self.run_client(set(), self.client.delete_job, "a/b")
+        self.assertEqual(calls, [])
+
+    def test_empty_name_rejected(self):
+        with self.assertRaises(JenkinsError):
+            self.run_client(set(), self.client.create_or_update_job,
+                            " / ", "<project/>")
+
+
+class PipelineAtomicNodeApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_superuser(
+            username="admin", password="admin123", nickname="管理员")
+        cls.user = User.objects.create_user(
+            username="bob", password="pass1234")
+
+    def login(self, username, password):
+        resp = self.client.post("/api/auth/login/",
+                                {"username": username, "password": password})
+        assert resp.status_code == 200 and resp.data["code"] == 0, resp.data
+        token = resp.data["data"]["accessToken"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def test_list_contains_seed_nodes(self):
+        self.login("bob", "pass1234")
+        resp = self.client.get("/api/cicd/atomic-nodes/")
+        self.assertEqual(resp.status_code, 200)
+        codes = [r["code"] for r in resp.data]
+        self.assertIn("git-checkout", codes)
+        self.assertIn("custom", codes)
+
+    def test_crud_and_permission(self):
+        self.login("bob", "pass1234")
+        resp = self.client.post("/api/cicd/atomic-nodes/",
+                                {"code": "scan", "name": "安全扫描"})
+        self.assertEqual(resp.status_code, 403)
+
+        self.login("admin", "admin123")
+        resp = self.client.post("/api/cicd/atomic-nodes/",
+                                {"code": "scan", "name": "安全扫描",
+                                 "icon": "ri:shield-check-line",
+                                 "color": "#0ea5e9", "sort": 15})
+        self.assertEqual(resp.status_code, 201, resp.data)
+        nid = resp.data["id"]
+        self.assertEqual(resp.data["created_by_name"], "admin")
+
+        resp = self.client.patch(f"/api/cicd/atomic-nodes/{nid}/",
+                                 {"is_active": False})
+        self.assertEqual(resp.status_code, 200, resp.data)
+
+        resp = self.client.get("/api/cicd/atomic-nodes/?is_active=false")
+        self.assertEqual([r["code"] for r in resp.data], ["scan"])
+
+        resp = self.client.delete(f"/api/cicd/atomic-nodes/{nid}/")
+        self.assertEqual(resp.status_code, 204)
+
+    def test_code_unique(self):
+        self.login("admin", "admin123")
+        resp = self.client.post("/api/cicd/atomic-nodes/",
+                                {"code": "custom", "name": "重复编码"})
+        self.assertEqual(resp.status_code, 400)

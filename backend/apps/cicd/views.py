@@ -5,10 +5,11 @@ from rest_framework.response import Response
 
 from .models import (
     AppConfig,
+    AppContainerTemplate,
     AppDeployConfig,
     AppEnvVar,
+    AppResourceTemplate,
     AppTemplate,
-    AppTemplateSnippet,
     BuildBaseImage,
     BuildNode,
     BuildRegion,
@@ -21,15 +22,17 @@ from .models import (
     JenkinsJobTemplate,
     JenkinsPodTemplate,
     Pipeline,
+    PipelineAtomicNode,
     PipelineTemplate,
 )
 from .serializers import (
     AppConfigDetailSerializer,
     AppConfigSerializer,
+    AppContainerTemplateSerializer,
     AppDeployConfigSerializer,
     AppEnvVarSerializer,
+    AppResourceTemplateSerializer,
     AppTemplateSerializer,
-    AppTemplateSnippetSerializer,
     BuildBaseImageSerializer,
     BuildNodeSerializer,
     BuildRegionSerializer,
@@ -41,6 +44,7 @@ from .serializers import (
     JenkinsInstanceSerializer,
     JenkinsJobTemplateSerializer,
     JenkinsPodTemplateSerializer,
+    PipelineAtomicNodeSerializer,
     PipelineSerializer,
     PipelineTemplateSerializer,
 )
@@ -50,6 +54,7 @@ from .services import (
     build_template_context,
     find_instance_by_value,
     render_app_template,
+    render_kube_manifest,
     resolve_resource_model,
 )
 
@@ -98,7 +103,8 @@ class GraphValidateMixin:
 
 
 class PipelineViewSet(GraphValidateMixin, viewsets.ModelViewSet):
-    queryset = Pipeline.objects.all()
+    queryset = Pipeline.objects.select_related(
+        "jenkins_instance", "created_by")
     serializer_class = PipelineSerializer
     pagination_class = None
 
@@ -140,6 +146,23 @@ class PipelineViewSet(GraphValidateMixin, viewsets.ModelViewSet):
                   status.HTTP_201_CREATED)
 
 
+class PipelineAtomicNodeViewSet(viewsets.ModelViewSet):
+    """原子节点类型维护：列表所有人可读，写操作限管理员。"""
+    queryset = PipelineAtomicNode.objects.select_related("created_by")
+    serializer_class = PipelineAtomicNodeSerializer
+    pagination_class = None
+    search_fields = ["code", "name"]
+    filterset_fields = ["is_active"]
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+
 class PipelineTemplateViewSet(GraphValidateMixin, viewsets.ModelViewSet):
     queryset = PipelineTemplate.objects.all()
     serializer_class = PipelineTemplateSerializer
@@ -178,7 +201,7 @@ class AppTemplateViewSet(viewsets.ModelViewSet):
     filterset_fields = ["dev_language", "is_builtin"]
 
     def get_permissions(self):
-        if self.action in ("list", "retrieve"):
+        if self.action in ("list", "retrieve", "kube_resource_defaults"):
             return super().get_permissions()
         return [IsAdminUser()]
 
@@ -190,9 +213,25 @@ class AppTemplateViewSet(viewsets.ModelViewSet):
             return fail("内置模板不允许删除", status.HTTP_403_FORBIDDEN)
         return super().destroy(request, *args, **kwargs)
 
+    @action(detail=False, methods=["get"], url_path="kube-resource-defaults")
+    def kube_resource_defaults(self, request):
+        """6 种资源的有效默认模板 {kind: 模板文本}，供前端查看、复制修改。
+
+        平台级自定义（AppResourceTemplate）优先于内置默认模板。
+        """
+        from .default_manifests import DEFAULT_MANIFESTS, RESOURCE_KIND_ORDER
+        overrides = dict(
+            AppResourceTemplate.objects.values_list("kind", "template"))
+        return ok({kind: overrides.get(kind) or DEFAULT_MANIFESTS[kind]
+                   for kind in RESOURCE_KIND_ORDER})
+
     @action(detail=True, methods=["post"], url_path="preview")
     def preview(self, request, pk=None):
-        """渲染调试：{release_type, params?, context?} → 渲染后的配置。"""
+        """渲染调试：{release_type, params?, context?} → 渲染后的配置。
+
+        server 型直接返回渲染后的配置 dict；kube 型返回
+        {config: {…标量…}, manifest_yaml, documents}。
+        """
         tpl = self.get_object()
         release_type = request.data.get("release_type") or "server"
         if release_type not in ("server", "kube"):
@@ -203,19 +242,28 @@ class AppTemplateViewSet(viewsets.ModelViewSet):
             return fail("params / context 应为对象 {NAME: value}")
         ctx = {**template_param_defaults(tpl), **extra, **params}
         try:
-            return ok(render_app_template(tpl, release_type, ctx))
+            rendered = render_app_template(tpl, release_type, ctx)
+            if release_type == "kube":
+                result = render_kube_manifest(
+                    tpl.kube_config or {}, rendered, ctx)
+                return ok({
+                    "config": rendered,
+                    "manifest_yaml": result["manifest_yaml"],
+                    "documents": result["documents"],
+                })
+            return ok(rendered)
         except TemplateRenderError as e:
             return fail(f"模板渲染失败: {e}")
 
 
-class AppTemplateSnippetViewSet(viewsets.ModelViewSet):
-    """模板片段：应用模板中用 {% include "name" %} 引用的可复用 Jinja 片段。"""
+class AppContainerTemplateViewSet(viewsets.ModelViewSet):
+    """容器模板：附加容器（init/sidecar）的可复用容器 spec 库。"""
 
-    queryset = AppTemplateSnippet.objects.select_related("created_by")
-    serializer_class = AppTemplateSnippetSerializer
+    queryset = AppContainerTemplate.objects.select_related("created_by")
+    serializer_class = AppContainerTemplateSerializer
     pagination_class = None
     search_fields = ["name", "description"]
-    filterset_fields = ["is_builtin"]
+    filterset_fields = ["category", "is_builtin"]
 
     def get_permissions(self):
         if self.action in ("list", "retrieve"):
@@ -227,12 +275,80 @@ class AppTemplateSnippetViewSet(viewsets.ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         if self.get_object().is_builtin:
-            return fail("内置片段不允许删除", status.HTTP_403_FORBIDDEN)
+            return fail("内置容器模板不允许删除", status.HTTP_403_FORBIDDEN)
         return super().destroy(request, *args, **kwargs)
 
 
+class AppResourceTemplateViewSet(viewsets.ModelViewSet):
+    """资源模板：6 种 K8s 资源的平台级默认模板维护（按 kind 寻址）。
+
+    list 返回全部 6 种资源的有效模板：有平台级自定义（is_custom）用
+    自定义内容，否则为内置默认模板；PUT/PATCH /{kind}/ 保存自定义；
+    DELETE /{kind}/ 恢复内置默认。渲染优先级：应用模板自定义 >
+    平台级模板 > 内置默认模板。
+    """
+
+    queryset = AppResourceTemplate.objects.select_related("updated_by")
+    serializer_class = AppResourceTemplateSerializer
+    pagination_class = None
+    lookup_field = "kind"
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    def list(self, request, *args, **kwargs):
+        from .default_manifests import DEFAULT_MANIFESTS, RESOURCE_KIND_ORDER
+        labels = dict(AppResourceTemplate.KIND_CHOICES)
+        objs = {o.kind: o for o in self.get_queryset()}
+        data = []
+        for kind in RESOURCE_KIND_ORDER:
+            obj = objs.get(kind)
+            item = (AppResourceTemplateSerializer(obj).data if obj else {
+                "id": None, "kind": kind, "kind_label": labels[kind],
+                "updated_by": None, "updated_by_name": None,
+                "created_at": None, "updated_at": None,
+            })
+            item["template"] = obj.template if obj else DEFAULT_MANIFESTS[kind]
+            item["is_custom"] = obj is not None
+            data.append(item)
+        return Response(data)
+
+    def update(self, request, *args, **kwargs):
+        return self._save_override(request)
+
+    def partial_update(self, request, *args, **kwargs):
+        return self._save_override(request)
+
+    def _save_override(self, request):
+        """按 kind 创建或更新平台级自定义模板。"""
+        from .default_manifests import RESOURCE_KIND_ORDER
+        kind = self.kwargs[self.lookup_field]
+        if kind not in RESOURCE_KIND_ORDER:
+            return fail(f"未知资源类型: {kind}", status.HTTP_404_NOT_FOUND)
+        serializer = AppResourceTemplateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        obj, _ = AppResourceTemplate.objects.update_or_create(
+            kind=kind,
+            defaults={
+                "template": serializer.validated_data["template"],
+                "updated_by": request.user,
+            },
+        )
+        data = AppResourceTemplateSerializer(obj).data
+        data["is_custom"] = True
+        return ok(data)
+
+    def destroy(self, request, *args, **kwargs):
+        """删除平台级自定义，恢复内置默认模板（幂等）。"""
+        self.get_queryset().filter(kind=kwargs[self.lookup_field]).delete()
+        return ok(None)
+
+
 class AppConfigViewSet(viewsets.ModelViewSet):
-    queryset = AppConfig.objects.select_related("template", "created_by")
+    queryset = AppConfig.objects.select_related(
+        "pipeline", "pipeline__jenkins_instance", "created_by")
     serializer_class = AppConfigSerializer
     search_fields = ["name", "project", "system", "git_url"]
     filterset_fields = ["release_type", "dev_language", "dev_stage",
@@ -244,7 +360,31 @@ class AppConfigViewSet(viewsets.ModelViewSet):
         return [IsAdminUser()]
 
     def perform_create(self, serializer):
-        serializer.save(created_by=self.request.user)
+        from .services import sync_app_jenkins_job
+
+        app = serializer.save(created_by=self.request.user)
+        sync_app_jenkins_job(app)
+
+    def perform_update(self, serializer):
+        from .services import sync_app_jenkins_job
+
+        old_name = self.get_object().name
+        app = serializer.save()
+        sync_app_jenkins_job(app, old_name=old_name)
+
+    @action(detail=True, methods=["post"], url_path="sync-jenkins")
+    def sync_jenkins(self, request, pk=None):
+        """手动重新同步 Jenkins Job（同步失败时重试用）。"""
+        from .services import sync_app_jenkins_job
+
+        app = self.get_object()
+        succeeded, message = sync_app_jenkins_job(app)
+        data = self.get_serializer(app).data
+        if not app.pipeline_id or not app.pipeline.jenkins_instance_id:
+            return fail("关联流水线未选择 Jenkins 接入平台，未同步", data=data)
+        if not succeeded:
+            return fail(f"同步失败：{message}", data=data)
+        return ok(data, message)
 
     @action(detail=True, methods=["get"], url_path="detail-config")
     def detail_config(self, request, pk=None):
@@ -262,37 +402,67 @@ class AppConfigViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="apply-template")
     def apply_template(self, request, pk=None):
-        """按绑定的应用模板渲染并写入指定 (origin, env) 的部署配置。
+        """从模板创建/重新渲染指定 (origin, env) 的部署配置。
 
-        入参 {origin, env, params?}；params 非空则合并存入 app.template_params。
-        只写入渲染结果中出现的键，deploy_targets 不覆盖。
+        入参 {template_id, origin, env, params?, preview?, overwrite?}：
+        模板需与应用开发语言一致，且适用区域/环境（空=不限）匹配；
+        preview=true 只返回渲染结果不落库（kube 含 manifest_docs/
+        documents，server 为 config）。该区域环境已有发布配置时报错，
+        除非 overwrite=true（按模板重新渲染，deploy_targets 保留）。
         """
         app = self.get_object()
-        if not app.template:
-            return fail("未绑定应用模板")
+        tpl = AppTemplate.objects.filter(
+            pk=request.data.get("template_id")).first()
+        if tpl is None:
+            return fail("应用模板不存在或未选择")
+        if tpl.dev_language != app.dev_language:
+            return fail(f"模板「{tpl.name}」适用语言为 {tpl.dev_language}，"
+                        f"与开发语言不一致")
         origin = (request.data.get("origin") or "").strip()
         env = (request.data.get("env") or "").strip()
         if not origin or not env:
             return fail("origin 与 env 必填")
-        params = request.data.get("params")
-        if params is not None:
-            if not isinstance(params, dict):
-                return fail("params 应为对象 {NAME: value}")
-            app.template_params = {**(app.template_params or {}), **params}
-            app.save(update_fields=["template_params", "updated_at"])
-        merged = {**template_param_defaults(app.template),
-                  **(app.template_params or {})}
+        if tpl.origin and origin != tpl.origin:
+            return fail(f"模板「{tpl.name}」不适用于区域 {origin}")
+        if tpl.env and env != tpl.env:
+            return fail(f"模板「{tpl.name}」不适用于环境 {env}")
+        params = request.data.get("params") or {}
+        if not isinstance(params, dict):
+            return fail("params 应为对象 {NAME: value}")
+        merged = {**template_param_defaults(tpl), **params}
         ctx = build_template_context(app, origin, env, merged)
         try:
-            rendered = render_app_template(app.template, app.release_type, ctx)
+            rendered = render_app_template(tpl, app.release_type, ctx)
+            manifest = None
+            if app.release_type == "kube":
+                env_vars = {
+                    v.env_key: v.env_value
+                    for v in AppEnvVar.objects.filter(
+                        app=app, origin=origin, env=env, var_type="text")
+                }
+                manifest = render_kube_manifest(
+                    tpl.kube_config or {}, rendered, ctx, env_vars)
         except TemplateRenderError as e:
             return fail(f"模板渲染失败: {e}")
-        config, _ = AppDeployConfig.objects.get_or_create(
-            app=app, origin=origin, env=env)
+        if request.data.get("preview"):
+            data = {"config": rendered}
+            if manifest is not None:
+                data["manifest_docs"] = manifest["docs"]
+                data["documents"] = manifest["documents"]
+            return ok(data)
+        config = AppDeployConfig.objects.filter(
+            app=app, origin=origin, env=env).first()
+        if config is not None and not request.data.get("overwrite"):
+            return fail(f"区域 {origin} 环境 {env} 已存在发布配置，"
+                        f"不能覆盖；如需按模板重建，请先删除原配置")
+        if config is None:
+            config = AppDeployConfig(app=app, origin=origin, env=env)
         for key, value in rendered.items():
             if key == "deploy_targets" or not hasattr(config, key):
                 continue
             setattr(config, key, value)
+        if manifest is not None:
+            config.manifest_docs = manifest["docs"]
         config.save()
         return ok(AppDeployConfigSerializer(config).data, "已按模板渲染")
 

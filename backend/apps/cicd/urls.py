@@ -3,9 +3,10 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
     AppConfigViewSet,
+    AppContainerTemplateViewSet,
     AppDeployConfigViewSet,
     AppEnvVarViewSet,
-    AppTemplateSnippetViewSet,
+    AppResourceTemplateViewSet,
     AppTemplateViewSet,
     BuildBaseImageViewSet,
     BuildNodeViewSet,
@@ -18,16 +19,21 @@ from .views import (
     JenkinsInstanceViewSet,
     JenkinsJobTemplateViewSet,
     JenkinsPodTemplateViewSet,
+    PipelineAtomicNodeViewSet,
     PipelineTemplateViewSet,
     PipelineViewSet,
 )
 
 router = DefaultRouter()
 router.register("pipelines", PipelineViewSet, basename="pipeline")
+router.register("atomic-nodes", PipelineAtomicNodeViewSet,
+                basename="pipeline-atomic-node")
 router.register("templates", PipelineTemplateViewSet, basename="pipeline-template")
 router.register("app-templates", AppTemplateViewSet, basename="app-template")
-router.register("app-template-snippets", AppTemplateSnippetViewSet,
-                basename="app-template-snippet")
+router.register("container-templates", AppContainerTemplateViewSet,
+                basename="container-template")
+router.register("resource-templates", AppResourceTemplateViewSet,
+                basename="resource-template")
 router.register("app-configs", AppConfigViewSet, basename="app-config")
 router.register("deploy-configs", AppDeployConfigViewSet,
                 basename="app-deploy-config")

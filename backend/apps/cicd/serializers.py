@@ -2,10 +2,11 @@ from rest_framework import serializers
 
 from .models import (
     AppConfig,
+    AppContainerTemplate,
     AppDeployConfig,
     AppEnvVar,
+    AppResourceTemplate,
     AppTemplate,
-    AppTemplateSnippet,
     BuildBaseImage,
     BuildNode,
     BuildRegion,
@@ -18,11 +19,18 @@ from .models import (
     JenkinsJobTemplate,
     JenkinsPodTemplate,
     Pipeline,
+    PipelineAtomicNode,
     PipelineTemplate,
 )
 
 
 class PipelineSerializer(serializers.ModelSerializer):
+    jenkins_instance_name = serializers.CharField(
+        source="jenkins_instance.name", read_only=True, default=None
+    )
+    job_template_name = serializers.CharField(
+        source="job_template.name", read_only=True, default=None
+    )
     created_by_name = serializers.CharField(
         source="created_by.username", read_only=True, default=None
     )
@@ -30,7 +38,9 @@ class PipelineSerializer(serializers.ModelSerializer):
     class Meta:
         model = Pipeline
         fields = [
-            "id", "name", "description", "graph", "variables", "is_active",
+            "id", "name", "description", "jenkins_instance",
+            "jenkins_instance_name", "job_template", "job_template_name",
+            "graph", "variables", "is_active",
             "created_by", "created_by_name", "created_at", "updated_at",
         ]
         read_only_fields = ["created_by"]
@@ -42,6 +52,37 @@ class PipelineSerializer(serializers.ModelSerializer):
         if errors:
             raise serializers.ValidationError(errors)
         return value
+
+    def validate(self, attrs):
+        instance = attrs.get(
+            "jenkins_instance",
+            self.instance.jenkins_instance if self.instance else None)
+        job_template = attrs.get(
+            "job_template",
+            self.instance.job_template if self.instance else None)
+        if job_template is not None:
+            if instance is None:
+                raise serializers.ValidationError(
+                    {"job_template": "请先选择接入平台，再关联 Job 模板"})
+            if job_template.instance_id != instance.id:
+                raise serializers.ValidationError(
+                    {"job_template": "Job 模板不属于所选接入平台"})
+        return attrs
+
+
+class PipelineAtomicNodeSerializer(serializers.ModelSerializer):
+    created_by_name = serializers.CharField(
+        source="created_by.username", read_only=True, default=None
+    )
+
+    class Meta:
+        model = PipelineAtomicNode
+        fields = [
+            "id", "code", "name", "icon", "color", "description", "sort",
+            "is_active", "created_by", "created_by_name",
+            "created_at", "updated_at",
+        ]
+        read_only_fields = ["created_by"]
 
 
 class PipelineTemplateSerializer(serializers.ModelSerializer):
@@ -62,8 +103,8 @@ class AppTemplateSerializer(serializers.ModelSerializer):
     class Meta:
         model = AppTemplate
         fields = [
-            "id", "name", "dev_language", "description", "variables",
-            "server_config", "kube_config", "is_builtin",
+            "id", "name", "dev_language", "description", "origin", "env",
+            "variables", "server_config", "kube_config", "is_builtin",
             "created_by", "created_by_name", "created_at", "updated_at",
         ]
         read_only_fields = ["is_builtin", "created_by"]
@@ -87,16 +128,17 @@ class AppTemplateSerializer(serializers.ModelSerializer):
         return value
 
 
-class AppTemplateSnippetSerializer(serializers.ModelSerializer):
+class AppContainerTemplateSerializer(serializers.ModelSerializer):
     created_by_name = serializers.CharField(
         source="created_by.username", read_only=True, default=None
     )
 
     class Meta:
-        model = AppTemplateSnippet
+        model = AppContainerTemplate
         fields = [
-            "id", "name", "description", "body", "is_builtin",
-            "created_by", "created_by_name", "created_at", "updated_at",
+            "id", "name", "category", "description", "template",
+            "is_builtin", "created_by", "created_by_name",
+            "created_at", "updated_at",
         ]
         read_only_fields = ["is_builtin", "created_by"]
 
@@ -105,10 +147,10 @@ class AppTemplateSnippetSerializer(serializers.ModelSerializer):
 
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", value or ""):
             raise serializers.ValidationError(
-                "片段名称须为字母/下划线开头，可含数字、中划线")
+                "模板名称须为字母/下划线开头，可含数字、中划线")
         return value
 
-    def validate_body(self, value):
+    def validate_template(self, value):
         from .services import validate_jinja_source
 
         error = validate_jinja_source(value)
@@ -117,9 +159,38 @@ class AppTemplateSnippetSerializer(serializers.ModelSerializer):
         return value
 
 
+class AppResourceTemplateSerializer(serializers.ModelSerializer):
+    kind_label = serializers.CharField(
+        source="get_kind_display", read_only=True)
+    updated_by_name = serializers.CharField(
+        source="updated_by.username", read_only=True, default=None
+    )
+
+    class Meta:
+        model = AppResourceTemplate
+        fields = [
+            "id", "kind", "kind_label", "template",
+            "updated_by", "updated_by_name", "created_at", "updated_at",
+        ]
+        read_only_fields = ["kind", "updated_by"]
+
+    def validate_template(self, value):
+        from .services import validate_jinja_source
+
+        if not (value or "").strip():
+            raise serializers.ValidationError("资源模板内容不能为空")
+        error = validate_jinja_source(value)
+        if error:
+            raise serializers.ValidationError(error)
+        return value
+
+
 class AppConfigSerializer(serializers.ModelSerializer):
-    template_name = serializers.CharField(
-        source="template.name", read_only=True, default=None
+    pipeline_name = serializers.CharField(
+        source="pipeline.name", read_only=True, default=None
+    )
+    sync_status_label = serializers.CharField(
+        source="get_sync_status_display", read_only=True
     )
     created_by_name = serializers.CharField(
         source="created_by.username", read_only=True, default=None
@@ -130,11 +201,13 @@ class AppConfigSerializer(serializers.ModelSerializer):
         fields = [
             "id", "name", "project", "system", "git_url", "release_type",
             "dev_language", "dev_stage", "gray_type", "is_offline",
-            "build_region", "build_version", "template", "template_name",
-            "template_params", "description", "created_by", "created_by_name",
+            "build_region", "build_version", "pipeline", "pipeline_name",
+            "sync_status", "sync_status_label", "sync_message", "synced_at",
+            "description", "created_by", "created_by_name",
             "created_at", "updated_at",
         ]
-        read_only_fields = ["created_by"]
+        read_only_fields = ["created_by", "sync_status", "sync_message",
+                            "synced_at"]
 
     def validate_git_url(self, value):
         if not value.startswith(("http://", "https://")) \
@@ -142,16 +215,6 @@ class AppConfigSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 "Git 仓库地址应以 http(s):// 开头并以 .git 结尾")
         return value
-
-    def validate(self, attrs):
-        template = attrs.get("template", getattr(self.instance, "template", None))
-        dev_language = attrs.get(
-            "dev_language", getattr(self.instance, "dev_language", None))
-        if template and dev_language and template.dev_language != dev_language:
-            raise serializers.ValidationError(
-                {"template": f"模板「{template.name}」适用语言为 "
-                             f"{template.dev_language}，与开发语言不一致"})
-        return attrs
 
 
 class AppDeployConfigSerializer(serializers.ModelSerializer):
@@ -165,7 +228,7 @@ class AppDeployConfigSerializer(serializers.ModelSerializer):
             "manage_config", "image_registry",
             "base_image",
             "kube_cluster", "replicas",
-            "ports", "container", "deployment", "service_yaml", "ingress",
+            "ports", "manifest_docs",
             "dockerfile", "created_at", "updated_at",
         ]
 

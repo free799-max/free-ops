@@ -9,10 +9,11 @@
 应用模板（AppTemplate）的配置值在 ${VAR} 占位符之上还支持 Jinja 模板
 语法（借鉴 Helm 的模板组合思想）：
   {{ VAR }} / {% if %} / {% for %}   条件、循环等模板逻辑
-  {% include "片段" %} /             引用模板片段（AppTemplateSnippet），对应
-  {{ include("片段") | indent(2, true) }}  Helm 的 _helpers.tpl 复用与 indent
-  <key>_enabled: false               container/deployment/service_yaml/
-                                     ingress 的条件生成开关
+  {{ value | to_yaml / nindent(8) / quote }}  Helm 风格的 YAML 辅助过滤器
+  {{ container("名称") }}            引用容器模板（AppContainerTemplate）
+kube_config 另含 resources（6 种 K8s 资源的 {enabled, template} 开关组合，
+模板留空用内置默认模板）与 containers（附加容器模板名列表），由
+render_kube_manifest 渲染成 multi-doc YAML 资源清单。
 渲染顺序：先 Jinja（决定结构），再 ${VAR}（填值，整体引用时保留类型）。
 """
 
@@ -53,6 +54,15 @@ def validate_variables(variables):
             errors.append(f"参数 {name} 类型非法: {vtype}")
         if vtype == "cmdb" and not var.get("model_code"):
             errors.append(f"参数 {name} 为 cmdb 类型，缺少 model_code")
+        resource_key = var.get("resource_key")
+        if resource_key:
+            from .models import CmdbResourceMapping
+
+            valid_keys = {k for k, _ in CmdbResourceMapping.KEY_CHOICES}
+            if resource_key not in valid_keys:
+                errors.append(
+                    f"参数 {name} 的数据源非法: {resource_key}（须为已注册的资源类型）"
+                )
     return errors
 
 
@@ -134,53 +144,89 @@ def render_script(script, context):
 # ---------------- 应用模板渲染 ----------------
 
 class TemplateRenderError(Exception):
-    """应用模板渲染失败（Jinja 语法错误、片段缺失、结果非合法 YAML 等）。"""
+    """应用模板渲染失败（Jinja 语法错误、结果非合法 YAML 等）。"""
 
 
 # 值为 JSON 对象的配置键：允许写成 Jinja/YAML 模板文本，渲染后解析回对象
+# （旧版 kube_config 的 4 个资源键，数据已迁移到 resources 结构，此处仅为
+# 兼容遗留模板保留）
 OBJECT_CONFIG_KEYS = ("container", "deployment", "service_yaml", "ingress")
 # <key>_enabled 为假值时对应资源不生成（结构化配置的条件生成开关）
 ENABLED_SUFFIX = "_enabled"
+# render_app_template 跳过的键：由 render_kube_manifest 单独处理
+MANIFEST_KEYS = ("resources", "containers")
 
 _JINJA_MARK_RE = re.compile(r"\{\{|\{%|\{#")
 
 
-def _snippet_sources():
-    """全部模板片段 {name: body}，作为 Jinja include 的加载源。"""
-    from .models import AppTemplateSnippet
+def _to_yaml(value):
+    """Jinja filter：对象 → YAML 文本（对应 Helm 的 toYaml）。"""
+    return yaml.safe_dump(
+        value, allow_unicode=True, default_flow_style=False,
+        sort_keys=False).rstrip("\n")
 
-    return {s.name: s.body for s in AppTemplateSnippet.objects.all() if s.name}
+
+def _nindent(value, width=4):
+    """Jinja filter：换行 + 缩进 width 格（对应 Helm 的 nindent）。"""
+    pad = " " * width
+    return "\n" + "\n".join(
+        pad + line if line.strip() else line
+        for line in str(value).splitlines())
+
+
+def _quote(value):
+    """Jinja filter：加双引号的标量（对应 Helm 的 quote）。"""
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _render_container_template(name, context):
+    """按名渲染容器模板，返回 YAML 文本；不存在抛 TemplateRenderError。"""
+    from .models import AppContainerTemplate
+
+    tpl = AppContainerTemplate.objects.filter(name=name).first()
+    if tpl is None:
+        raise TemplateRenderError(f"容器模板不存在: {name}")
+    return render_jinja(tpl.template, context)
 
 
 def _build_jinja_env():
-    from jinja2 import DictLoader, Environment, pass_context
+    from jinja2 import Environment, pass_context
 
     env = Environment(
-        loader=DictLoader(_snippet_sources()),
         trim_blocks=True,
         lstrip_blocks=True,
         keep_trailing_newline=True,
     )
 
     @pass_context
-    def include_snippet(ctx, name):
-        """表达式方式引用片段，可配合 indent 过滤器控制缩进：
+    def render_container(ctx, name):
+        """表达式方式引用容器模板（共享当前上下文）：
 
-        {{ include("app_labels") | indent(2, true) }}
+        {{ container("filebeat-sidecar") | nindent(8) }}
         """
-        return env.get_template(name).render(ctx.get_all())
+        return _render_container_template(name, ctx.get_all())
 
-    env.globals["include"] = include_snippet
+    env.globals["container"] = render_container
+    env.filters["to_yaml"] = _to_yaml
+    env.filters["nindent"] = _nindent
+    env.filters["quote"] = _quote
     return env
+
+
+# 已移除的模板片段语法：{% include "x" %} / {{ include("x") }}
+_INCLUDE_RE = re.compile(r"\{%[-+]?\s*include\s|\binclude\(")
+_INCLUDE_REMOVED_MSG = "模板片段（include）功能已移除，请把内容直接写进模板"
 
 
 def validate_jinja_source(text):
     """校验 Jinja 模板文本的语法，返回错误信息（None 为合法）。
 
-    只做编译校验：运行期的片段缺失/循环引用在渲染时才能发现。
+    只做编译校验：运行期的容器模板缺失等问题在渲染时才能发现。
     """
     if not text or not _JINJA_MARK_RE.search(text):
         return None
+    if _INCLUDE_RE.search(text):
+        return _INCLUDE_REMOVED_MSG
     from jinja2 import TemplateSyntaxError
 
     try:
@@ -193,26 +239,21 @@ def validate_jinja_source(text):
 def render_jinja(text, context):
     """渲染文本中的 Jinja 语法；不含 Jinja 标记时原样返回。
 
-    引用模板片段（对应 Helm _helpers.tpl 的复用思想）有两种方式：
-    {% include "片段名" %} 语句式（片段内容按原样插入，需自行对齐缩进）；
-    {{ include("片段名") | indent(2, true) }} 表达式（可用 indent 过滤器
-    把片段嵌入任意缩进层级，类似 Helm 的 indent）。
-    语法错误、片段缺失、循环引用等抛 TemplateRenderError。
+    支持 {% if %}/{% for %} 等语句、to_yaml/nindent/quote 过滤器与
+    {{ container("名称") }} 引用附加容器模板。
+    语法错误、容器模板缺失等抛 TemplateRenderError。
     """
     if not text or not _JINJA_MARK_RE.search(text):
         return text
-    from jinja2 import TemplateError, TemplateNotFound, TemplateSyntaxError
+    if _INCLUDE_RE.search(text):
+        raise TemplateRenderError(_INCLUDE_REMOVED_MSG)
+    from jinja2 import TemplateError, TemplateSyntaxError
 
     try:
         return _build_jinja_env().from_string(text).render(context)
-    except TemplateNotFound as e:
-        raise TemplateRenderError(
-            f"引用的模板片段不存在: {e.name or e}") from e
     except TemplateSyntaxError as e:
         raise TemplateRenderError(
             f"Jinja 语法错误（第 {e.lineno} 行）: {e.message}") from e
-    except RecursionError as e:
-        raise TemplateRenderError("模板片段存在循环引用") from e
     except TemplateError as e:
         raise TemplateRenderError(f"Jinja 渲染失败: {e}") from e
 
@@ -220,7 +261,7 @@ def render_jinja(text, context):
 def render_config_value(value, context):
     """对配置值递归渲染（dict/list/str），其余类型原样返回。
 
-    字符串先经 Jinja 渲染（{% if %}/{% for %}/include 片段等决定结构），
+    字符串先经 Jinja 渲染（{% if %}/{% for %} 等决定结构），
     再替换 ${VAR} 占位符；字符串整体恰为单个占位符时直接取上下文原值，
     保留 int/bool 等原始类型（如 ports: ["${APP_PORT}"] 渲染为 [8080]
     而非 ["8080"]）。{{ VAR }} 产出的始终是文本，需保留类型时用 ${VAR}。
@@ -276,6 +317,14 @@ def _parse_object_text(key, text):
 
 def build_template_context(app, origin=None, env=None, params=None):
     """组装应用模板渲染上下文：内置变量 + 用户参数（参数优先）。"""
+    from .models import BuildRegion
+
+    region_code = ""
+    if app.build_region:
+        region = BuildRegion.objects.filter(
+            name=app.build_region).first() or BuildRegion.objects.filter(
+            code=app.build_region).first()
+        region_code = region.code if region else app.build_region
     ctx = {
         "PROJECT": app.project,
         "SYSTEM": app.system,
@@ -286,7 +335,9 @@ def build_template_context(app, origin=None, env=None, params=None):
         "DEV_STAGE": app.dev_stage,
         "GRAY_TYPE": app.gray_type,
         "BUILD_REGION": app.build_region,
+        "REGION_CODE": region_code,
         "BUILD_VERSION": app.build_version,
+        "RUNTIME_CODE": app.build_version,
         "ORIGIN": origin or "",
         "ENV": env or "",
     }
@@ -294,14 +345,68 @@ def build_template_context(app, origin=None, env=None, params=None):
     return ctx
 
 
+def sync_app_jenkins_job(app, old_name=None):
+    """创建/编辑应用配置后同步 Jenkins Job（Job 名 = 配置名称）。
+
+    Job 内容一律由关联流水线上配置的 Job 模板渲染（不使用内置兜底
+    模板）：流水线未关联 Job 模板或模板未启用时同步失败并提示。
+    配置名称中的 / 映射为 Jenkins 目录层级，缺失的目录自动创建。
+    接入平台（关联流水线的 Jenkins 实例）为空时重置同步状态并跳过；
+    配置名称变更时删除 Jenkins 上的旧 Job。同步失败不抛异常，
+    结果落库到 sync_status/sync_message/synced_at。
+    返回 (是否同步成功, 同步信息)。
+    """
+    from django.utils import timezone
+
+    from .jenkins import JenkinsClient, JenkinsError, render_job_xml
+
+    def save_sync(status, message, synced_at):
+        app.sync_status = status
+        app.sync_message = message
+        app.synced_at = synced_at
+        app.save(update_fields=["sync_status", "sync_message", "synced_at",
+                                "updated_at"])
+
+    pipeline = app.pipeline if app.pipeline_id else None
+    instance = pipeline.jenkins_instance if pipeline else None
+    if instance is None:
+        save_sync("never", "", None)
+        return False, ""
+
+    template = pipeline.job_template if pipeline.job_template_id else None
+    if template is None:
+        message = f"流水线「{pipeline.name}」未关联 Job 模板，请先在流水线中配置"
+        save_sync("failed", message, timezone.now())
+        return False, message
+    if not template.is_active:
+        message = f"Job 模板「{template.name}」未启用"
+        save_sync("failed", message, timezone.now())
+        return False, message
+
+    try:
+        client = JenkinsClient(instance)
+        values = build_template_context(app)
+        # 模板变量名不区分大小写：同时提供小写别名（如 git_url 与 GIT_URL）
+        values.update({k.lower(): v for k, v in list(values.items())})
+        xml = render_job_xml(template, values)
+        message = client.create_or_update_job(app.name, xml)
+        if old_name and old_name != app.name:
+            client.delete_job(old_name)
+    except JenkinsError as e:
+        save_sync("failed", str(e), timezone.now())
+        return False, str(e)
+    save_sync("success", message, timezone.now())
+    return True, message
+
+
 def render_app_template(template, release_type, context):
     """渲染应用模板中指定部署类型的配置，返回渲染后的 dict。
 
-    对象类键（container/deployment/service_yaml/ingress）除结构化 JSON
-    外还支持写成 Jinja/YAML 模板文本（配合 {% if %} 与模板片段实现
-    Helm 式组合），渲染后解析回对象；对应 <key>_enabled 渲染为假值或
-    渲染结果为空文本时该键渲染为空对象 {}，表示不生成该资源（应用
-    模板时会清掉部署配置中的已有值）。
+    旧版对象类键（container/deployment/service_yaml/ingress）除结构化
+    JSON 外还支持写成 Jinja/YAML 模板文本，渲染后解析回对象；对应
+    <key>_enabled 渲染为假值或渲染结果为空文本时该键渲染为空对象 {}。
+    kube_config 的 resources/containers 两个键不在此处理（跳过），
+    由 render_kube_manifest 渲染成资源清单。
     渲染失败抛 TemplateRenderError。
     """
     config = template.server_config if release_type == "server" \
@@ -309,7 +414,7 @@ def render_app_template(template, release_type, context):
     config = config or {}
     rendered = {}
     for key, value in config.items():
-        if key.endswith(ENABLED_SUFFIX):
+        if key.endswith(ENABLED_SUFFIX) or key in MANIFEST_KEYS:
             continue
         if key in OBJECT_CONFIG_KEYS:
             if not _is_resource_enabled(config, key, context):
@@ -324,6 +429,206 @@ def render_app_template(template, release_type, context):
             result = render_config_value(value, context)
         rendered[key] = result
     return rendered
+
+
+def _flag_enabled(value, context):
+    """resources.<kind>.enabled 的开关判定：支持布尔/数字/字符串假值，
+    也可用 ${VAR} / {{ VAR }} 引用参数。"""
+    value = render_config_value(value, context)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "false", "0", "no", "off")
+    return bool(value)
+
+
+def _render_extra_containers(kube_config, context):
+    """渲染 containers 列表引用的附加容器模板。
+
+    返回 (init_containers, sidecars)：容器 spec dict 列表。
+    """
+    from .models import AppContainerTemplate
+
+    init_containers, sidecars = [], []
+    for name in kube_config.get("containers") or []:
+        tpl = AppContainerTemplate.objects.filter(name=name).first()
+        if tpl is None:
+            raise TemplateRenderError(f"容器模板不存在: {name}")
+        text = render_jinja(tpl.template, context)
+        if not (text or "").strip():
+            continue
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            raise TemplateRenderError(
+                f"容器模板 {name} 渲染结果不是合法 YAML: {e}") from e
+        items = data if isinstance(data, list) else [data]
+        if not all(isinstance(item, dict) for item in items):
+            raise TemplateRenderError(
+                f"容器模板 {name} 渲染结果应为容器 spec 列表项")
+        if tpl.category == "init":
+            init_containers.extend(items)
+        else:
+            sidecars.extend(items)
+    return init_containers, sidecars
+
+
+def _associate_extra_volumes(doc, extra_names):
+    """附加容器（init/sidecar）与业务容器的卷关联。
+
+    附加容器 volumeMounts 引用而 Pod 未定义的卷（典型：日志收集
+    sidecar 挂载 app-logs 卷读业务日志），自动补 emptyDir 卷定义，
+    并以相同路径挂载进业务容器，二者由此共享数据；挂载路径跟随
+    sidecar 渲染后的 mountPath，可在容器模板里参数化（如内置
+    filebeat 的 {{ APP_LOG_PATH }}）。Pod 已定义的同名卷
+    （configmap/pvc 等）视为模板作者自行管理，不重复创建、
+    不自动关联。业务容器取第一个非附加容器。
+    """
+    pod_spec = doc.get("spec", {}).get("template", {}).get("spec")
+    if not isinstance(pod_spec, dict):
+        return
+    containers = pod_spec.get("containers")
+    if not isinstance(containers, list) or not containers:
+        return
+    main = next(
+        (c for c in containers
+         if isinstance(c, dict) and c.get("name") not in extra_names),
+        None)
+    if main is None:
+        return
+    defined = {v.get("name") for v in pod_spec.get("volumes") or []
+               if isinstance(v, dict)}
+    mounted = {m.get("name") for m in main.get("volumeMounts") or []
+               if isinstance(m, dict)}
+    extras = [c for c in (pod_spec.get("initContainers") or []) + containers
+              if isinstance(c, dict) and c.get("name") in extra_names]
+    new_volumes, new_mounts = [], []
+    for c in extras:
+        for m in c.get("volumeMounts") or []:
+            if not isinstance(m, dict):
+                continue
+            name = m.get("name")
+            if not name or name in defined:
+                continue
+            defined.add(name)
+            new_volumes.append({"name": name, "emptyDir": {}})
+            path = m.get("mountPath")
+            if path and name not in mounted:
+                mounted.add(name)
+                new_mounts.append({"name": name, "mountPath": path})
+    if new_volumes:
+        pod_spec["volumes"] = list(
+            pod_spec.get("volumes") or []) + new_volumes
+    if new_mounts:
+        main["volumeMounts"] = list(
+            main.get("volumeMounts") or []) + new_mounts
+
+
+def _validate_manifest_doc(kind, doc):
+    """校验单个资源 doc：应为含 apiVersion/kind/metadata.name 的对象。"""
+    if not isinstance(doc, dict):
+        raise TemplateRenderError(
+            f"{kind} 渲染结果应为 YAML 对象，实际为 "
+            f"{type(doc).__name__}")
+    for field in ("apiVersion", "kind"):
+        if not doc.get(field):
+            raise TemplateRenderError(
+                f"{kind} 渲染结果缺少 {field}")
+    metadata = doc.get("metadata")
+    if not isinstance(metadata, dict) or not metadata.get("name"):
+        raise TemplateRenderError(
+            f"{kind} 渲染结果缺少 metadata.name")
+
+
+def render_kube_manifest(kube_config, cfg, context, env_vars=None):
+    """把 kube_config 的 resources/containers 渲染成 multi-doc 资源清单。
+
+    kube_config: 模板原始 kube_config（含 resources/containers 键）；
+    cfg: 已渲染的标量 kube 配置（render_app_template 的产物），注入为
+    上下文变量 CFG；context: 渲染上下文；env_vars: 当前 (origin, env)
+    的文本型环境变量 {KEY: value}，注入为 ENV_VARS。
+
+    每个启用资源（resources.<kind>.enabled 为真）按其 template 渲染，
+    template 留空依次回退到平台级自定义模板（AppResourceTemplate）
+    和内置默认模板（default_manifests）；渲染结果按 ---
+    切分逐 doc 校验（合法 YAML 且含 apiVersion/kind/metadata.name），
+    空文本跳过。Deployment/StatefulSet 中的附加容器再经
+    _associate_extra_volumes 与业务容器做卷关联（引用而未定义的卷
+    自动补 emptyDir 并挂进业务容器）。产物每个 doc 前置
+    "# --- <kind>" 注释头，--- 连接。
+    返回 {"manifest_yaml": str, "documents": [{kind, name}],
+    "docs": [{kind, name, yaml}]}，docs 为逐资源的独立 YAML 文本，
+    供按资源存储/编辑（AppDeployConfig.manifest_docs）。
+    渲染/校验失败抛 TemplateRenderError。
+    """
+    from .default_manifests import DEFAULT_MANIFESTS, RESOURCE_KIND_ORDER
+    from .models import AppResourceTemplate
+
+    overrides = dict(
+        AppResourceTemplate.objects.values_list("kind", "template"))
+
+    init_containers, sidecars = _render_extra_containers(
+        kube_config, context)
+    extra_names = {c.get("name") for c in init_containers + sidecars}
+    registry = str(
+        cfg.get("image_registry") or context.get("IMAGE_REGISTRY") or ""
+    ).strip().rstrip("/")
+    system = str(context.get("SYSTEM") or "").strip() or "app"
+    tag = str(context.get("IMAGE_TAG") or "").strip() or "latest"
+    image = f"{registry}/{system}:{tag}" if registry else f"{system}:{tag}"
+    ctx = dict(context)
+    ctx.update({
+        "CFG": cfg,
+        "IMAGE": image,
+        "ENV_VARS": env_vars or {},
+    })
+    if init_containers:
+        ctx["INIT_CONTAINERS"] = init_containers
+    if sidecars:
+        ctx["SIDECARS"] = sidecars
+
+    resources = kube_config.get("resources") or {}
+    documents = []
+    for kind in RESOURCE_KIND_ORDER:
+        spec = resources.get(kind) or {}
+        if not isinstance(spec, dict):
+            raise TemplateRenderError(
+                f"resources.{kind} 应为对象 {{enabled, template}}")
+        if "enabled" not in spec or not _flag_enabled(
+                spec.get("enabled"), ctx):
+            continue
+        text = (spec.get("template") or overrides.get(kind)
+                or DEFAULT_MANIFESTS[kind])
+        rendered = render_config_value(text, ctx)
+        if not isinstance(rendered, str) or not rendered.strip():
+            continue
+        try:
+            docs = [d for d in yaml.safe_load_all(rendered)
+                    if d is not None]
+        except yaml.YAMLError as e:
+            raise TemplateRenderError(
+                f"{kind} 渲染结果不是合法 YAML: {e}") from e
+        for doc in docs:
+            _validate_manifest_doc(kind, doc)
+            if extra_names and doc.get("kind") in (
+                    "Deployment", "StatefulSet"):
+                _associate_extra_volumes(doc, extra_names)
+            documents.append(doc)
+
+    chunks = []
+    summary = []
+    docs = []
+    for doc in documents:
+        kind_name = doc["kind"]
+        name = doc["metadata"]["name"]
+        text = yaml.safe_dump(doc, allow_unicode=True,
+                              default_flow_style=False, sort_keys=False)
+        summary.append({"kind": kind_name, "name": name})
+        docs.append({"kind": kind_name, "name": name, "yaml": text})
+        chunks.append(f"# --- {kind_name}\n" + text)
+    return {
+        "manifest_yaml": "---\n".join(chunks),
+        "documents": summary,
+        "docs": docs,
+    }
 
 
 def resolve_resource_model(key):

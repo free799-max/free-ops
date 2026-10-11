@@ -7,7 +7,8 @@
   payload 以 base64 内嵌避免引号/编码问题）
 - 节点（JNLP inbound agent）：/computer/doCreateItem 只接受表单、节点也没有
   config.xml 接口，同样用 /scriptText Groovy（removeNode + addNode）
-- Job：渲染 config.xml 模板后 /createItem（新建）或 /job/<name>/config.xml
+- Job：名称中的 / 映射为目录层级（cloudbees-folder 插件，缺失目录自动创建），
+  渲染 config.xml 模板后 /createItem（新建）或 /job/<name>/config.xml
   （更新；注意更新走 XSLT 转换，XML 声明需归一化为 1.0）
 
 POST 请求需要 CSRF crumb（/crumbIssuer/api/json），未启用 crumbIssuer 时自动降级。
@@ -15,6 +16,7 @@ POST 请求需要 CSRF crumb（/crumbIssuer/api/json），未启用 crumbIssuer 
 import base64
 import json
 import re
+from urllib.parse import quote
 
 import requests
 
@@ -450,6 +452,16 @@ def build_node_script(agent) -> str:
     )
 
 
+# 目录（Folder）的 config.xml，用于自动创建 Job 名中的目录层级
+_FOLDER_XML = (
+    "<?xml version='1.0' encoding='UTF-8'?>\n"
+    '<com.cloudbees.hudson.plugins.folder.Folder plugin="cloudbees-folder">\n'
+    "  <properties/>\n"
+    '  <icon class="com.cloudbees.hudson.plugins.folder.icons.StockFolderIcon"/>\n'
+    "</com.cloudbees.hudson.plugins.folder.Folder>"
+)
+
+
 class JenkinsClient:
     def __init__(self, instance, timeout=15):
         self.base_url = instance.base_url.rstrip("/")
@@ -554,32 +566,79 @@ class JenkinsClient:
 
     # ---------- Job ----------
 
-    def _job_exists(self, name) -> bool:
+    @staticmethod
+    def _job_path(name) -> str:
+        """Job 名（/ 为目录层级）转换为 URL 路径：a/b/c → /job/a/job/b/job/c。"""
+        return "".join(
+            f"/job/{quote(seg.strip(), safe='')}"
+            for seg in str(name).split("/")
+            if seg.strip()
+        )
+
+    def _path_exists(self, path) -> bool:
         try:
-            self._request("GET", f"/job/{name}/api/json")
+            self._request("GET", f"{path}/api/json")
             return True
         except JenkinsError as e:
             if "HTTP 404" in str(e):
                 return False
             raise
 
-    def sync_job(self, template) -> str:
-        job_name = template.job_name or template.name
-        xml = render_job_xml(template)
-        headers = {"Content-Type": "application/xml; charset=UTF-8"}
-        if self._job_exists(job_name):
+    def _ensure_folders(self, segments) -> None:
+        """逐级确保目录存在（需要 cloudbees-folder 插件）。"""
+        if not segments:
+            return
+        if not self.has_plugin("cloudbees-folder"):
+            raise JenkinsError(
+                "Job 名包含目录层级（/），但 Jenkins 未安装 "
+                "cloudbees-folder 插件")
+        path = ""
+        for seg in segments:
+            parent = path
+            path += f"/job/{quote(seg, safe='')}"
+            if self._path_exists(path):
+                continue
             self._request(
                 "POST",
-                f"/job/{job_name}/config.xml",
+                f"{parent}/createItem",
+                params={"name": seg},
+                data=_FOLDER_XML.encode("utf-8"),
+                headers={"Content-Type": "application/xml; charset=UTF-8"},
+            )
+
+    def create_or_update_job(self, job_name, xml) -> str:
+        """按名称创建或更新 Job；名称中的 / 映射为目录层级，缺失目录自动创建。"""
+        segments = [s.strip() for s in str(job_name).split("/") if s.strip()]
+        if not segments:
+            raise JenkinsError("Job 名称不能为空")
+        self._ensure_folders(segments[:-1])
+        headers = {"Content-Type": "application/xml; charset=UTF-8"}
+        parent_path = self._job_path("/".join(segments[:-1]))
+        job_path = f"{parent_path}/job/{quote(segments[-1], safe='')}"
+        if self._path_exists(job_path):
+            self._request(
+                "POST",
+                f"{job_path}/config.xml",
                 data=xml.encode("utf-8"),
                 headers=headers,
             )
             return f"Job「{job_name}」已更新"
         self._request(
             "POST",
-            "/createItem",
-            params={"name": job_name},
+            f"{parent_path}/createItem",
+            params={"name": segments[-1]},
             data=xml.encode("utf-8"),
             headers=headers,
         )
         return f"Job「{job_name}」已创建"
+
+    def delete_job(self, job_name) -> None:
+        """删除 Job（不存在时静默跳过）。"""
+        path = self._job_path(job_name)
+        if path and self._path_exists(path):
+            self._request("POST", f"{path}/doDelete")
+
+    def sync_job(self, template) -> str:
+        job_name = template.job_name or template.name
+        xml = render_job_xml(template)
+        return self.create_or_update_job(job_name, xml)
