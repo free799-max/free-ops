@@ -12,7 +12,7 @@ import {
   getPipelineTemplates,
   type PipelineTemplate
 } from "@/api/cicd";
-import { nodeTypeMap } from "../config/nodeTypes";
+import { getNodeMeta, loadAtomicNodes } from "../config/nodeTypes";
 
 defineOptions({ name: "CicdPipelineTemplates" });
 
@@ -31,7 +31,10 @@ async function loadTemplates() {
   }
 }
 
-onMounted(loadTemplates);
+onMounted(() => {
+  loadTemplates();
+  loadAtomicNodes();
+});
 
 const fmtTime = (v: string) =>
   v ? dayjs(v).format("YYYY-MM-DD HH:mm:ss") : "-";
@@ -72,8 +75,9 @@ async function removeTemplate(row: PipelineTemplate) {
 function tplNodeTags(row: PipelineTemplate): string[] {
   const seen: string[] = [];
   for (const n of row.graph?.nodes ?? []) {
-    const name = nodeTypeMap[n.data?.nodeType]?.name;
-    if (name && !seen.includes(name)) seen.push(name);
+    const meta = n.data?.nodeType ? getNodeMeta(n.data.nodeType) : null;
+    // 未匹配到定义的兜底类型不计入概览
+    if (meta && meta.code && !seen.includes(meta.name)) seen.push(meta.name);
   }
   return seen;
 }
@@ -189,6 +193,13 @@ const columns: DataTableColumns<PipelineTemplate> = [
 </template>
 
 <style scoped>
+/* 撑满视口剩余高度，让表格紧贴底部（60px 顶栏 + 12/16px 内容 padding） */
+.page {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 60px - 28px);
+}
+
 .list-header {
   display: flex;
   gap: 12px;

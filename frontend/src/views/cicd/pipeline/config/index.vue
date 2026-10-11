@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref } from "vue";
-import { NButton, NPopconfirm, NTag } from "naive-ui";
+import { NButton, NPopconfirm, NSwitch, NTag, NTooltip } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
 import { VueFlow, useVueFlow } from "@vue-flow/core";
 import type { Connection, Edge, Node, NodeMouseEvent } from "@vue-flow/core";
@@ -15,21 +15,32 @@ import "@vue-flow/controls/dist/style.css";
 import "@vue-flow/minimap/dist/style.css";
 
 import { message } from "@/utils/message";
-import { copyText } from "@/utils/copy";
+import { IconifyIconOnline } from "@/components/ReIcon";
+import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import {
+  createAtomicNode,
   createPipeline,
+  deleteAtomicNode,
   deletePipeline,
+  getJenkinsInstances,
+  getJenkinsJobTemplates,
   getPipelines,
   savePipelineAsTemplate,
+  updateAtomicNode,
   updatePipeline,
-  type Pipeline
+  type JenkinsInstance,
+  type Pipeline,
+  type PipelineAtomicNode
 } from "@/api/cicd";
 import PipelineNode from "./components/PipelineNode.vue";
+import PipelineEdge from "./components/PipelineEdge.vue";
 import VariablesDrawer from "./components/VariablesDrawer.vue";
 import {
+  activeNodeTypes,
+  atomicNodes,
   DEFAULT_NODE_CONFIG,
-  nodeTypeMap,
-  nodeTypes,
+  getNodeMeta,
+  loadAtomicNodes,
   type NodeConfig,
   type PipelineNodeData
 } from "./nodeTypes";
@@ -52,6 +63,7 @@ async function loadPipelines() {
 }
 
 onMounted(loadPipelines);
+onMounted(() => loadAtomicNodes());
 
 const fmtTime = (v: string) =>
   v ? dayjs(v).format("YYYY-MM-DD HH:mm:ss") : "-";
@@ -63,13 +75,64 @@ const current = ref<Pipeline | null>(null);
 
 // ---------------- 新建流水线 ----------------
 
+// 接入平台选项：基本设置中启用的 Jenkins 实例
+const platformOptions = ref<{ label: string; value: number }[]>([]);
+
+async function loadPlatforms() {
+  const res = await getJenkinsInstances({
+    is_active: "true",
+    page_size: 200
+  });
+  platformOptions.value = (res.data?.list ?? []).map(
+    (item: JenkinsInstance) => ({
+      label: item.is_default ? `${item.name}（默认）` : item.name,
+      value: item.id
+    })
+  );
+}
+
+onMounted(loadPlatforms);
+
+// Job 模板选项：当前接入平台下启用的模板（应用配置同步 Jenkins Job 用）
+const jobTemplateOptions = ref<{ label: string; value: number }[]>([]);
+
+async function loadJobTemplates(instanceId: number | null) {
+  if (!instanceId) {
+    jobTemplateOptions.value = [];
+    return;
+  }
+  const res = await getJenkinsJobTemplates({
+    instance: instanceId,
+    is_active: "true",
+    page_size: 200
+  });
+  jobTemplateOptions.value = (res.data?.list ?? []).map(item => ({
+    label: item.name,
+    value: item.id
+  }));
+}
+
 const createVisible = ref(false);
-const createForm = reactive({ name: "", desc: "" });
+const createForm = reactive({
+  name: "",
+  desc: "",
+  jenkins_instance: null as number | null,
+  job_template: null as number | null
+});
 
 function openCreate() {
   createForm.name = "";
   createForm.desc = "";
+  createForm.jenkins_instance = null;
+  createForm.job_template = null;
+  jobTemplateOptions.value = [];
   createVisible.value = true;
+}
+
+function onCreatePlatformChange(value: number | null) {
+  createForm.jenkins_instance = value;
+  createForm.job_template = null;
+  loadJobTemplates(value);
 }
 
 async function submitCreate() {
@@ -77,14 +140,41 @@ async function submitCreate() {
     message("请填写流水线名称", { type: "warning" });
     return;
   }
+  if (!createForm.jenkins_instance) {
+    message("请选择接入平台", { type: "warning" });
+    return;
+  }
   const res = await createPipeline({
     name: createForm.name.trim(),
     description: createForm.desc.trim(),
+    jenkins_instance: createForm.jenkins_instance,
+    job_template: createForm.job_template,
     graph: { nodes: [], edges: [] }
   });
   createVisible.value = false;
   await loadPipelines();
   openDesigner(res.data);
+}
+
+async function changePlatform(value: number | null) {
+  if (!current.value) return;
+  const res = await updatePipeline(current.value.id, {
+    jenkins_instance: value,
+    // 接入平台变更后原 Job 模板不再属于该平台，一并清空
+    job_template: null
+  });
+  current.value = res.data;
+  loadJobTemplates(value);
+  message("接入平台已更新", { type: "success" });
+}
+
+async function changeJobTemplate(value: number | null) {
+  if (!current.value) return;
+  const res = await updatePipeline(current.value.id, {
+    job_template: value
+  });
+  current.value = res.data;
+  message("Job 模板已更新", { type: "success" });
 }
 
 async function removePipeline(row: Pipeline) {
@@ -93,8 +183,26 @@ async function removePipeline(row: Pipeline) {
   await loadPipelines();
 }
 
+const DesignIcon = useRenderIcon("ri:edit-2-line");
+const DeleteIcon = useRenderIcon("ri:delete-bin-6-line");
+
 const columns: DataTableColumns<Pipeline> = [
   { title: "流水线名称", key: "name", minWidth: 180 },
+  {
+    title: "接入平台",
+    key: "jenkins_instance_name",
+    width: 160,
+    render: row =>
+      row.jenkins_instance_name
+        ? h(
+            NTag,
+            { size: "small", type: "info" },
+            {
+              default: () => row.jenkins_instance_name
+            }
+          )
+        : "-"
+  },
   {
     title: "描述",
     key: "description",
@@ -118,20 +226,53 @@ const columns: DataTableColumns<Pipeline> = [
   {
     title: "操作",
     key: "actions",
-    width: 150,
+    width: 110,
+    align: "center",
     render: row =>
-      h("div", { class: "flex gap-2" }, [
+      h("div", { class: "action-cell" }, [
         h(
-          NButton,
-          { size: "small", type: "primary", onClick: () => openDesigner(row) },
-          () => "设计"
+          NTooltip,
+          { trigger: "hover" },
+          {
+            default: () => "设计",
+            trigger: () =>
+              h(
+                NButton,
+                {
+                  quaternary: true,
+                  circle: true,
+                  size: "small",
+                  type: "primary",
+                  onClick: () => openDesigner(row)
+                },
+                { icon: () => h(DesignIcon) }
+              )
+          }
         ),
         h(
           NPopconfirm,
           { onPositiveClick: () => removePipeline(row) },
           {
-            trigger: () => h(NButton, { size: "small" }, () => "删除"),
-            default: () => "确认删除该流水线？"
+            default: () => "确认删除该流水线？",
+            trigger: () =>
+              h(
+                NTooltip,
+                { trigger: "hover" },
+                {
+                  default: () => "删除",
+                  trigger: () =>
+                    h(
+                      NButton,
+                      {
+                        quaternary: true,
+                        circle: true,
+                        size: "small",
+                        type: "error"
+                      },
+                      { icon: () => h(DeleteIcon) }
+                    )
+                }
+              )
           }
         )
       ])
@@ -151,8 +292,11 @@ let nodeSeq = 0;
 function openDesigner(record: Pipeline) {
   current.value = record;
   nodes.value = JSON.parse(JSON.stringify(record.graph?.nodes ?? []));
-  edges.value = JSON.parse(JSON.stringify(record.graph?.edges ?? []));
+  edges.value = JSON.parse(JSON.stringify(record.graph?.edges ?? [])).map(
+    (e: Edge) => ({ type: "custom", ...e })
+  );
   mode.value = "design";
+  loadJobTemplates(record.jenkins_instance);
   setTimeout(() => fitView({ padding: 0.2 }), 50);
 }
 
@@ -181,28 +325,186 @@ function onVarsSaved(savedVars: Pipeline["variables"]) {
   if (current.value) current.value.variables = savedVars;
 }
 
-// 节点编辑器中可引用的变量（内置 + 流水线参数）
-const availableVars = computed(() => [
-  { name: "PIPELINE_ID", desc: "内置：流水线 ID" },
-  { name: "PIPELINE_NAME", desc: "内置：流水线名称" },
-  ...(current.value?.variables ?? []).map(v => ({
-    name: v.name,
-    desc:
-      (v.label ? `${v.label} · ` : "") +
-      (v.type === "cmdb"
-        ? `CMDB实例，可用 \${${v.name}.字段编码} 点取属性`
-        : v.type)
-  }))
-]);
+// ---------------- 原子节点维护 ----------------
 
-async function copyVarRef(name: string) {
-  const ok = await copyText(`\${${name}}`);
-  if (ok) {
-    message(`已复制 \${${name}}`, { type: "success", duration: 1200 });
-  } else {
-    message("复制失败", { type: "warning" });
+const nodeManageVisible = ref(false);
+const nodeEditVisible = ref(false);
+const nodeSaving = ref(false);
+const iconPickerVisible = ref(false);
+
+const iconOptions = [
+  { icon: "ri:git-branch-line", color: "#f05033" },
+  { icon: "ri:download-2-line", color: "#2080f0" },
+  { icon: "ri:test-tube-line", color: "#18a058" },
+  { icon: "ri:tools-line", color: "#f0a020" },
+  { icon: "ri:package-line", color: "#8b5cf6" },
+  { icon: "ri:rocket-line", color: "#d03050" },
+  { icon: "ri:notification-3-line", color: "#0891b2" },
+  { icon: "ri:terminal-box-line", color: "#334155" },
+  { icon: "ri:file-code-line", color: "#0d9488" },
+  { icon: "ri:code-box-line", color: "#6366f1" },
+  { icon: "ri:bug-line", color: "#dc2626" },
+  { icon: "ri:shield-check-line", color: "#16a34a" },
+  { icon: "ri:search-eye-line", color: "#7c3aed" },
+  { icon: "ri:database-2-line", color: "#2563eb" },
+  { icon: "ri:server-line", color: "#475569" },
+  { icon: "ri:cloud-line", color: "#0284c7" },
+  { icon: "ri:archive-line", color: "#b45309" },
+  { icon: "ri:settings-3-line", color: "#64748b" },
+  { icon: "ri:cpu-line", color: "#9333ea" },
+  { icon: "ri:stack-line", color: "#0891b2" },
+  { icon: "ri:puzzle-line", color: "#db2777" },
+  { icon: "ri:global-line", color: "#059669" },
+  { icon: "ri:lock-line", color: "#ca8a04" },
+  { icon: "ri:mail-send-line", color: "#e11d48" }
+];
+
+const colorSwatches = [
+  "#64748b",
+  "#18a058",
+  "#2080f0",
+  "#f0a020",
+  "#d03050",
+  "#7c3aed",
+  "#0891b2",
+  "#c2410c"
+];
+const nodeEditForm = reactive({
+  id: null as number | null,
+  code: "",
+  name: "",
+  icon: "ri:terminal-box-line",
+  color: "#64748b",
+  description: "",
+  sort: 0,
+  is_active: true
+});
+
+function openNodeCreate() {
+  Object.assign(nodeEditForm, {
+    id: null,
+    code: "",
+    name: "",
+    icon: "ri:terminal-box-line",
+    color: "#64748b",
+    description: "",
+    sort: (atomicNodes.value.at(-1)?.sort ?? 0) + 10,
+    is_active: true
+  });
+  nodeEditVisible.value = true;
+}
+
+function openNodeEdit(row: PipelineAtomicNode) {
+  Object.assign(nodeEditForm, {
+    id: row.id,
+    code: row.code,
+    name: row.name,
+    icon: row.icon,
+    color: row.color,
+    description: row.description,
+    sort: row.sort,
+    is_active: row.is_active
+  });
+  nodeEditVisible.value = true;
+}
+
+async function submitNodeEdit() {
+  if (!nodeEditForm.code.trim()) {
+    message("请填写节点编码", { type: "warning" });
+    return;
+  }
+  if (!nodeEditForm.name.trim()) {
+    message("请填写节点名称", { type: "warning" });
+    return;
+  }
+  nodeSaving.value = true;
+  try {
+    const data = {
+      code: nodeEditForm.code.trim(),
+      name: nodeEditForm.name.trim(),
+      icon: nodeEditForm.icon.trim() || "ri:terminal-box-line",
+      color: nodeEditForm.color,
+      description: nodeEditForm.description.trim(),
+      sort: nodeEditForm.sort,
+      is_active: nodeEditForm.is_active
+    };
+    if (nodeEditForm.id) {
+      await updateAtomicNode(nodeEditForm.id, data);
+    } else {
+      await createAtomicNode(data);
+    }
+    nodeEditVisible.value = false;
+    await loadAtomicNodes(true);
+    message("已保存", { type: "success" });
+  } finally {
+    nodeSaving.value = false;
   }
 }
+
+async function removeAtomicNode(row: PipelineAtomicNode) {
+  await deleteAtomicNode(row.id);
+  await loadAtomicNodes(true);
+  message("已删除", { type: "success" });
+}
+
+async function toggleNodeActive(row: PipelineAtomicNode, value: boolean) {
+  await updateAtomicNode(row.id, { is_active: value });
+  await loadAtomicNodes(true);
+}
+
+const nodeManageColumns: DataTableColumns<PipelineAtomicNode> = [
+  {
+    title: "节点",
+    key: "name",
+    minWidth: 150,
+    render: row =>
+      h("div", { class: "flex items-center gap-2" }, [
+        h(
+          "span",
+          {
+            class: "palette-icon",
+            style: { background: row.color }
+          },
+          [h(IconifyIconOnline, { icon: row.icon })]
+        ),
+        h("span", null, row.name)
+      ])
+  },
+  { title: "编码", key: "code", width: 120 },
+  { title: "排序", key: "sort", width: 60 },
+  {
+    title: "启用",
+    key: "is_active",
+    width: 70,
+    render: row =>
+      h(NSwitch, {
+        size: "small",
+        value: row.is_active,
+        "onUpdate:value": (v: boolean) => toggleNodeActive(row, v)
+      })
+  },
+  {
+    title: "操作",
+    key: "actions",
+    width: 120,
+    render: row =>
+      h("div", { class: "flex gap-2" }, [
+        h(
+          NButton,
+          { size: "small", onClick: () => openNodeEdit(row) },
+          () => "编辑"
+        ),
+        h(
+          NPopconfirm,
+          { onPositiveClick: () => removeAtomicNode(row) },
+          {
+            trigger: () => h(NButton, { size: "small" }, () => "删除"),
+            default: () => "确认删除该原子节点？"
+          }
+        )
+      ])
+  }
+];
 
 // ---------------- 存为模板 ----------------
 const tplVisible = ref(false);
@@ -240,7 +542,9 @@ function onDragStart(e: DragEvent, code: string) {
 
 function onDrop(e: DragEvent) {
   const code = e.dataTransfer?.getData("application/vueflow-node-type");
-  const metaNode = code ? nodeTypeMap[code] : null;
+  const metaNode = code
+    ? activeNodeTypes.value.find(t => t.code === code)
+    : null;
   if (!metaNode) return;
   const position = screenToFlowCoordinate({ x: e.clientX, y: e.clientY });
   nodes.value.push({
@@ -249,7 +553,6 @@ function onDrop(e: DragEvent) {
     position,
     data: {
       ...DEFAULT_NODE_CONFIG,
-      ...metaNode.defaults,
       label: metaNode.name,
       nodeType: metaNode.code
     } satisfies PipelineNodeData
@@ -287,7 +590,7 @@ function isValidConnection(conn: Connection): boolean {
 
 onConnect(conn => {
   if (!isValidConnection(conn)) return;
-  addEdges({ ...conn, animated: true });
+  addEdges({ ...conn, animated: true, type: "custom" });
 });
 
 // ---------------- 节点编辑抽屉 ----------------
@@ -300,14 +603,13 @@ const editForm = reactive<NodeConfig & { label: string; nodeType: string }>({
   ...DEFAULT_NODE_CONFIG
 });
 
-const editingMeta = computed(() => nodeTypeMap[editForm.nodeType]);
+const editingMeta = computed(() => getNodeMeta(editForm.nodeType));
 
 function onNodeClick({ node }: NodeMouseEvent) {
   editingId.value = node.id;
   Object.assign(editForm, {
     label: node.data?.label ?? "",
-    nodeType: node.data?.nodeType ?? "custom",
-    script: node.data?.script ?? "",
+    nodeType: node.data?.nodeType ?? "",
     timeout: node.data?.timeout ?? DEFAULT_NODE_CONFIG.timeout,
     retries: node.data?.retries ?? 0,
     onFailure: node.data?.onFailure ?? "abort"
@@ -409,6 +711,25 @@ function clearCanvas() {
             返回列表
           </n-button>
           <span class="pipeline-name">{{ current?.name }}</span>
+          <n-select
+            :value="current?.jenkins_instance ?? null"
+            :options="platformOptions"
+            placeholder="接入平台"
+            size="small"
+            clearable
+            style="width: 200px"
+            @update:value="changePlatform"
+          />
+          <n-select
+            :value="current?.job_template ?? null"
+            :options="jobTemplateOptions"
+            placeholder="Job 模板（应用配置同步用）"
+            size="small"
+            clearable
+            :disabled="!current?.jenkins_instance"
+            style="width: 200px"
+            @update:value="changeJobTemplate"
+          />
           <div class="toolbar-actions">
             <n-button size="small" @click="autoLayout">自动排列</n-button>
             <n-button size="small" @click="varsVisible = true">参数</n-button>
@@ -428,13 +749,25 @@ function clearCanvas() {
         <div class="designer-body">
           <!-- 原子节点面板 -->
           <div class="node-palette">
-            <div class="palette-title">原子节点</div>
+            <div class="palette-title">
+              <span>原子节点</span>
+              <n-button
+                quaternary
+                size="tiny"
+                title="维护原子节点"
+                @click="nodeManageVisible = true"
+              >
+                <template #icon>
+                  <IconifyIconOnline icon="ri:settings-3-line" />
+                </template>
+              </n-button>
+            </div>
             <div
-              v-for="t in nodeTypes"
+              v-for="t in activeNodeTypes"
               :key="t.code"
               class="palette-item"
               draggable="true"
-              :title="t.desc"
+              :title="t.description"
               @dragstart="onDragStart($event, t.code)"
             >
               <span class="palette-icon" :style="{ background: t.color }">
@@ -442,7 +775,16 @@ function clearCanvas() {
               </span>
               {{ t.name }}
             </div>
-            <div class="palette-tip">拖拽节点到画布，按流程顺序连线编排</div>
+            <n-empty
+              v-if="!activeNodeTypes.length"
+              description="暂无启用的原子节点"
+              size="small"
+              style="margin-top: 24px"
+            />
+            <div class="palette-tip">
+              拖拽节点到画布，按流程顺序连线编排；点连线中点的 × 断开连接，
+              选中连线或节点后按 Delete 也可删除
+            </div>
           </div>
 
           <!-- 画布 -->
@@ -451,6 +793,7 @@ function clearCanvas() {
               v-model:nodes="nodes"
               v-model:edges="edges"
               :is-valid-connection="isValidConnection"
+              :delete-key-code="['Backspace', 'Delete']"
               :default-viewport="{ zoom: 0.9 }"
               :min-zoom="0.2"
               :max-zoom="2"
@@ -462,6 +805,9 @@ function clearCanvas() {
               <MiniMap />
               <template #node-pipelineNode="props">
                 <PipelineNode v-bind="props" />
+              </template>
+              <template #edge-custom="edgeProps">
+                <PipelineEdge v-bind="edgeProps" />
               </template>
             </VueFlow>
           </div>
@@ -479,50 +825,35 @@ function clearCanvas() {
               编辑节点
             </div>
           </template>
-          <n-form label-placement="top" :show-feedback="false">
+          <n-form
+            label-placement="top"
+            :show-feedback="false"
+            class="node-form"
+          >
             <n-form-item label="节点名称">
               <n-input v-model:value="editForm.label" placeholder="节点名称" />
             </n-form-item>
-            <n-form-item label="执行脚本">
-              <n-input
-                v-model:value="editForm.script"
-                type="textarea"
-                :autosize="{ minRows: 6, maxRows: 14 }"
-                placeholder="#!/bin/bash&#10;请输入节点执行脚本"
-              />
-            </n-form-item>
-            <n-form-item label="超时时间（秒，0 为不限制）">
-              <n-input-number v-model:value="editForm.timeout" :min="0" />
-            </n-form-item>
-            <n-form-item label="失败重试次数">
-              <n-input-number
-                v-model:value="editForm.retries"
-                :min="0"
-                :max="5"
-              />
-            </n-form-item>
+            <n-grid :cols="2" :x-gap="12">
+              <n-form-item-gi label="超时时间（秒）">
+                <n-input-number
+                  v-model:value="editForm.timeout"
+                  :min="0"
+                  placeholder="0 为不限制"
+                />
+              </n-form-item-gi>
+              <n-form-item-gi label="失败重试（次）">
+                <n-input-number
+                  v-model:value="editForm.retries"
+                  :min="0"
+                  :max="5"
+                />
+              </n-form-item-gi>
+            </n-grid>
             <n-form-item label="失败策略">
               <n-radio-group v-model:value="editForm.onFailure">
-                <n-radio value="abort">终止流水线</n-radio>
-                <n-radio value="continue">继续后续节点</n-radio>
+                <n-radio-button value="abort">终止流水线</n-radio-button>
+                <n-radio-button value="continue">继续后续节点</n-radio-button>
               </n-radio-group>
-            </n-form-item>
-            <n-form-item label="可用变量（点击复制，粘贴到脚本中）">
-              <div class="var-chips">
-                <n-tag
-                  v-for="v in availableVars"
-                  :key="v.name"
-                  size="small"
-                  class="var-chip"
-                  :title="v.desc"
-                  @click="copyVarRef(v.name)"
-                >
-                  ${{ "{" + v.name + "}" }}
-                </n-tag>
-                <span v-if="!availableVars.length" class="var-empty">
-                  暂无参数，点击工具栏「参数」定义
-                </span>
-              </div>
             </n-form-item>
           </n-form>
           <template #footer>
@@ -550,14 +881,33 @@ function clearCanvas() {
     <n-modal
       v-model:show="createVisible"
       preset="card"
+      class="pipeline-create-dialog"
       title="新建流水线"
-      style="width: 460px"
+      style="width: 520px"
     >
-      <n-form label-placement="top" :show-feedback="false">
+      <n-form label-placement="left" label-width="90px" :show-feedback="false">
         <n-form-item label="流水线名称" required>
           <n-input
             v-model:value="createForm.name"
             placeholder="如：前端服务-生产发布"
+          />
+        </n-form-item>
+        <n-form-item label="接入平台" required>
+          <n-select
+            :value="createForm.jenkins_instance"
+            :options="platformOptions"
+            placeholder="选择基本设置中接入的 Jenkins 平台"
+            clearable
+            @update:value="onCreatePlatformChange"
+          />
+        </n-form-item>
+        <n-form-item label="Job 模板">
+          <n-select
+            v-model:value="createForm.job_template"
+            :options="jobTemplateOptions"
+            placeholder="应用配置同步 Jenkins Job 使用的模板"
+            clearable
+            :disabled="!createForm.jenkins_instance"
           />
         </n-form-item>
         <n-form-item label="描述">
@@ -612,15 +962,160 @@ function clearCanvas() {
         </div>
       </template>
     </n-modal>
+    <!-- 原子节点维护弹窗 -->
+    <n-modal
+      v-model:show="nodeManageVisible"
+      preset="card"
+      title="原子节点维护"
+      style="width: 640px"
+    >
+      <div class="node-manage-header">
+        <span class="node-manage-tip">
+          原子节点为编排元数据，停用后不再出现在左侧拖拽面板
+        </span>
+        <n-button type="primary" size="small" @click="openNodeCreate">
+          <template #icon>
+            <IconifyIconOnline icon="ri:add-line" />
+          </template>
+          新增节点
+        </n-button>
+      </div>
+      <n-data-table
+        size="small"
+        :columns="nodeManageColumns"
+        :data="atomicNodes"
+        :pagination="{ pageSize: 10 }"
+      />
+    </n-modal>
+
+    <!-- 原子节点编辑弹窗 -->
+    <n-modal
+      v-model:show="nodeEditVisible"
+      preset="card"
+      :title="nodeEditForm.id ? '编辑原子节点' : '新增原子节点'"
+      style="width: 520px"
+      class="node-edit-dialog"
+    >
+      <n-form label-placement="left" :label-width="84" :show-feedback="false">
+        <n-form-item label="节点编码" required>
+          <n-input
+            v-model:value="nodeEditForm.code"
+            placeholder="唯一标识，如 git-checkout"
+            :disabled="!!nodeEditForm.id"
+          />
+        </n-form-item>
+        <n-form-item label="节点名称" required>
+          <n-input
+            v-model:value="nodeEditForm.name"
+            placeholder="如：代码拉取"
+          />
+        </n-form-item>
+        <n-form-item label="图标">
+          <n-popover
+            v-model:show="iconPickerVisible"
+            trigger="click"
+            placement="bottom-start"
+            :width="316"
+          >
+            <template #trigger>
+              <div class="icon-select-trigger">
+                <span
+                  class="palette-icon"
+                  :style="{ background: nodeEditForm.color }"
+                >
+                  <IconifyIconOnline :icon="nodeEditForm.icon" />
+                </span>
+                <span class="icon-select-name">{{ nodeEditForm.icon }}</span>
+                <IconifyIconOnline
+                  icon="ri:arrow-down-s-line"
+                  class="icon-select-arrow"
+                />
+              </div>
+            </template>
+            <div class="icon-grid">
+              <span
+                v-for="opt in iconOptions"
+                :key="opt.icon"
+                class="icon-grid-item"
+                :class="{ active: nodeEditForm.icon === opt.icon }"
+                :style="{
+                  color: opt.color,
+                  background: opt.color + '1a',
+                  borderColor:
+                    nodeEditForm.icon === opt.icon ? opt.color : 'transparent'
+                }"
+                :title="opt.icon"
+                @click="
+                  nodeEditForm.icon = opt.icon;
+                  iconPickerVisible = false;
+                "
+              >
+                <IconifyIconOnline :icon="opt.icon" />
+              </span>
+            </div>
+            <n-input
+              v-model:value="nodeEditForm.icon"
+              size="small"
+              placeholder="自定义 Iconify 图标名"
+              class="icon-custom-input"
+            />
+          </n-popover>
+        </n-form-item>
+        <n-form-item label="颜色">
+          <n-color-picker
+            v-model:value="nodeEditForm.color"
+            :swatches="colorSwatches"
+          />
+        </n-form-item>
+        <n-form-item label="排序">
+          <n-input-number v-model:value="nodeEditForm.sort" :min="0" />
+        </n-form-item>
+        <n-form-item label="描述">
+          <n-input
+            v-model:value="nodeEditForm.description"
+            placeholder="节点用途说明"
+          />
+        </n-form-item>
+        <n-form-item label="启用">
+          <n-switch v-model:value="nodeEditForm.is_active" />
+        </n-form-item>
+      </n-form>
+      <template #footer>
+        <div class="modal-footer">
+          <n-button @click="nodeEditVisible = false">取消</n-button>
+          <n-button
+            type="primary"
+            :loading="nodeSaving"
+            @click="submitNodeEdit"
+          >
+            保存
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
   </div>
 </template>
 
 <style scoped>
+/* 撑满视口剩余高度，让表格紧贴底部（60px 顶栏 + 12/16px 内容 padding） */
+.page {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 60px - 28px);
+}
+
 .list-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   margin-bottom: 16px;
+}
+
+.action-cell {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
 }
 
 .list-header h2 {
@@ -642,8 +1137,9 @@ function clearCanvas() {
 
 .designer {
   display: flex;
+  flex: 1;
   flex-direction: column;
-  height: calc(100vh - 150px);
+  min-height: 0;
 }
 
 .designer-toolbar {
@@ -683,6 +1179,9 @@ function clearCanvas() {
 }
 
 .palette-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   margin-bottom: 10px;
   font-size: 13px;
   font-weight: 600;
@@ -735,19 +1234,75 @@ function clearCanvas() {
   align-items: center;
 }
 
-.var-chips {
+.node-manage-header {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
 }
 
-.var-chip {
-  cursor: pointer;
-}
-
-.var-empty {
+.node-manage-tip {
   font-size: 12px;
   color: var(--el-text-color-secondary, #909399);
+}
+
+.icon-select-trigger {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  border: 1px solid var(--el-border-color-lighter, #e0e0e6);
+  border-radius: 3px;
+  transition: border-color 0.3s;
+}
+
+.icon-select-trigger:hover {
+  border-color: var(--el-color-primary, #18a058);
+}
+
+.icon-select-name {
+  flex: 1;
+  overflow: hidden;
+  color: var(--el-text-color-secondary, #909399);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.icon-select-arrow {
+  flex-shrink: 0;
+  color: var(--el-text-color-secondary, #909399);
+}
+
+.icon-grid {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 8px;
+}
+
+.icon-grid-item {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  font-size: 19px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  transition:
+    transform 0.15s,
+    box-shadow 0.15s;
+}
+
+.icon-grid-item:hover {
+  box-shadow: 0 2px 8px rgb(0 0 0 / 12%);
+  transform: translateY(-1px);
+}
+
+.icon-custom-input {
+  margin-top: 10px;
 }
 
 .drawer-footer,
@@ -759,5 +1314,84 @@ function clearCanvas() {
 
 .drawer-footer {
   justify-content: space-between;
+}
+</style>
+
+<!-- 弹窗被 teleport 到 body，需用非 scoped 样式覆盖 -->
+<style>
+.pipeline-create-dialog .n-form-item-label {
+  white-space: nowrap;
+}
+
+.pipeline-create-dialog .n-form-item + .n-form-item {
+  margin-top: 12px;
+}
+
+.node-edit-dialog .n-form-item {
+  margin-bottom: 16px;
+}
+
+.node-edit-dialog .n-form-item-label {
+  padding-right: 12px;
+  white-space: nowrap;
+}
+
+/* 节点编辑抽屉表单：拉开间距，数字输入框占满，两项并排 */
+.node-form .n-form-item {
+  margin-bottom: 20px;
+}
+
+.node-form .n-form-item:last-child {
+  margin-bottom: 0;
+}
+
+.node-form .n-form-item-label {
+  padding-bottom: 8px;
+  font-weight: 500;
+}
+
+.node-form .n-input-number {
+  width: 100%;
+}
+
+/* 失败策略按钮组：与应用配置一致的主题色填充选中态，去掉光晕 */
+.node-form .n-radio-group {
+  display: flex;
+  width: 100%;
+}
+
+.node-form .n-radio-group .n-radio-button {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  transition:
+    color 0.2s ease,
+    background-color 0.2s ease,
+    border-color 0.2s ease;
+}
+
+.node-form .n-radio-button.n-radio-button--checked {
+  background: var(--primary);
+  border-color: var(--primary);
+  box-shadow: none;
+}
+
+/* 光晕画在 state-border 上，需压过 naive :not(:active) 规则的优先级 */
+.node-form
+  .n-radio-button.n-radio-button--checked
+  .n-radio-button__state-border,
+.node-form
+  .n-radio-button.n-radio-button--focus:not(:active)
+  .n-radio-button__state-border {
+  box-shadow: none;
+}
+
+.node-form .n-radio-button.n-radio-button--checked .n-radio__label {
+  font-weight: 500;
+  color: #fff;
+}
+
+.node-form .n-radio-button:not(.n-radio-button--checked):hover {
+  color: var(--primary);
 }
 </style>

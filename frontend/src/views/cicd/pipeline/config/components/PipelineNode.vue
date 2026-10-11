@@ -2,15 +2,13 @@
 import { computed } from "vue";
 import { Handle, Position } from "@vue-flow/core";
 import type { NodeProps } from "@vue-flow/core";
-import { nodeTypeMap } from "../nodeTypes";
+import { getNodeMeta } from "../nodeTypes";
 
 defineOptions({ name: "PipelineNode" });
 
 const props = defineProps<NodeProps>();
 
-const meta = computed(
-  () => nodeTypeMap[props.data?.nodeType as string] ?? nodeTypeMap.custom
-);
+const meta = computed(() => getNodeMeta(props.data?.nodeType as string));
 </script>
 
 <template>
