@@ -385,8 +385,8 @@ function templateMeta(t: FieldTemplate): string {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 12px;
-  max-height: 56vh;
   min-height: 260px;
+  max-height: 56vh;
   padding: 12px;
   overflow-y: auto;
   background: var(--bg-page);

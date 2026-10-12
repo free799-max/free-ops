@@ -276,15 +276,15 @@ onMounted(load);
 
 .rm-tip {
   display: flex;
-  align-items: center;
   gap: 4px;
+  align-items: center;
   margin-bottom: 12px;
   font-size: 12px;
 }
 
 .rm-tip-icon {
-  cursor: help;
   color: var(--text-secondary, #999);
+  cursor: help;
 }
 
 .rm-grid {

@@ -658,8 +658,8 @@ watch(
 .table td {
   padding: 8px 10px;
   overflow: hidden;
-  text-align: left;
   text-overflow: ellipsis;
+  text-align: left;
   white-space: nowrap;
   border-bottom: 1px solid #f2f3f7;
 }

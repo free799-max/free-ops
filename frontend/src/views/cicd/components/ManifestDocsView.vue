@@ -118,8 +118,8 @@ function toggle(i: number) {
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  font-size: 12px;
   text-overflow: ellipsis;
+  font-size: 12px;
   white-space: nowrap;
   opacity: 0.75;
 }

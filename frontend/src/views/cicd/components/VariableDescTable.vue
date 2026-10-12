@@ -33,9 +33,9 @@ async function copyVarRef(name: string) {
 <style scoped>
 .desc-table {
   overflow: hidden;
+  background: #fff;
   border: 1px solid var(--n-border-color, #efeff5);
   border-radius: 6px;
-  background: #fff;
 }
 
 .desc-row {

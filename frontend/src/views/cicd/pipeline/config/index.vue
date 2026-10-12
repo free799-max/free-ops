@@ -1357,8 +1357,8 @@ function clearCanvas() {
 .icon-select-name {
   flex: 1;
   overflow: hidden;
-  color: var(--el-text-color-secondary, #909399);
   text-overflow: ellipsis;
+  color: var(--el-text-color-secondary, #909399);
   white-space: nowrap;
 }
 

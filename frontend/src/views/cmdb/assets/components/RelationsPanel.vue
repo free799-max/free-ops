@@ -575,10 +575,10 @@ onBeforeUnmount(() => {
 
 .graph-content {
   position: absolute;
+  box-sizing: border-box;
   display: flex;
   gap: 110px;
   align-items: center;
-  box-sizing: border-box;
   padding: 30px 60px;
   transform-origin: 0 0;
 }
@@ -683,18 +683,18 @@ onBeforeUnmount(() => {
 
 .node-name {
   overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 13px;
   font-weight: 600;
   color: #1e293b;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .node-model {
   overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11px;
   color: #94a3b8;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

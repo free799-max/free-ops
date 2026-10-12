@@ -333,8 +333,8 @@ function formatTime(v: string) {
   width: 4px;
   height: 14px;
   content: "";
-  border-radius: 2px;
   background: var(--primary-color, #18a058);
+  border-radius: 2px;
   transform: translateY(-50%);
 }
 

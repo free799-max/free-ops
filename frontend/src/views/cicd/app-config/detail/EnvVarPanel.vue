@@ -336,8 +336,8 @@ async function remove(row: AppEnvVar) {
   width: 4px;
   height: 14px;
   content: "";
-  border-radius: 2px;
   background: var(--primary-color, #18a058);
+  border-radius: 2px;
   transform: translateY(-50%);
 }
 
@@ -350,9 +350,9 @@ async function remove(row: AppEnvVar) {
 .var-card {
   position: relative;
   padding: 12px 14px;
+  background: linear-gradient(180deg, #fff 0%, #fafbfc 100%);
   border: 1px solid var(--border-color, #e8eaf0);
   border-radius: 10px;
-  background: linear-gradient(180deg, #fff 0%, #fafbfc 100%);
   transition:
     border-color 0.15s,
     box-shadow 0.15s,
@@ -418,11 +418,11 @@ async function remove(row: AppEnvVar) {
 
 .var-key {
   overflow: hidden;
+  text-overflow: ellipsis;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 13px;
   font-weight: 600;
   line-height: 20px;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -438,9 +438,9 @@ async function remove(row: AppEnvVar) {
   line-height: 16px;
   color: var(--text-color-3, #999);
   cursor: pointer;
+  background: rgb(0 0 0 / 4%);
   border: none;
   border-radius: 4px;
-  background: rgb(0 0 0 / 4%);
   transition:
     color 0.15s,
     background 0.15s;
@@ -466,8 +466,8 @@ async function remove(row: AppEnvVar) {
   gap: 4px;
   align-items: center;
   min-height: 32px;
-  margin-top: 10px;
   padding: 5px 10px;
+  margin-top: 10px;
   overflow: hidden;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
@@ -489,8 +489,8 @@ async function remove(row: AppEnvVar) {
   max-width: 420px;
   font-size: 12px;
   line-height: 18px;
-  white-space: pre-wrap;
   word-break: break-all;
+  white-space: pre-wrap;
 }
 
 .var-value-empty {
