@@ -15,6 +15,7 @@ interface JobTemplateForm {
   name: string;
   job_name: string;
   variables: JenkinsJobTemplateVariable[];
+  trigger_variables: JenkinsJobTemplateVariable[];
   config_xml: string;
   is_active: boolean;
   description: string;
@@ -42,6 +43,7 @@ const blankForm: JobTemplateForm = {
   name: "",
   job_name: "",
   variables: [],
+  trigger_variables: [],
   config_xml: "",
   is_active: true,
   description: ""
@@ -56,7 +58,11 @@ const dialog = ref(false);
 const editing = ref<JenkinsJobTemplate | null>(null);
 const saving = ref(false);
 const formRef = ref<FormInst | null>(null);
-const form = ref<JobTemplateForm>({ ...blankForm, variables: [] });
+const form = ref<JobTemplateForm>({
+  ...blankForm,
+  variables: [],
+  trigger_variables: []
+});
 
 const rules: FormRules = {
   name: { required: true, message: "请填写模板名称", trigger: "blur" },
@@ -98,7 +104,7 @@ async function load() {
 
 function openCreate() {
   editing.value = null;
-  form.value = { ...blankForm, variables: [] };
+  form.value = { ...blankForm, variables: [], trigger_variables: [] };
   dialog.value = true;
 }
 
@@ -108,6 +114,7 @@ function openEdit(row: JenkinsJobTemplate) {
     name: row.name,
     job_name: row.job_name,
     variables: (row.variables || []).map(v => ({ ...v })),
+    trigger_variables: (row.trigger_variables || []).map(v => ({ ...v })),
     config_xml: row.config_xml,
     is_active: row.is_active,
     description: row.description
@@ -128,6 +135,19 @@ function removeVariable(index: number) {
   form.value.variables.splice(index, 1);
 }
 
+function addTriggerVariable() {
+  form.value.trigger_variables.push({
+    name: "",
+    label: "",
+    default: "",
+    required: false
+  });
+}
+
+function removeTriggerVariable(index: number) {
+  form.value.trigger_variables.splice(index, 1);
+}
+
 async function save() {
   try {
     await formRef.value?.validate();
@@ -137,6 +157,13 @@ async function save() {
   const names = form.value.variables.map(v => v.name.trim()).filter(n => n);
   if (new Set(names).size !== names.length) {
     message("变量名不能重复", { type: "warning" });
+    return;
+  }
+  const triggerNames = form.value.trigger_variables
+    .map(v => v.name.trim())
+    .filter(n => n);
+  if (new Set(triggerNames).size !== triggerNames.length) {
+    message("触发参数名不能重复", { type: "warning" });
     return;
   }
   if (undeclaredVars.value.length) {
@@ -155,6 +182,14 @@ async function save() {
       name: form.value.name.trim(),
       job_name: form.value.job_name.trim(),
       variables: form.value.variables
+        .filter(v => v.name.trim())
+        .map(v => ({
+          name: v.name.trim(),
+          label: v.label,
+          default: v.default,
+          required: v.required
+        })),
+      trigger_variables: form.value.trigger_variables
         .filter(v => v.name.trim())
         .map(v => ({
           name: v.name.trim(),
@@ -323,6 +358,57 @@ onMounted(load);
         </div>
         <div v-if="undeclaredVars.length" class="var-warn">
           config.xml 中引用了未声明的变量：{{ undeclaredVars.join(", ") }}
+        </div>
+
+        <div class="vars-header">
+          <span class="vars-title">触发参数（发布时传给 Jenkins 的参数）</span>
+          <n-button text size="tiny" type="primary" @click="addTriggerVariable">
+            + 添加触发参数
+          </n-button>
+        </div>
+        <div v-if="form.trigger_variables.length" class="var-row var-head">
+          <span class="var-name">参数名</span>
+          <span class="var-label">说明</span>
+          <span class="var-default">默认值</span>
+          <span class="var-required">必填</span>
+          <span class="var-action" />
+        </div>
+        <div v-for="(v, i) in form.trigger_variables" :key="i" class="var-row">
+          <n-input
+            v-model:value="v.name"
+            size="small"
+            placeholder="BUILD_VERSION"
+            class="var-name"
+          />
+          <n-input
+            v-model:value="v.label"
+            size="small"
+            placeholder="参数用途说明"
+            class="var-label"
+          />
+          <n-input
+            v-model:value="v.default"
+            size="small"
+            placeholder="发布时未填写则用此值"
+            class="var-default"
+          />
+          <n-switch
+            v-model:value="v.required"
+            size="small"
+            class="var-required"
+          />
+          <n-button
+            quaternary
+            circle
+            size="tiny"
+            type="error"
+            class="var-action"
+            @click="removeTriggerVariable(i)"
+          >
+            <template #icon>
+              <IconifyIconOnline icon="ri:delete-bin-6-line" />
+            </template>
+          </n-button>
         </div>
 
         <n-form-item

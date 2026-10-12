@@ -48,7 +48,7 @@ export default {
     {
       path: "/cicd/app-release",
       name: "CicdAppRelease",
-      component: () => import("@/views/common/under-construction/index.vue"),
+      component: () => import("@/views/cicd/app-release/index.vue"),
       meta: { icon: "ri:rocket-2-line", title: "应用发布", menuGroup: "应用" }
     },
     {

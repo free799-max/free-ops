@@ -711,6 +711,8 @@ export interface JenkinsJobTemplate
   /** Jenkins 上实际 job 名，留空用模板名 */
   job_name: string;
   variables: JenkinsJobTemplateVariable[];
+  /** 触发构建时传给 Jenkins 的参数定义，发布时取值 */
+  trigger_variables: JenkinsJobTemplateVariable[];
   config_xml: string;
   description: string;
   is_active: boolean;
@@ -1130,3 +1132,171 @@ export interface AppServerGroup {
 
 export const getAppServers = (id: number) =>
   http.get<R<AppServerGroup[]>, any>(`${base}/app-configs/${id}/servers/`);
+
+// ---------------- 应用发布 ----------------
+
+export type ReleasePlanStatus = "draft" | "ready" | "released";
+
+/** 发布动作：build=打包（生产先打包）/ release=发布 / back=回退 */
+export type ReleaseRecordAction = "build" | "release" | "back";
+
+export type ReleaseRecordStatus =
+  | "pending"
+  | "running"
+  | "success"
+  | "failed"
+  | "unknown";
+
+/** 发布计划列表行内嵌的最新一条发布记录摘要 */
+export interface ReleaseRecordBrief {
+  action: ReleaseRecordAction;
+  status: ReleaseRecordStatus;
+  build_url: string | null;
+  build_number: number | null;
+}
+
+/** 部署机器快照项（发布计划与发布记录共用） */
+export interface DeployHost {
+  resource: string;
+  value: string;
+  label?: string;
+}
+
+export interface ReleasePlan {
+  id: number;
+  name: string;
+  app: number;
+  app_name: string;
+  project: string;
+  system: string;
+  origin: string;
+  env: string;
+  /** 标签 / 分支，即部署版本（发布时以 TAG_BRANCH 并入 Jenkins 触发参数） */
+  tag_branch: string;
+  /** 发布使用的流水线快照，默认取应用配置的关联流水线 */
+  pipeline: number | null;
+  pipeline_name: string | null;
+  /** 触发参数取值快照（按 Job 模板 trigger_variables 定义填写） */
+  variables: Record<string, any>;
+  /**
+   * 部署机器快照（虚拟机类型发布时选择），空 = 部署配置的全部机器；
+   * 作为每次发布的默认选定机器，发布时以逗号拼接的 DEPLOY_HOSTS
+   * 固定参数传给 Jenkins
+   */
+  deploy_hosts: DeployHost[];
+  description: string;
+  status: ReleasePlanStatus;
+  latest_record: ReleaseRecordBrief | null;
+  created_by: number | null;
+  created_by_name: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReleaseRecord {
+  id: number;
+  plan: number;
+  plan_name: string;
+  /** 动作：build=打包 / release=发布 / back=回退 */
+  action: ReleaseRecordAction;
+  action_label: string;
+  /** 本次动作实际使用的标签/分支（回退时为回退到的历史版本） */
+  tag_branch: string;
+  /** 本次动作实际部署的机器快照，空 = 部署配置的全部机器 */
+  deploy_hosts: DeployHost[];
+  status: ReleaseRecordStatus;
+  jenkins_queue_url: string | null;
+  jenkins_build_url: string | null;
+  jenkins_build_number: number | null;
+  /** 实际传给 Jenkins 的参数快照 */
+  params: Record<string, any>;
+  message: string;
+  /** 触发人用户 ID */
+  triggered_by: number | null;
+  /** 触发人用户名 */
+  triggered_by_name: string | null;
+  triggered_at: string;
+  finished_at: string | null;
+}
+
+export const getReleasePlans = (params?: {
+  page?: number;
+  page_size?: number;
+  search?: string;
+  status?: string;
+  app?: number;
+  origin?: string;
+  env?: string;
+}) =>
+  http.get<R<{ total: number; list: ReleasePlan[] }>, any>(
+    `${base}/release-plans/`,
+    { params }
+  );
+
+export const createReleasePlan = (data: Partial<ReleasePlan>) =>
+  http.post<R<ReleasePlan>, any>(`${base}/release-plans/`, { data });
+
+export const updateReleasePlan = (id: number, data: Partial<ReleasePlan>) =>
+  http.request<R<ReleasePlan>>("patch", `${base}/release-plans/${id}/`, {
+    data
+  });
+
+export const deleteReleasePlan = (id: number) =>
+  http.request<R>("delete", `${base}/release-plans/${id}/`);
+
+/**
+ * 执行发布动作：build=打包 / release=发布（生产需先打包成功）/
+ * back=回退（需先发布成功并传 tag_branch 历史版本）；
+ * 生产环境打包/发布固定为发布单版本，非生产可用 tag_branch 任选版本；
+ * deploy_hosts 为本次动作选定的机器（未传沿用发布计划的选定机器）；
+ * 按 Job 模板触发参数调用 Jenkins 并创建发布记录，失败时 400 带中文 message
+ */
+export const executeReleasePlan = (
+  id: number,
+  data: {
+    action: ReleaseRecordAction;
+    tag_branch?: string;
+    deploy_hosts?: DeployHost[];
+  }
+) =>
+  http.post<R<ReleaseRecord>, any>(`${base}/release-plans/${id}/execute/`, {
+    data
+  });
+
+export const getReleaseRecords = (params: { plan: number; status?: string }) =>
+  http.get<R<ReleaseRecord[]>, any>(`${base}/release-records/`, { params });
+
+/** 回查 Jenkins，更新记录的构建状态 */
+export const refreshReleaseRecord = (id: number) =>
+  http.post<R<ReleaseRecord>, any>(`${base}/release-records/${id}/refresh/`);
+
+/** 取消排队中/执行中的发布（撤下 Jenkins 队列项或终止构建） */
+export const cancelReleaseRecord = (id: number) =>
+  http.post<R<ReleaseRecord>, any>(`${base}/release-records/${id}/cancel/`);
+
+/** 发布记录日志：增量拉取结果（Jenkins progressiveText） */
+export interface ReleaseRecordLog {
+  /** 本次新增的日志文本 */
+  text: string;
+  /** 下次轮询应传的 start 偏移 */
+  size: number;
+  /** 日志是否仍在增长（构建未结束） */
+  more: boolean;
+  /** 回查后的记录状态 */
+  status: ReleaseRecordStatus;
+}
+
+/**
+ * 增量拉取发布记录的 Jenkins 控制台日志；start 传上次响应的 size，
+ * 拉取的同时后端回查构建状态并随响应返回 status
+ */
+export const getReleaseRecordLog = (id: number, start = 0) =>
+  http.get<R<ReleaseRecordLog>, any>(`${base}/release-records/${id}/log/`, {
+    params: { start }
+  });
+
+/** 拉取应用 Git 仓库的分支与标签列表；失败时 400 带中文 message */
+export const getAppGitRefs = (id: number) =>
+  http.get<R<{ branches: string[]; tags: string[] }>, any>(
+    `${base}/app-configs/${id}/git-refs/`
+  );
