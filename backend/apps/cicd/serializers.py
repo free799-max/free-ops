@@ -23,6 +23,8 @@ from .models import (
     Pipeline,
     PipelineAtomicNode,
     PipelineTemplate,
+    ReleasePlan,
+    ReleaseRecord,
 )
 
 
@@ -549,11 +551,42 @@ class JenkinsJobTemplateSerializer(JenkinsSyncSerializerMixin):
         model = JenkinsJobTemplate
         fields = [
             "id", "instance", "instance_name", "name", "job_name",
-            "variables", "config_xml", "description", "is_active",
+            "variables", "trigger_variables", "config_xml", "description",
+            "is_active",
             *JenkinsSyncSerializerMixin.sync_fields,
             "created_by", "created_by_name", "created_at", "updated_at",
         ]
         read_only_fields = JenkinsSyncSerializerMixin.sync_read_only_fields
+
+    def validate_trigger_variables(self, value):
+        import re
+
+        if not isinstance(value, list):
+            raise serializers.ValidationError(
+                "触发参数应为定义列表 [{name, label, default, required, "
+                "description}]")
+        names = []
+        for item in value:
+            if not isinstance(item, dict):
+                raise serializers.ValidationError("触发参数定义应为对象")
+            name = str(item.get("name") or "").strip()
+            if not name:
+                raise serializers.ValidationError("触发参数名不能为空")
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+                raise serializers.ValidationError(
+                    f"触发参数名「{name}」不合法：字母或下划线开头，"
+                    "仅含字母、数字、下划线")
+            names.append(name)
+            item["name"] = name
+            item["label"] = str(item.get("label") or "")
+            item["default"] = str(item.get("default") or "")
+            item["required"] = bool(item.get("required"))
+            item["description"] = str(item.get("description") or "")
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        if dupes:
+            raise serializers.ValidationError(
+                "触发参数名不能重复：" + ", ".join(dupes))
+        return value
 
     def validate_variables(self, value):
         import re
@@ -664,3 +697,93 @@ class BuildBaseImageSerializer(serializers.ModelSerializer):
             "created_by", "created_by_name", "created_at", "updated_at",
         ]
         read_only_fields = ["created_by"]
+
+
+def normalize_deploy_hosts(value):
+    """校验并规范化部署机器列表为 [{"resource", "value", "label"}]。
+
+    发布计划与单次发布记录共用；非法输入抛 ValidationError。
+    """
+    if not isinstance(value, list):
+        raise serializers.ValidationError("部署机器应为数组")
+    hosts = []
+    for item in value:
+        if not isinstance(item, dict) or not str(
+                item.get("value") or "").strip():
+            raise serializers.ValidationError(
+                '部署机器元素应为 {"resource", "value", "label"} 对象')
+        hosts.append({
+            "resource": str(item.get("resource") or ""),
+            "value": str(item["value"]),
+            "label": str(item.get("label") or ""),
+        })
+    return hosts
+
+
+class ReleasePlanSerializer(serializers.ModelSerializer):
+    app_name = serializers.CharField(source="app.name", read_only=True)
+    project = serializers.CharField(source="app.project", read_only=True)
+    system = serializers.CharField(source="app.system", read_only=True)
+    pipeline_name = serializers.CharField(
+        source="pipeline.name", read_only=True, default=None
+    )
+    status_label = serializers.CharField(source="get_status_display",
+                                         read_only=True)
+    created_by_name = serializers.CharField(
+        source="created_by.username", read_only=True, default=None
+    )
+    latest_record = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ReleasePlan
+        fields = [
+            "id", "name", "app", "app_name", "project", "system",
+            "origin", "env", "tag_branch", "pipeline", "pipeline_name",
+            "variables", "deploy_hosts",
+            "description", "status", "status_label", "latest_record",
+            "created_by", "created_by_name", "created_at", "updated_at",
+        ]
+        read_only_fields = ["created_by"]
+        extra_kwargs = {"name": {"required": False, "allow_blank": True}}
+
+    def get_latest_record(self, obj):
+        record = obj.records.first()
+        if record is None:
+            return None
+        return {
+            "id": record.id,
+            "action": record.action,
+            "status": record.status,
+            "build_url": record.jenkins_build_url,
+            "build_number": record.jenkins_build_number,
+        }
+
+    def validate_variables(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("触发参数取值应为对象 {NAME: value}")
+        return value
+
+    def validate_deploy_hosts(self, value):
+        return normalize_deploy_hosts(value)
+
+
+class ReleaseRecordSerializer(serializers.ModelSerializer):
+    plan_name = serializers.CharField(source="plan.name", read_only=True)
+    status_label = serializers.CharField(source="get_status_display",
+                                         read_only=True)
+    action_label = serializers.CharField(source="get_action_display",
+                                         read_only=True)
+    triggered_by_name = serializers.CharField(
+        source="triggered_by.username", read_only=True, default=None
+    )
+
+    class Meta:
+        model = ReleaseRecord
+        fields = [
+            "id", "plan", "plan_name", "action", "action_label",
+            "tag_branch", "deploy_hosts", "status", "status_label",
+            "jenkins_queue_url", "jenkins_build_url", "jenkins_build_number",
+            "params", "message", "triggered_by", "triggered_by_name",
+            "triggered_at", "finished_at",
+        ]
+        read_only_fields = ["triggered_by"]

@@ -642,3 +642,94 @@ class JenkinsClient:
         job_name = template.job_name or template.name
         xml = render_job_xml(template)
         return self.create_or_update_job(job_name, xml)
+
+    # ---------- 构建触发 ----------
+
+    def _get_url(self, url):
+        """GET 完整 URL（queue/build 等 Jenkins 返回的绝对地址）。"""
+        try:
+            r = self.session.get(url, timeout=self.timeout)
+        except requests.RequestException as e:
+            raise JenkinsError(f"无法连接 Jenkins：{e}") from e
+        if r.status_code >= 400:
+            detail = self._error_detail(r.text)
+            raise JenkinsError(
+                f"Jenkins 返回 HTTP {r.status_code}"
+                + (f"：{detail}" if detail else "")
+            )
+        return r
+
+    def _post_url(self, url):
+        """POST 完整 URL（queue/build 等 Jenkins 返回的绝对地址）。"""
+        try:
+            r = self.session.post(
+                url, headers=self._headers(), timeout=self.timeout)
+        except requests.RequestException as e:
+            raise JenkinsError(f"无法连接 Jenkins：{e}") from e
+        if r.status_code >= 400:
+            detail = self._error_detail(r.text)
+            raise JenkinsError(
+                f"Jenkins 返回 HTTP {r.status_code}"
+                + (f"：{detail}" if detail else "")
+            )
+        return r
+
+    def trigger_build(self, job_name, params=None) -> str:
+        """触发构建，返回 Jenkins 队列地址（Location 响应头）。
+
+        params 非空走 buildWithParameters，否则走 build；
+        Jenkins 成功返回 201，_request 不会抛错。
+        """
+        path = self._job_path(job_name)
+        if params:
+            r = self._request("POST", f"{path}/buildWithParameters",
+                              data=params)
+        else:
+            r = self._request("POST", f"{path}/build")
+        queue_url = r.headers.get("Location")
+        if not queue_url:
+            raise JenkinsError("触发构建失败：Jenkins 未返回队列地址")
+        return queue_url
+
+    def get_queue_item(self, queue_url) -> dict:
+        """查询队列项状态：返回 {"cancelled": bool, "build_url": str|None}。"""
+        data = self._get_url(f"{queue_url.rstrip('/')}/api/json").json()
+        executable = data.get("executable") or {}
+        return {"cancelled": bool(data.get("cancelled")),
+                "build_url": executable.get("url")}
+
+    def get_build_status(self, build_url) -> dict:
+        """查询构建状态：返回 {building, result, number, duration, timestamp}。"""
+        data = self._get_url(f"{build_url.rstrip('/')}/api/json").json()
+        return {
+            "building": bool(data.get("building")),
+            "result": data.get("result"),
+            "number": data.get("number"),
+            "duration": data.get("duration"),
+            "timestamp": data.get("timestamp"),
+        }
+
+    def get_build_log(self, build_url, start=0) -> dict:
+        """增量拉取构建控制台日志（logText/progressiveText）。
+
+        返回 {"text", "size", "more"}：size 为下次轮询应传的 start 偏移，
+        more 表示日志仍在增长（构建未结束）。Jenkins 以 UTF-8 输出但
+        不带 charset，requests 会误判为 ISO-8859-1，需显式指定编码。
+        """
+        r = self._get_url(
+            f"{build_url.rstrip('/')}/logText/progressiveText"
+            f"?start={int(start)}")
+        r.encoding = "utf-8"
+        return {
+            "text": r.text,
+            "size": int(r.headers.get("X-Text-Size", start)),
+            "more": r.headers.get("X-More-Data", "").lower() == "true",
+        }
+
+    def cancel_queue_item(self, queue_url) -> None:
+        """取消排队中的构建（queue/cancelItem）。"""
+        self._post_url(f"{queue_url.rstrip('/')}/cancelItem")
+
+    def stop_build(self, build_url) -> None:
+        """终止执行中的构建（build/stop）。"""
+        self._post_url(f"{build_url.rstrip('/')}/stop")

@@ -1,5 +1,8 @@
+import re
+
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 
@@ -24,6 +27,8 @@ from .models import (
     Pipeline,
     PipelineAtomicNode,
     PipelineTemplate,
+    ReleasePlan,
+    ReleaseRecord,
 )
 from .serializers import (
     AppConfigDetailSerializer,
@@ -47,12 +52,19 @@ from .serializers import (
     PipelineAtomicNodeSerializer,
     PipelineSerializer,
     PipelineTemplateSerializer,
+    ReleasePlanSerializer,
+    ReleaseRecordSerializer,
+    normalize_deploy_hosts,
 )
 from .services import (
+    GitRefError,
     TemplateRenderError,
+    TriggerValueError,
     build_run_context,
     build_template_context,
+    build_trigger_values,
     find_instance_by_value,
+    list_git_refs,
     render_app_template,
     render_kube_manifest,
     resolve_resource_model,
@@ -355,7 +367,8 @@ class AppConfigViewSet(viewsets.ModelViewSet):
                         "is_offline"]
 
     def get_permissions(self):
-        if self.action in ("list", "retrieve", "detail_config", "servers"):
+        if self.action in ("list", "retrieve", "detail_config", "servers",
+                           "git_refs"):
             return super().get_permissions()
         return [IsAdminUser()]
 
@@ -399,6 +412,16 @@ class AppConfigViewSet(viewsets.ModelViewSet):
         from .services import resolve_system_server_groups
         app = self.get_object()
         return ok(resolve_system_server_groups(app.system))
+
+    @action(detail=True, methods=["get"], url_path="git-refs")
+    def git_refs(self, request, pk=None):
+        """列出应用 Git 仓库的分支与标签（发布表单「部署版本」下拉用）。"""
+        app = self.get_object()
+        try:
+            return ok(list_git_refs(app.git_url))
+        except GitRefError as e:
+            return fail(str(e))
+
 
     @action(detail=True, methods=["post"], url_path="apply-template")
     def apply_template(self, request, pk=None):
@@ -869,3 +892,301 @@ class CmdbResourceMappingViewSet(viewsets.GenericViewSet,
             ids.append(rel.target_id if rel.source_id == parent_id
                        else rel.source_id)
         return ids
+
+
+class ReleasePlanViewSet(viewsets.ModelViewSet):
+    """发布计划：标准 CRUD + publish 触发 Jenkins 构建。分页开启。"""
+
+    queryset = ReleasePlan.objects.select_related("app", "pipeline",
+                                                  "created_by")
+    serializer_class = ReleasePlanSerializer
+    search_fields = ["name", "app__name", "app__project", "app__system"]
+    filterset_fields = ["app", "origin", "env", "status"]
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    def perform_create(self, serializer):
+        from django.utils import timezone
+
+        pipeline = serializer.validated_data.get("pipeline")
+        app = serializer.validated_data["app"]
+        if pipeline is None:
+            pipeline = app.pipeline
+        name = (serializer.validated_data.get("name") or "").strip()
+        if not name:
+            env = serializer.validated_data.get("env") or ""
+            tag = serializer.validated_data.get("tag_branch") or ""
+            suffix = f"-{tag}" if tag else ""
+            name = (f"{app.name}-{env}{suffix}-"
+                    f"{timezone.now():%Y%m%d%H%M%S}")
+        serializer.save(created_by=self.request.user, pipeline=pipeline,
+                        name=name)
+
+    @action(detail=True, methods=["post"])
+    def execute(self, request, pk=None):
+        """执行发布动作并生成发布记录。
+
+        action: build=打包（生产创建发布单后的默认动作）/ release=发布 /
+        back=回退（需指定 tag_branch 为历史版本）。生产环境 release 前需有
+        成功的打包记录，back 前需有成功的发布记录。版本规则：生产环境
+        打包/发布固定为发布单的 tag_branch，测试等环境每次动作可用
+        tag_branch 任选版本。RELEASE_ACTION、DEPLOY_ID（发布记录 ID，
+        流水线脚本凭它回查应用配置与发布计划）、TAG_BRANCH 作为固定触发
+        参数传入；每次发布/回退可用 deploy_hosts 单独选定机器（未传时
+        沿用发布计划的选定机器，空 = 部署配置全部机器），逗号拼接为
+        DEPLOY_HOSTS 固定传入，并在发布记录上留存快照。
+        """
+        from .jenkins import JenkinsClient, JenkinsError
+
+        act = request.data.get("action") or "release"
+        if act not in ("build", "release", "back"):
+            return fail("action 仅支持 build（打包）/ release（发布）/ "
+                        "back（回退）")
+        plan = self.get_object()
+        is_prod = plan.env == "prod"
+        if act == "release" and is_prod:
+            if not plan.records.filter(action="build",
+                                       status="success").exists():
+                return fail("生产环境发布前需要先完成一次成功的打包")
+        tag_branch = plan.tag_branch
+        if act == "back":
+            if not plan.records.filter(action="release",
+                                       status="success").exists():
+                return fail("回退前需要先完成一次成功的发布")
+            tag_branch = (request.data.get("tag_branch") or "").strip()
+            if not tag_branch:
+                return fail("回退必须选择要回退到的历史版本（tag_branch）")
+            if tag_branch == plan.tag_branch:
+                return fail("回退版本不能与当前版本相同")
+        elif not is_prod:
+            # 非生产环境每次打包/发布可任选版本，缺省用发布单的版本
+            tag_branch = ((request.data.get("tag_branch") or "").strip()
+                          or plan.tag_branch)
+        # 部署机器：每次动作可单独选择，未传时沿用发布计划选定的机器
+        req_hosts = request.data.get("deploy_hosts")
+        try:
+            hosts = (plan.deploy_hosts or []) if req_hosts is None \
+                else normalize_deploy_hosts(req_hosts)
+        except ValidationError as e:
+            detail = e.detail
+            msg = (str(detail[0]) if isinstance(detail, list) and detail
+                   else str(detail))
+            return fail(msg)
+        app = plan.app
+        pipeline = plan.pipeline if plan.pipeline_id else app.pipeline
+        if pipeline is None:
+            return fail("发布计划未关联流水线，且应用配置也未关联流水线")
+        instance = pipeline.jenkins_instance
+        if instance is None:
+            return fail(f"流水线「{pipeline.name}」未选择 Jenkins 接入平台")
+        if not instance.is_active:
+            return fail(f"Jenkins 接入平台「{instance.name}」未启用")
+        template = pipeline.job_template
+        if template is None:
+            return fail(f"流水线「{pipeline.name}」未关联 Job 模板，"
+                        "请先在流水线中配置")
+        if not template.is_active:
+            return fail(f"Job 模板「{template.name}」未启用")
+        # 先落发布记录：DEPLOY_ID（记录 ID）要作为触发参数传给 Jenkins，
+        # 流水线脚本凭它回查本次发布的应用配置与发布计划
+        record = ReleaseRecord.objects.create(
+            plan=plan, action=act, tag_branch=tag_branch,
+            deploy_hosts=hosts, status="pending",
+            triggered_by=request.user)
+        overrides = dict(plan.variables or {})
+        overrides["RELEASE_ACTION"] = act
+        overrides["DEPLOY_ID"] = str(record.id)
+        if tag_branch:
+            overrides["TAG_BRANCH"] = tag_branch
+        # 本次动作选定机器（空 = 部署配置的全部机器）以逗号拼接传入
+        deploy_hosts = ",".join(
+            str(h["value"]) for h in hosts
+            if isinstance(h, dict) and str(h.get("value") or "").strip())
+        if deploy_hosts:
+            overrides["DEPLOY_HOSTS"] = deploy_hosts
+        try:
+            params = build_trigger_values(template, app, plan.origin,
+                                          plan.env, overrides)
+        except TriggerValueError as e:
+            record.status = "failed"
+            record.message = str(e)
+            record.save(update_fields=["status", "message"])
+            return fail(str(e))
+        # RELEASE_ACTION / DEPLOY_ID / TAG_BRANCH 是发布语义的固定参数，
+        # 无论模板是否声明都传递（Jenkins 会忽略 Job 未定义的参数）；
+        # 同时保证 params 非空——参数化 Job 对空提交会报 400
+        # "Nothing is submitted"
+        params["RELEASE_ACTION"] = act
+        params["DEPLOY_ID"] = str(record.id)
+        if tag_branch:
+            params["TAG_BRANCH"] = tag_branch
+        if deploy_hosts:
+            params["DEPLOY_HOSTS"] = deploy_hosts
+        try:
+            queue_url = JenkinsClient(instance).trigger_build(app.name,
+                                                              params)
+        except JenkinsError as e:
+            record.status = "failed"
+            record.params = params
+            record.message = str(e)
+            record.save(update_fields=["status", "params", "message"])
+            return fail(f"触发构建失败：{e}")
+        record.jenkins_queue_url = queue_url
+        record.params = params
+        record.save(update_fields=["jenkins_queue_url", "params"])
+        if act in ("release", "back"):
+            plan.status = "released"
+            plan.save(update_fields=["status", "updated_at"])
+        msg = {"build": "已触发打包", "release": "已触发发布",
+               "back": "已触发回退"}[act]
+        return ok(ReleaseRecordSerializer(record).data, msg,
+                  status.HTTP_201_CREATED)
+
+
+class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
+    """发布记录：列表（?plan= 过滤）+ refresh 回查 Jenkins 构建状态。"""
+
+    queryset = ReleaseRecord.objects.select_related(
+        "plan", "plan__app", "plan__pipeline", "triggered_by")
+    serializer_class = ReleaseRecordSerializer
+    pagination_class = None
+    filterset_fields = ["plan", "status"]
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve", "log"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    @action(detail=True, methods=["get"])
+    def log(self, request, pk=None):
+        """拉取 Jenkins 构建控制台日志（增量轮询）。
+
+        查询参数 start 为日志偏移（响应的 size 字段回传）；排队中尚无
+        构建地址时先推进队列状态。返回 {text, size, more, status}，
+        拉取日志的同时回查构建状态，前端凭 status/more 停止轮询。
+        """
+        from django.utils import timezone
+
+        from .jenkins import JenkinsClient, JenkinsError
+
+        record = self.get_object()
+        plan = record.plan
+        pipeline = plan.pipeline if plan.pipeline_id else plan.app.pipeline
+        instance = pipeline.jenkins_instance if pipeline else None
+        if instance is None:
+            return fail("发布计划未关联 Jenkins 接入平台，无法拉取日志")
+        if not record.jenkins_queue_url and not record.jenkins_build_url:
+            return fail("该记录缺少 Jenkins 队列/构建地址，无法拉取日志")
+        client = JenkinsClient(instance)
+        try:
+            if not record.jenkins_build_url:
+                self._refresh_queue(record, client)
+                record.save()
+            if not record.jenkins_build_url:
+                return ok({"text": "", "size": 0, "more": True,
+                           "status": record.status})
+            start = int(request.query_params.get("start") or 0)
+            data = client.get_build_log(record.jenkins_build_url, start)
+            self._refresh_build(record, client)
+        except JenkinsError as e:
+            return fail(f"查询 Jenkins 失败：{e}")
+        record.finished_at = record.finished_at or (
+            timezone.now() if record.status in ("success", "failed")
+            else None)
+        record.save()
+        data["status"] = record.status
+        return ok(data)
+
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        """取消发布：排队中撤下队列项，执行中终止构建，记录置为失败。"""
+        from django.utils import timezone
+
+        from .jenkins import JenkinsClient, JenkinsError
+
+        record = self.get_object()
+        if record.status not in ("pending", "running"):
+            return fail("仅排队中/执行中的发布可以取消")
+        plan = record.plan
+        pipeline = plan.pipeline if plan.pipeline_id else plan.app.pipeline
+        instance = pipeline.jenkins_instance if pipeline else None
+        if instance is None:
+            return fail("发布计划未关联 Jenkins 接入平台，无法取消")
+        if not record.jenkins_queue_url and not record.jenkins_build_url:
+            return fail("该记录缺少 Jenkins 队列/构建地址，无法取消")
+        client = JenkinsClient(instance)
+        try:
+            if record.jenkins_build_url:
+                client.stop_build(record.jenkins_build_url)
+            else:
+                client.cancel_queue_item(record.jenkins_queue_url)
+        except JenkinsError as e:
+            return fail(f"取消失败：{e}")
+        record.status = "failed"
+        record.message = f"已由 {request.user.username} 手动取消"
+        record.finished_at = timezone.now()
+        record.save()
+        return ok(self.get_serializer(record).data)
+
+    @action(detail=True, methods=["post"])
+    def refresh(self, request, pk=None):
+        """回查 Jenkins 状态：排队阶段查队列项，有构建地址后查构建状态。"""
+        from django.utils import timezone
+
+        from .jenkins import JenkinsClient, JenkinsError
+
+        record = self.get_object()
+        plan = record.plan
+        pipeline = plan.pipeline if plan.pipeline_id else plan.app.pipeline
+        instance = pipeline.jenkins_instance if pipeline else None
+        if instance is None:
+            return fail("发布计划未关联 Jenkins 接入平台，无法刷新状态")
+        if not record.jenkins_queue_url and not record.jenkins_build_url:
+            return fail("该记录缺少 Jenkins 队列/构建地址，无法刷新")
+        client = JenkinsClient(instance)
+        try:
+            if record.jenkins_build_url:
+                self._refresh_build(record, client)
+            else:
+                self._refresh_queue(record, client)
+        except JenkinsError as e:
+            return fail(f"查询 Jenkins 失败：{e}")
+        record.finished_at = record.finished_at or (
+            timezone.now() if record.status in ("success", "failed")
+            else None)
+        record.save()
+        return ok(self.get_serializer(record).data)
+
+    @staticmethod
+    def _refresh_queue(record, client):
+        """queue 阶段：取到 executable 则进入执行中，取消则失败。"""
+        item = client.get_queue_item(record.jenkins_queue_url)
+        if item["cancelled"]:
+            record.status = "failed"
+            record.message = "构建已在 Jenkins 队列中取消"
+        elif item["build_url"]:
+            record.jenkins_build_url = item["build_url"]
+            record.status = "running"
+            match = re.search(r"/(\d+)/?$", item["build_url"])
+            if match:
+                record.jenkins_build_number = int(match.group(1))
+
+    @staticmethod
+    def _refresh_build(record, client):
+        """build 阶段：building→执行中，SUCCESS→成功，FAILURE/ABORTED→失败。"""
+        st = client.get_build_status(record.jenkins_build_url)
+        if st["number"]:
+            record.jenkins_build_number = st["number"]
+        if st["building"]:
+            record.status = "running"
+        elif st["result"] == "SUCCESS":
+            record.status = "success"
+        elif st["result"] in ("FAILURE", "ABORTED"):
+            record.status = "failed"
+            record.message = f"Jenkins 构建结果: {st['result']}"
+        else:
+            record.status = "unknown"
+            record.message = f"Jenkins 构建结果: {st['result'] or '无'}"

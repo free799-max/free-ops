@@ -587,6 +587,12 @@ class JenkinsJobTemplate(JenkinsSyncMixin):
                                 help_text="Jenkins 上实际的 job 名，留空用模板名称")
     variables = models.JSONField("变量", default=dict,
                                  help_text="config_xml 中 {{key}} 占位符的取值")
+    trigger_variables = models.JSONField(
+        "触发参数", default=list,
+        help_text="触发构建时传给 Jenkins 的参数定义，元素形如 "
+                  "{name, label, default, required, description}；"
+                  "default 支持 {{变量}} 占位符（内置变量或发布计划变量，"
+                  "如 {{TAG_BRANCH}}、{{ORIGIN}}）")
     config_xml = models.TextField("config.xml 模板")
     description = models.CharField("描述", max_length=255, blank=True,
                                    default="")
@@ -874,3 +880,101 @@ class CmdbResourceMapping(models.Model):
 
     def __str__(self):
         return f"{self.get_key_display()} -> {self.model or '默认'}"
+
+
+class ReleasePlan(models.Model):
+    """发布计划：应用 × 区域 × 环境的一次发布定义（含触发参数取值快照）。
+
+    pipeline 为创建时从 app.pipeline 快照下来的流水线，发布时使用；
+    应用配置后续改关联流水线不影响已建计划。
+    """
+
+    STATUS_CHOICES = [("draft", "草稿"), ("ready", "待发布"),
+                      ("released", "已发布")]
+
+    name = models.CharField("计划名称", max_length=128)
+    app = models.ForeignKey(AppConfig, on_delete=models.CASCADE,
+                            related_name="release_plans",
+                            verbose_name="应用配置")
+    origin = models.CharField("部署区域", max_length=64)
+    env = models.CharField("环境", max_length=64)
+    tag_branch = models.CharField("标签/分支", max_length=255, blank=True,
+                                  default="",
+                                  help_text="发布用的 git 标签或分支名；"
+                                            "触发构建时以 TAG_BRANCH 参数传入")
+    pipeline = models.ForeignKey(
+        Pipeline, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="release_plans", verbose_name="流水线",
+        help_text="创建时默认取应用配置关联的流水线，快照保存")
+    variables = models.JSONField("触发参数取值", default=dict,
+                                 help_text="触发参数取值快照 {NAME: value}")
+    deploy_hosts = models.JSONField(
+        "部署机器", default=list, blank=True,
+        help_text="本次发布的目标机器快照 "
+                  '[{"resource": "vm"|"physical_machine"|"cloud_vm", '
+                  '"value": "CMDB 实例标识值", "label": "展示名"}]；'
+                  "空 = 按部署配置的全部机器")
+    description = models.CharField("描述", max_length=255, blank=True,
+                                   default="")
+    status = models.CharField("状态", max_length=16,
+                              choices=STATUS_CHOICES, default="draft")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="release_plans",
+        verbose_name="创建人",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+
+    def __str__(self):
+        return self.name
+
+
+class ReleaseRecord(models.Model):
+    """发布记录：一次 打包/发布/回退 触发产生的 Jenkins 构建追踪记录。"""
+
+    STATUS_CHOICES = [("pending", "排队中"), ("running", "执行中"),
+                      ("success", "成功"), ("failed", "失败"),
+                      ("unknown", "未知")]
+    ACTION_CHOICES = [("build", "打包"), ("release", "发布"),
+                      ("back", "回退")]
+
+    plan = models.ForeignKey(ReleasePlan, on_delete=models.CASCADE,
+                             related_name="records", verbose_name="发布计划")
+    action = models.CharField("动作", max_length=16,
+                              choices=ACTION_CHOICES, default="release")
+    tag_branch = models.CharField("标签/分支快照", max_length=255, blank=True,
+                                  default="",
+                                  help_text="本次动作实际使用的 git 标签/分支；"
+                                            "回退时为回退到的历史版本")
+    deploy_hosts = models.JSONField(
+        "部署机器快照", default=list, blank=True,
+        help_text="本次动作实际部署的机器 [{resource, value, label}]；"
+                  "空 = 部署配置的全部机器")
+    status = models.CharField("状态", max_length=16,
+                              choices=STATUS_CHOICES, default="pending")
+    jenkins_queue_url = models.CharField("Jenkins 队列地址", max_length=512,
+                                         blank=True, default="")
+    jenkins_build_url = models.CharField("Jenkins 构建地址", max_length=512,
+                                         blank=True, default="")
+    jenkins_build_number = models.PositiveIntegerField(
+        "Jenkins 构建号", null=True, blank=True)
+    params = models.JSONField("触发参数快照", default=dict,
+                              help_text="实际传给 Jenkins 的参数 {NAME: value}")
+    message = models.TextField("信息", blank=True, default="")
+    triggered_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="release_records",
+        verbose_name="触发人",
+    )
+    triggered_at = models.DateTimeField("触发时间", auto_now_add=True)
+    finished_at = models.DateTimeField("结束时间", null=True, blank=True)
+
+    class Meta:
+        ordering = ["-id"]
+
+    def __str__(self):
+        return f"{self.plan.name} #{self.jenkins_build_number or '-'}"

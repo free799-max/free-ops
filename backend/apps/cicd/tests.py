@@ -1,5 +1,6 @@
 """应用模板 Jinja 渲染、资源清单渲染与容器模板的测试。"""
 
+from types import SimpleNamespace
 from unittest import mock
 
 import yaml
@@ -23,9 +24,13 @@ from .models import (
     JenkinsInstance,
     JenkinsJobTemplate,
     Pipeline,
+    ReleasePlan,
+    ReleaseRecord,
 )
 from .services import (
     TemplateRenderError,
+    TriggerValueError,
+    build_trigger_values,
     render_app_template,
     render_config_value,
     render_jinja,
@@ -97,6 +102,59 @@ class JinjaFilterTests(TestCase):
     def test_quote(self):
         self.assertEqual(render_jinja('{{ V | quote }}', {"V": "a b"}),
                          '"a b"')
+
+
+class BuildTriggerValuesTests(TestCase):
+    def make_app(self):
+        return SimpleNamespace(
+            project="ops", system="monitor", name="ops/monitor/kube",
+            git_url="https://git.example.com/ops/monitor/kube.git",
+            release_type="kube", dev_language="go", dev_stage="",
+            gray_type="", build_region="", build_version="")
+
+    def make_tpl(self, trigger_variables):
+        return JenkinsJobTemplate(name="build-deploy", config_xml="<project/>",
+                                  trigger_variables=trigger_variables)
+
+    def test_name_matches_builtin(self):
+        tpl = self.make_tpl([{"name": "env"}, {"name": "APP_NAME"}])
+        values = build_trigger_values(self.make_tpl([]), self.make_app())
+        self.assertEqual(values, {})
+        values = build_trigger_values(tpl, self.make_app(), env="test")
+        self.assertEqual(values, {"env": "test",
+                                  "APP_NAME": "ops/monitor/kube"})
+
+    def test_default_placeholder_rendered(self):
+        tpl = self.make_tpl([
+            {"name": "branch_tag", "default": "{{ TAG_BRANCH }}"},
+            {"name": "region", "default": "{{ORIGIN}}"},
+        ])
+        values = build_trigger_values(tpl, self.make_app(),
+                                      origin="cn-north-4",
+                                      overrides={"TAG_BRANCH": "v1.2.3"})
+        self.assertEqual(values, {"branch_tag": "v1.2.3",
+                                  "region": "cn-north-4"})
+
+    def test_overrides_beat_default(self):
+        tpl = self.make_tpl([{"name": "region", "default": "{{ORIGIN}}"}])
+        values = build_trigger_values(tpl, self.make_app(), origin="cn",
+                                      overrides={"region": "hk"})
+        self.assertEqual(values, {"region": "hk"})
+
+    def test_unknown_placeholder_rejected(self):
+        tpl = self.make_tpl([{"name": "region", "default": "{{NOPE}}"}])
+        with self.assertRaises(TriggerValueError):
+            build_trigger_values(tpl, self.make_app())
+
+    def test_required_without_value_rejected(self):
+        tpl = self.make_tpl([{"name": "region", "required": True}])
+        with self.assertRaises(TriggerValueError):
+            build_trigger_values(tpl, self.make_app())
+
+    def test_empty_optional_param_omitted(self):
+        tpl = self.make_tpl([{"name": "deploy_id", "default": ""}])
+        self.assertEqual(
+            build_trigger_values(tpl, self.make_app()), {})
 
 
 class RenderAppTemplateTests(TestCase):
@@ -998,6 +1056,300 @@ class AppConfigJenkinsSyncTests(APITestCase):
             f"/api/cicd/app-configs/{app.id}/sync-jenkins/")
         self.assertNotEqual(resp.data["code"], 0)
         self.assertIn("接入平台", resp.data["message"])
+
+
+class ReleasePlanExecuteTests(APITestCase):
+    """发布执行：固定参数 DEPLOY_ID/RELEASE_ACTION/TAG_BRANCH 与记录落库。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_superuser(
+            username="admin", password="admin123", nickname="管理员")
+        cls.instance = JenkinsInstance.objects.create(
+            name="jenkins-a", base_url="http://jenkins.local",
+            username="u", api_token="t")
+        cls.job_template = JenkinsJobTemplate.objects.create(
+            instance=cls.instance, name="发布模板",
+            trigger_variables=[
+                {"name": "deploy_id", "default": "{{DEPLOY_ID}}",
+                 "required": True},
+                {"name": "branch_tag", "default": "{{TAG_BRANCH}}"},
+                {"name": "region", "default": "{{ORIGIN}}",
+                 "required": True},
+                {"name": "env", "default": "{{ENV}}", "required": True},
+            ],
+            config_xml="<project/>")
+        cls.pipeline = Pipeline.objects.create(
+            name="流水线A", jenkins_instance=cls.instance,
+            job_template=cls.job_template)
+        cls.app = AppConfig.objects.create(
+            name="shop/order/server", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="server", dev_language="java",
+            pipeline=cls.pipeline)
+        cls.plan = ReleasePlan.objects.create(
+            name="p1", app=cls.app, origin="cn-north-4", env="test",
+            tag_branch="v1.0.0", pipeline=cls.pipeline,
+            created_by=cls.admin)
+
+    def setUp(self):
+        resp = self.client.post(
+            "/api/auth/login/",
+            {"username": "admin", "password": "admin123"})
+        token = resp.data["data"]["accessToken"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def execute(self, **data):
+        return self.client.post(
+            f"/api/cicd/release-plans/{self.plan.id}/execute/",
+            data, format="json")
+
+    def test_execute_passes_fixed_params_and_records(self):
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/1/"
+            resp = self.execute(action="release")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        record = ReleaseRecord.objects.get(id=resp.data["data"]["id"])
+        args, _ = client.trigger_build.call_args
+        self.assertEqual(args[0], "shop/order/server")
+        params = args[1]
+        self.assertEqual(params["DEPLOY_ID"], str(record.id))
+        self.assertEqual(params["RELEASE_ACTION"], "release")
+        self.assertEqual(params["TAG_BRANCH"], "v1.0.0")
+        self.assertEqual(params["deploy_id"], str(record.id))
+        self.assertEqual(params["branch_tag"], "v1.0.0")
+        self.assertEqual(params["region"], "cn-north-4")
+        self.assertEqual(params["env"], "test")
+        self.assertEqual(record.params, params)
+        self.assertEqual(record.jenkins_queue_url,
+                         "http://jenkins.local/queue/item/1/")
+
+    def test_execute_passes_selected_deploy_hosts(self):
+        self.plan.deploy_hosts = [
+            {"resource": "vm", "value": "10.0.0.1", "label": "app-01"},
+            {"resource": "cloud_vm", "value": "10.0.0.2", "label": "app-02"},
+        ]
+        self.plan.save(update_fields=["deploy_hosts"])
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/1/"
+            resp = self.execute(action="release")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        params = client.trigger_build.call_args[0][1]
+        self.assertEqual(params["DEPLOY_HOSTS"], "10.0.0.1,10.0.0.2")
+
+    def test_execute_per_record_deploy_hosts_override(self):
+        """每次发布可单独选机器：覆盖计划选定机器并在记录上留快照。"""
+        self.plan.deploy_hosts = [
+            {"resource": "vm", "value": "10.0.0.1", "label": "app-01"},
+        ]
+        self.plan.save(update_fields=["deploy_hosts"])
+        hosts = [{"resource": "vm", "value": "10.0.0.9", "label": "app-09"}]
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/1/"
+            resp = self.execute(action="release", deploy_hosts=hosts)
+        self.assertEqual(resp.status_code, 201, resp.data)
+        record = ReleaseRecord.objects.get(id=resp.data["data"]["id"])
+        self.assertEqual(record.deploy_hosts, hosts)
+        params = client.trigger_build.call_args[0][1]
+        self.assertEqual(params["DEPLOY_HOSTS"], "10.0.0.9")
+
+    def test_execute_test_env_allows_custom_tag_branch(self):
+        """非生产环境每次发布可任选版本。"""
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/1/"
+            resp = self.execute(action="release", tag_branch="origin/dev")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        record = ReleaseRecord.objects.get(id=resp.data["data"]["id"])
+        self.assertEqual(record.tag_branch, "origin/dev")
+        params = client.trigger_build.call_args[0][1]
+        self.assertEqual(params["TAG_BRANCH"], "origin/dev")
+
+    def test_execute_prod_fixes_tag_branch(self):
+        """生产环境发布固定为发布单版本，忽略请求里的 tag_branch。"""
+        self.plan.env = "prod"
+        self.plan.save(update_fields=["env"])
+        ReleaseRecord.objects.create(plan=self.plan, action="build",
+                                     status="success")
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/1/"
+            resp = self.execute(action="release", tag_branch="v9.9.9")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        record = ReleaseRecord.objects.get(id=resp.data["data"]["id"])
+        self.assertEqual(record.tag_branch, "v1.0.0")
+        params = client.trigger_build.call_args[0][1]
+        self.assertEqual(params["TAG_BRANCH"], "v1.0.0")
+
+    def test_execute_invalid_deploy_hosts_rejected(self):
+        resp = self.execute(action="release", deploy_hosts=[{"value": ""}])
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("部署机器", resp.data["message"])
+
+    def test_trigger_failure_marks_record_failed(self):
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.side_effect = JenkinsError("boom")
+            resp = self.execute(action="release")
+        self.assertNotEqual(resp.data["code"], 0)
+        record = ReleaseRecord.objects.get()
+        self.assertEqual(record.status, "failed")
+
+
+class ReleaseRecordLogTests(APITestCase):
+    """发布日志：/log 增量拉取 Jenkins 控制台输出并顺带回查状态。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_superuser(
+            username="admin", password="admin123", nickname="管理员")
+        cls.instance = JenkinsInstance.objects.create(
+            name="jenkins-a", base_url="http://jenkins.local",
+            username="u", api_token="t")
+        cls.pipeline = Pipeline.objects.create(
+            name="流水线A", jenkins_instance=cls.instance)
+        cls.app = AppConfig.objects.create(
+            name="shop/order/server", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="server", dev_language="java",
+            pipeline=cls.pipeline)
+        cls.plan = ReleasePlan.objects.create(
+            name="p1", app=cls.app, origin="cn-north-4", env="test",
+            tag_branch="v1.0.0", pipeline=cls.pipeline,
+            created_by=cls.admin)
+
+    def setUp(self):
+        resp = self.client.post(
+            "/api/auth/login/",
+            {"username": "admin", "password": "admin123"})
+        token = resp.data["data"]["accessToken"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def make_record(self, **kwargs):
+        return ReleaseRecord.objects.create(
+            plan=self.plan, action="release", tag_branch="v1.0.0",
+            triggered_by=self.admin, **kwargs)
+
+    def test_log_incremental_and_status_refresh(self):
+        record = self.make_record(
+            status="running",
+            jenkins_build_url="http://jenkins.local/job/a/3/")
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.get_build_log.return_value = {
+                "text": "hello\nworld\n", "size": 12, "more": False}
+            client.get_build_status.return_value = {
+                "building": False, "result": "SUCCESS", "number": 3,
+                "duration": 1000, "timestamp": 1}
+            resp = self.client.get(
+                f"/api/cicd/release-records/{record.id}/log/?start=0")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        data = resp.data["data"]
+        self.assertEqual(data["text"], "hello\nworld\n")
+        self.assertEqual(data["size"], 12)
+        self.assertFalse(data["more"])
+        self.assertEqual(data["status"], "success")
+        client.get_build_log.assert_called_once_with(
+            "http://jenkins.local/job/a/3/", 0)
+        record.refresh_from_db()
+        self.assertEqual(record.status, "success")
+        self.assertIsNotNone(record.finished_at)
+
+    def test_log_while_queued(self):
+        record = self.make_record(
+            status="pending",
+            jenkins_queue_url="http://jenkins.local/queue/item/9/")
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.get_queue_item.return_value = {
+                "cancelled": False, "build_url": None}
+            resp = self.client.get(
+                f"/api/cicd/release-records/{record.id}/log/")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        data = resp.data["data"]
+        self.assertEqual(data["text"], "")
+        self.assertTrue(data["more"])
+        self.assertEqual(data["status"], "pending")
+
+
+class ReleaseRecordCancelTests(APITestCase):
+    """取消发布：/cancel 排队撤队列、执行中停构建，记录置为失败。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_superuser(
+            username="admin", password="admin123", nickname="管理员")
+        cls.instance = JenkinsInstance.objects.create(
+            name="jenkins-a", base_url="http://jenkins.local",
+            username="u", api_token="t")
+        cls.pipeline = Pipeline.objects.create(
+            name="流水线A", jenkins_instance=cls.instance)
+        cls.app = AppConfig.objects.create(
+            name="shop/order/server", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="server", dev_language="java",
+            pipeline=cls.pipeline)
+        cls.plan = ReleasePlan.objects.create(
+            name="p1", app=cls.app, origin="cn-north-4", env="test",
+            tag_branch="v1.0.0", pipeline=cls.pipeline,
+            created_by=cls.admin)
+
+    def setUp(self):
+        resp = self.client.post(
+            "/api/auth/login/",
+            {"username": "admin", "password": "admin123"})
+        token = resp.data["data"]["accessToken"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def make_record(self, **kwargs):
+        return ReleaseRecord.objects.create(
+            plan=self.plan, action="release", tag_branch="v1.0.0",
+            triggered_by=self.admin, **kwargs)
+
+    def test_cancel_queued_record(self):
+        record = self.make_record(
+            status="pending",
+            jenkins_queue_url="http://jenkins.local/queue/item/9/")
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            resp = self.client.post(
+                f"/api/cicd/release-records/{record.id}/cancel/")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        client.cancel_queue_item.assert_called_once_with(
+            "http://jenkins.local/queue/item/9/")
+        record.refresh_from_db()
+        self.assertEqual(record.status, "failed")
+        self.assertIn("取消", record.message)
+        self.assertIsNotNone(record.finished_at)
+
+    def test_cancel_running_record(self):
+        record = self.make_record(
+            status="running",
+            jenkins_queue_url="http://jenkins.local/queue/item/9/",
+            jenkins_build_url="http://jenkins.local/job/a/3/")
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            resp = self.client.post(
+                f"/api/cicd/release-records/{record.id}/cancel/")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        client.stop_build.assert_called_once_with(
+            "http://jenkins.local/job/a/3/")
+        record.refresh_from_db()
+        self.assertEqual(record.status, "failed")
+
+    def test_cancel_finished_record_rejected(self):
+        record = self.make_record(status="success")
+        resp = self.client.post(
+            f"/api/cicd/release-records/{record.id}/cancel/")
+        self.assertEqual(resp.data["code"], 400, resp.data)
 
 
 class _FakeResponse:

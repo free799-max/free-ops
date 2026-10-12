@@ -22,6 +22,8 @@ from .views import (
     PipelineAtomicNodeViewSet,
     PipelineTemplateViewSet,
     PipelineViewSet,
+    ReleasePlanViewSet,
+    ReleaseRecordViewSet,
 )
 
 router = DefaultRouter()
@@ -57,5 +59,8 @@ router.register("base-images", BuildBaseImageViewSet,
                 basename="build-base-image")
 router.register("resource-mappings", CmdbResourceMappingViewSet,
                 basename="resource-mapping")
+router.register("release-plans", ReleasePlanViewSet, basename="release-plan")
+router.register("release-records", ReleaseRecordViewSet,
+                basename="release-record")
 
 urlpatterns = [path("", include(router.urls))]

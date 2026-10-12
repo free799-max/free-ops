@@ -345,6 +345,161 @@ def build_template_context(app, origin=None, env=None, params=None):
     return ctx
 
 
+class TriggerValueError(Exception):
+    """触发构建参数取值失败（必填参数无值等），message 可直接展示。"""
+
+
+# 触发参数默认值中的 {{ VAR }} 占位符（与 Job config.xml 变量语法一致）
+TRIGGER_DEFAULT_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+
+
+def _render_trigger_default(name, text, values):
+    """渲染触发参数默认值中的 {{ VAR }} 占位符，未知变量抛错。"""
+    def repl(match):
+        key = match.group(1)
+        if key not in values:
+            raise TriggerValueError(
+                f"触发参数 {name} 的默认值引用了未知变量: {key}")
+        value = values[key]
+        return "" if value is None else str(value)
+
+    return TRIGGER_DEFAULT_RE.sub(repl, text)
+
+
+def build_trigger_values(template, app, origin=None, env=None,
+                         overrides=None):
+    """组装触发 Jenkins 构建的参数取值，返回 {NAME: value}。
+
+    取值优先级（后者覆盖前者）：模板 trigger_variables 各定义的
+    default → build_template_context 内置变量（含小写别名）→
+    发布计划 overrides。default 支持 {{VAR}} 占位符，渲染上下文为
+    内置变量 + overrides（如 {{TAG_BRANCH}}、{{ORIGIN}}），未知
+    变量抛 TriggerValueError。声明为 required 且无值的参数抛
+    TriggerValueError；返回的 dict 仅含模板声明的触发参数名。
+    """
+    defs = [item for item in template.trigger_variables or []
+            if isinstance(item, dict) and str(item.get("name") or "").strip()]
+    ctx = build_template_context(app, origin, env)
+    values = dict(ctx)
+    values.update({k.lower(): v for k, v in ctx.items()})
+    values.update(overrides or {})
+    for item in defs:
+        default = item.get("default")
+        if default in (None, "") or item["name"] in values:
+            continue
+        values[item["name"]] = _render_trigger_default(
+            item["name"], str(default), values)
+    result = {}
+    errors = []
+    for item in defs:
+        name = item["name"]
+        value = values.get(name)
+        if value in (None, ""):
+            if item.get("required"):
+                errors.append(f"缺少必填参数: {item.get('label') or name}")
+            continue
+        result[name] = value
+    if errors:
+        raise TriggerValueError("；".join(errors))
+    return result
+
+
+class GitRefError(Exception):
+    """查询远程 Git 仓库分支/标签失败，message 可直接展示（不含凭据）。"""
+
+
+def _git_auth_url(git_url, config):
+    """把凭据注入 http(s) 仓库地址；不适用于 http(s) 时原样返回。
+
+    返回的地址含明文凭据，仅用于子进程调用，不得写日志或错误消息。
+    """
+    from urllib.parse import quote
+
+    if not git_url.startswith(("http://", "https://")):
+        return git_url
+    credential = config.credential or ""
+    if not credential:
+        return git_url
+    scheme, rest = git_url.split("://", 1)
+    if config.auth_type == "token":
+        if config.username:
+            auth = f"{quote(config.username, safe='')}:{quote(credential, safe='')}"
+        elif config.provider == "gitlab":
+            auth = f"oauth2:{quote(credential, safe='')}"
+        else:
+            auth = quote(credential, safe="")
+    elif config.auth_type == "password":
+        auth = (f"{quote(config.username, safe='')}:"
+                f"{quote(credential, safe='')}")
+    else:
+        return git_url
+    return f"{scheme}://{auth}@{rest}"
+
+
+def list_git_refs(git_url):
+    """列出远程仓库的分支与标签，返回 {"branches": [...], "tags": [...]}。
+
+    凭据取自默认且启用的 GitConfig（无默认则取第一个启用的）：token/
+    password 注入 http(s) 地址，ssh_key 写入临时文件并设
+    GIT_SSH_COMMAND（用完删除）。凭据只用于子进程，不出现在错误消息里。
+    失败抛 GitRefError。
+    """
+    import os
+    import subprocess
+    import tempfile
+
+    from .models import GitConfig
+
+    config = (GitConfig.objects.filter(is_default=True, is_active=True)
+              .first()
+              or GitConfig.objects.filter(is_active=True).first())
+    url = git_url
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    key_path = None
+    if config is not None:
+        if config.auth_type == "ssh_key" and config.credential \
+                and not git_url.startswith(("http://", "https://")):
+            fd, key_path = tempfile.mkstemp(prefix="freeops_gitkey_")
+            try:
+                os.write(fd, config.credential.encode())
+            finally:
+                os.close(fd)
+            os.chmod(key_path, 0o600)
+            env["GIT_SSH_COMMAND"] = (
+                f"ssh -i {key_path} -o BatchMode=yes"
+                " -o StrictHostKeyChecking=no")
+        else:
+            url = _git_auth_url(git_url, config)
+    try:
+        proc = subprocess.run(
+            ["git", "ls-remote", "--heads", "--tags", url],
+            capture_output=True, text=True, timeout=15, env=env)
+    except FileNotFoundError:
+        raise GitRefError("服务器未安装 git 命令") from None
+    except subprocess.TimeoutExpired:
+        raise GitRefError("查询远程仓库超时（15 秒）") from None
+    finally:
+        if key_path is not None:
+            os.unlink(key_path)
+    if proc.returncode != 0:
+        # stderr 可能回显含凭据的地址，先剔除
+        detail = (proc.stderr or "").replace(url, git_url)
+        detail = " ".join(detail.split())[:300]
+        raise GitRefError(
+            f"查询远程仓库失败：{detail or f'git 退出码 {proc.returncode}'}")
+    branches, tags = [], []
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2:
+            continue
+        ref = parts[1]
+        if ref.startswith("refs/heads/"):
+            branches.append(ref[len("refs/heads/"):])
+        elif ref.startswith("refs/tags/") and not ref.endswith("^{}"):
+            tags.append(ref[len("refs/tags/"):])
+    return {"branches": branches, "tags": tags}
+
+
 def sync_app_jenkins_job(app, old_name=None):
     """创建/编辑应用配置后同步 Jenkins Job（Job 名 = 配置名称）。
 
