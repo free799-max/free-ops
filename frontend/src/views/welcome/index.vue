@@ -55,7 +55,7 @@ const modules: PlatformModule[] = [
       { name: "关系图谱", status: "done", path: "/cmdb/graph" },
       { name: "权限管理", status: "done", path: "/cmdb/permissions" },
       { name: "模型订阅", status: "done", path: "/cmdb/subscriptions" },
-      { name: "数据回退", status: "todo" }
+      { name: "数据回退", status: "done" }
     ]
   },
   {
