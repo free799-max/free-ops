@@ -160,7 +160,7 @@ class AppConfig(JenkinsSyncMixin):
 
     class Meta:
         ordering = ["-updated_at"]
-        unique_together = ("project", "system")
+        unique_together = ("project", "system", "release_type")
 
     def __str__(self):
         return self.name
