@@ -36,6 +36,7 @@ import {
   getResourceOptions,
   previewAppTemplate,
   updateAppTemplate,
+  validateJinjaTemplate,
   type AppContainerTemplate,
   type AppTemplate,
   type AppTemplatePreviewKubeResult,
@@ -429,12 +430,59 @@ function resetResourceTemplate() {
     : "";
 }
 
-/** 完成：未修改默认内容或留空 → 存空串（继续用默认模板），否则存自定义文本 */
-function commitResourceTemplate() {
+/** 完成：未修改默认内容或留空 → 存空串（继续用默认模板），否则存自定义文本；
+ *  存自定义文本前先做 Jinja 语法校验（语法错误直接拦截），再校验 ${VAR}
+ *  引用是否都已定义，缺失则就地提示可自动补登 */
+const resourceTplChecking = ref(false);
+
+async function commitResourceTemplate() {
   const text = resourceTplText.value;
-  form.value.kube.resources[resourceTplKind.value].template =
-    !text.trim() || resourceTplIsDefault.value ? "" : text;
-  resourceTplDialog.value = false;
+  const kind = resourceTplKind.value;
+  const store = () => {
+    form.value.kube.resources[kind].template =
+      !text.trim() || resourceTplIsDefault.value ? "" : text;
+    resourceTplDialog.value = false;
+  };
+  if (!text.trim() || resourceTplIsDefault.value) {
+    store();
+    return;
+  }
+  resourceTplChecking.value = true;
+  try {
+    const r = await validateJinjaTemplate(text);
+    if (r.data?.error) {
+      message(`${KUBE_RESOURCE_LABELS[kind]} 模板：${r.data.error}`, {
+        type: "error"
+      });
+      return;
+    }
+  } catch (e: any) {
+    message(e?.message || "模板语法校验失败，请重试", { type: "error" });
+    return;
+  } finally {
+    resourceTplChecking.value = false;
+  }
+  const defined = new Set([
+    ...BUILTIN_VARIABLES.map(v => v.name),
+    ...form.value.variables.map(v => v.name.trim()).filter(Boolean)
+  ]);
+  const missing = [...collectVarRefs(text)].filter(n => !defined.has(n));
+  if (!missing.length) {
+    store();
+    return;
+  }
+  nDialog.warning({
+    title: "存在未定义的参数",
+    content: `${KUBE_RESOURCE_LABELS[kind]} 模板引用了未定义的参数：${missing
+      .map(n => `\${${n}}`)
+      .join("、")}。可自动加入「参数定义」并完成，或取消后手动调整。`,
+    positiveText: "自动添加并完成",
+    negativeText: "取消",
+    onPositiveClick: () => {
+      addMissingVariables(missing);
+      store();
+    }
+  });
 }
 
 // ---------------- 附加容器：容器模板选项 ----------------
@@ -660,7 +708,9 @@ const debugging = ref(false);
 const DEBUG_BUILTIN_DEFAULTS: Record<string, string> = {
   PROJECT: "demo-project",
   SYSTEM: "demo-system",
-  APP_NAME: "demo-app"
+  APP_NAME: "demo-app",
+  ORIGIN: "cn-east-1",
+  ENV: "test"
 };
 
 /** 参数在当前发布类型下是否可见（与真实发布一致：all 通用，server/kube 专用） */
@@ -761,17 +811,62 @@ function collectVarRefs(obj: any): Set<string> {
   return refs;
 }
 
-/** 扫描 server/kube 配置中引用了但未在「参数定义」里声明的参数名（内置变量除外） */
-function findMissingVarRefs(): string[] {
+/** 服务器发布各字段展示名（用于定位未定义参数的引用位置） */
+const SERVER_FIELD_LABELS: Record<string, string> = {
+  build_command: "构建命令",
+  packet_path: "产物路径",
+  release_path: "发布路径",
+  restart_command: "重启命令",
+  manage_config: "配置文件"
+};
+
+/** 容器发布各字段展示名（resources 按资源类型单独标注） */
+const KUBE_FIELD_LABELS: Record<string, string> = {
+  base_image: "基础镜像",
+  build_command: "构建命令",
+  dockerfile: "Dockerfile",
+  image_registry: "镜像仓库",
+  kube_cluster: "K8s 集群",
+  containers: "附加容器"
+};
+
+/** 扫描 server/kube 配置中引用了但未在「参数定义」里声明的参数（内置变量除外），
+ *  返回参数名及其引用位置列表 */
+function findMissingVarRefs(): Array<{ name: string; locations: string[] }> {
   const defined = new Set([
     ...BUILTIN_VARIABLES.map(v => v.name),
     ...form.value.variables.map(v => v.name.trim()).filter(Boolean)
   ]);
-  const refs = new Set([
-    ...collectVarRefs(form.value.server),
-    ...collectVarRefs(form.value.kube)
-  ]);
-  return [...refs].filter(n => !defined.has(n));
+  const found = new Map<string, Set<string>>();
+  const addRefs = (value: unknown, where: string) => {
+    for (const n of collectVarRefs(value)) {
+      if (defined.has(n)) continue;
+      if (!found.has(n)) found.set(n, new Set());
+      found.get(n)!.add(where);
+    }
+  };
+  for (const [key, label] of Object.entries(SERVER_FIELD_LABELS)) {
+    addRefs(
+      form.value.server[key as keyof typeof form.value.server],
+      `服务器发布·${label}`
+    );
+  }
+  for (const [key, label] of Object.entries(KUBE_FIELD_LABELS)) {
+    addRefs(
+      form.value.kube[key as keyof typeof form.value.kube],
+      `容器发布·${label}`
+    );
+  }
+  for (const kind of KUBE_RESOURCE_KINDS) {
+    const tpl = form.value.kube.resources[kind].template;
+    if (tpl.trim()) {
+      addRefs(tpl, `容器发布·资源清单 ${KUBE_RESOURCE_LABELS[kind]}`);
+    }
+  }
+  return [...found.entries()].map(([name, locs]) => ({
+    name,
+    locations: [...locs]
+  }));
 }
 
 /** 把配置中引用但未声明的参数加入「参数定义」；适用范围按引用位置推断 */
@@ -812,13 +907,16 @@ async function save() {
   }
   const missingRefs = findMissingVarRefs();
   if (missingRefs.length) {
+    const detail = missingRefs
+      .map(m => `\${${m.name}}（${m.locations.join("、")}）`)
+      .join("；");
     nDialog.warning({
       title: "存在未定义的参数",
-      content: `配置中引用了未定义的参数：${missingRefs.map(n => `\${${n}}`).join("、")}。可自动加入「参数定义」并继续保存，或取消后手动调整。`,
+      content: `配置中引用了未定义的参数：${detail}。可自动加入「参数定义」并继续保存，或取消后手动调整。`,
       positiveText: "自动添加并保存",
       negativeText: "取消",
       onPositiveClick: () => {
-        addMissingVariables(missingRefs);
+        addMissingVariables(missingRefs.map(m => m.name));
         save();
       }
     });
@@ -1649,6 +1747,7 @@ onMounted(() => {
       <ShellEditor
         v-model="resourceTplText"
         lang="yaml"
+        :lint="false"
         label="YAML + JINJA"
         placeholder="Jinja + YAML 模板文本，支持 ${VAR} 占位符"
         height="70vh"
@@ -1670,7 +1769,12 @@ onMounted(() => {
             </template>
             重置为默认模板内容？
           </n-popconfirm>
-          <n-button size="small" type="primary" @click="commitResourceTemplate">
+          <n-button
+            size="small"
+            type="primary"
+            :loading="resourceTplChecking"
+            @click="commitResourceTemplate"
+          >
             完成
           </n-button>
         </div>

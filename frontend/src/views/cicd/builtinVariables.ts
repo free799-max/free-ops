@@ -9,5 +9,7 @@ export interface BuiltinVariable {
 export const BUILTIN_VARIABLES: BuiltinVariable[] = [
   { name: "PROJECT", desc: "所属项目（CMDB 项目标识）" },
   { name: "SYSTEM", desc: "所属系统（CMDB 系统标识），发布目录、服务名常用" },
-  { name: "APP_NAME", desc: "应用配置名称" }
+  { name: "APP_NAME", desc: "应用配置名称" },
+  { name: "ORIGIN", desc: "部署区域（发布时选择的区域标识）" },
+  { name: "ENV", desc: "部署环境（发布时选择的环境标识，如 test/prod）" }
 ];

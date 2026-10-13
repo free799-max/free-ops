@@ -245,6 +245,7 @@ const columns: DataTableColumns<AppResourceTemplate> = [
       <ShellEditor
         v-model="tplText"
         lang="yaml"
+        :lint="false"
         label="YAML + JINJA"
         placeholder="Jinja YAML 模板，支持 ${VAR}、{{ VAR }} 与 CFG/IMAGE/ENV_VARS 等上下文变量"
         height="70vh"

@@ -34,6 +34,8 @@ const props = withDefaults(
     height?: string;
     /** 语法模式：shell 脚本 / ini 配置（systemd unit、supervisor）/ json / yaml */
     lang?: "shell" | "ini" | "json" | "yaml";
+    /** YAML 模式是否启用实时语法校验；Jinja 模板类内容不是合法 YAML，应关闭 */
+    lint?: boolean;
     /** 顶部栏标签，默认按 lang 显示 SHELL / INI / JSON / YAML */
     label?: string;
     placeholder?: string;
@@ -45,6 +47,7 @@ const props = withDefaults(
     readonly: false,
     height: "320px",
     lang: "shell",
+    lint: true,
     label: "",
     placeholder: "",
     example: ""
@@ -82,7 +85,7 @@ const yamlLinter = linter(view => {
 });
 
 function lintExtension(lang: "shell" | "ini" | "json" | "yaml") {
-  return lang === "yaml" ? [yamlLinter, lintGutter()] : [];
+  return lang === "yaml" && props.lint ? [yamlLinter, lintGutter()] : [];
 }
 
 const barLabel = computed(
@@ -240,12 +243,12 @@ watch(
 );
 
 watch(
-  () => props.lang,
-  v => {
+  () => [props.lang, props.lint],
+  () => {
     view?.dispatch({
       effects: [
-        langCompartment.reconfigure(langExtension(v)),
-        lintCompartment.reconfigure(lintExtension(v))
+        langCompartment.reconfigure(langExtension(props.lang)),
+        lintCompartment.reconfigure(lintExtension(props.lang))
       ]
     });
   }

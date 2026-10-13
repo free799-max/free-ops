@@ -338,6 +338,7 @@ const columns: DataTableColumns<AppContainerTemplate> = [
           <ShellEditor
             v-model="form.template"
             lang="yaml"
+            :lint="false"
             label="YAML + JINJA"
             placeholder="一个容器 spec 列表项，以 - name: 开头，支持 Jinja 与 ${VAR} 占位符"
             height="320px"
