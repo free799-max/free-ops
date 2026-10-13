@@ -42,6 +42,8 @@ const pageSize = ref(20);
 const search = ref("");
 const loading = ref(false);
 const loadError = ref("");
+/** 模型列表请求中：此时 currentModel 为空属正常，不能按「无订阅」渲染空态 */
+const modelsLoading = ref(true);
 
 // 高级筛选（组合查询）：编辑中的条件与已生效的条件分开，
 // 只有点「确定」后才随请求发出
@@ -130,11 +132,16 @@ const detailId = ref<number | null>(null);
 const detailTab = ref<"data" | "relation">("data");
 
 async function loadModels() {
-  const res = await getModels();
-  models.value = res.data || [];
-  applyRouteModel();
-  if (!currentModel.value && subscribedModels.value.length) {
-    selectModel(subscribedModels.value[0]);
+  modelsLoading.value = true;
+  try {
+    const res = await getModels();
+    models.value = res.data || [];
+    applyRouteModel();
+    if (!currentModel.value && subscribedModels.value.length) {
+      selectModel(subscribedModels.value[0]);
+    }
+  } finally {
+    modelsLoading.value = false;
   }
 }
 
@@ -530,6 +537,10 @@ onMounted(loadModels);
         </n-pagination>
       </div>
     </template>
+    <div v-else-if="modelsLoading" class="models-loading">
+      <n-spin size="large" />
+      <span class="models-loading-text">模型加载中…</span>
+    </div>
     <n-empty
       v-else
       description="暂无已订阅的模型，请联系管理员开通订阅"
@@ -650,6 +661,20 @@ onMounted(loadModels);
 
 .empty {
   padding: 48px 0;
+}
+
+.models-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: center;
+  justify-content: center;
+  padding: 64px 0;
+}
+
+.models-loading-text {
+  font-size: 13px;
+  color: #a8abb2;
 }
 
 .dialog-footer {
