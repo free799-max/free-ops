@@ -1069,9 +1069,32 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
     filterset_fields = ["plan", "status"]
 
     def get_permissions(self):
-        if self.action in ("list", "retrieve", "log"):
+        if self.action in ("list", "retrieve", "log", "deploy_context"):
             return super().get_permissions()
         return [IsAdminUser()]
+
+    @action(detail=True, methods=["get"], url_path="deploy-context")
+    def deploy_context(self, request, pk=None):
+        """发布上下文聚合：凭记录 ID 一次拉取发布程序所需的全部信息。
+
+        返回 {record, plan, app, pipeline}：record 为发布记录本体，
+        plan 为发布计划（origin/env/variables/deploy_hosts），app 为
+        应用发布配置聚合（含 deploy_configs/env_vars/step_hooks 钩子），
+        pipeline 为流水线定义（graph/variables）；计划快照未存流水线时
+        回退应用当前关联的流水线，均未关联则为 None。
+        供运行在 Jenkins 节点的发布程序凭 DEPLOY_ID 单次回查。
+        """
+        record = self.get_object()
+        plan = record.plan
+        app = plan.app
+        pipeline = plan.pipeline if plan.pipeline_id else app.pipeline
+        return ok({
+            "record": ReleaseRecordSerializer(record).data,
+            "plan": ReleasePlanSerializer(plan).data,
+            "app": AppConfigDetailSerializer(app).data,
+            "pipeline": (
+                PipelineSerializer(pipeline).data if pipeline else None),
+        })
 
     @action(detail=True, methods=["get"])
     def log(self, request, pk=None):
