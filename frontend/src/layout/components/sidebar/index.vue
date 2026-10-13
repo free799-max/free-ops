@@ -7,6 +7,7 @@ import { useModuleStoreHook } from "@/store/modules/module";
 import { appModules } from "@/config/modules";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import { usePermissionStoreHook } from "@/store/modules/permission";
+import { modelIconColor } from "@/views/cmdb/models/modelIcons";
 import { h, ref, toRaw, watch, computed, type Component } from "vue";
 import type { MenuOption } from "naive-ui";
 
@@ -50,10 +51,11 @@ function resolvePath(basePath: string, routePath: string): string {
   return basePath ? posix.resolve(basePath, routePath) : routePath;
 }
 
-function renderMenuIcon(icon: any): MenuOption["icon"] {
+function renderMenuIcon(icon: any, color?: string): MenuOption["icon"] {
   if (!icon) return undefined;
   const comp = useRenderIcon(toRaw(icon));
-  return () => h(comp as Component);
+  // 单色图标用 currentColor 绘制，color 可着色；多色品牌图标自带填充色不受影响
+  return () => h(comp as Component, color ? { style: { color } } : undefined);
 }
 
 function buildMenuOption(item: any, basePath = ""): MenuOption {
@@ -75,10 +77,13 @@ function buildMenuOption(item: any, basePath = ""): MenuOption {
   }
 
   keyNodeMap.set(nodePath, node);
+  const icon = node.meta?.icon ?? item.meta?.icon;
+  // 资产模型菜单（meta.modelCode）按图标库的品牌色/配置色着色
+  const color = node.meta?.modelCode ? modelIconColor(icon) : undefined;
   return {
     label: node.meta?.title,
     key: nodePath,
-    icon: renderMenuIcon(node.meta?.icon ?? item.meta?.icon)
+    icon: renderMenuIcon(icon, color)
   };
 }
 
