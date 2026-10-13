@@ -28,6 +28,7 @@ from .models import (
     ReleasePlan,
     ReleaseRecord,
 )
+from .serializers import AppTemplateSerializer
 from .services import (
     TemplateRenderError,
     TriggerValueError,
@@ -89,6 +90,31 @@ class ValidateJinjaSourceTests(TestCase):
 
     def test_invalid(self):
         self.assertIn("语法错误", validate_jinja_source("{% for %}"))
+
+
+class AppTemplateKubeConfigValidationTests(TestCase):
+    """kube_config.resources 下自定义资源模板的 Jinja 语法校验。"""
+
+    def _serializer(self, template):
+        return AppTemplateSerializer(data={
+            "name": "t",
+            "dev_language": "java",
+            "kube_config": {"resources": {
+                "deployment": {"enabled": True, "template": template}}},
+        })
+
+    def test_invalid_template_rejected(self):
+        s = self._serializer("{% if %}")
+        self.assertFalse(s.is_valid())
+        self.assertIn("Deployment 模板", str(s.errors))
+
+    def test_valid_template_passes(self):
+        s = self._serializer("kind: Deployment\n{% if ON %}x{% endif %}")
+        self.assertTrue(s.is_valid(), s.errors)
+
+    def test_empty_template_skipped(self):
+        s = self._serializer("")
+        self.assertTrue(s.is_valid(), s.errors)
 
 
 class JinjaFilterTests(TestCase):
@@ -683,6 +709,43 @@ class ResourceTemplateApiTests(APITestCase):
         self.login("admin", "admin123")
         resp = self.client.put("/api/cicd/resource-templates/service/",
                                {"template": "{% if %}"})
+        self.assertEqual(resp.status_code, 400)
+
+
+class ValidateTemplateApiTests(APITestCase):
+    """app-templates/validate-template：前端「完成」前的 Jinja 语法校验。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = User.objects.create_user(
+            username="bob", password="pass1234")
+
+    def setUp(self):
+        resp = self.client.post(
+            "/api/auth/login/",
+            {"username": "bob", "password": "pass1234"})
+        token = resp.data["data"]["accessToken"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    URL = "/api/cicd/app-templates/validate-template/"
+
+    def test_valid_template(self):
+        resp = self.client.post(
+            self.URL, {"template": "kind: Pod\n{% if ON %}x{% endif %}"},
+            format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertIsNone(resp.data["data"]["error"])
+
+    def test_unclosed_expression(self):
+        resp = self.client.post(
+            self.URL,
+            {"template": "{{ V | to_yaml | indent(6, true)\n{% endif %}"},
+            format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertIn("语法错误", resp.data["data"]["error"])
+
+    def test_template_must_be_string(self):
+        resp = self.client.post(self.URL, {"template": 1}, format="json")
         self.assertEqual(resp.status_code, 400)
 
 
