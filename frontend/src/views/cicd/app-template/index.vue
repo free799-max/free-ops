@@ -33,6 +33,7 @@ import {
   getContainerTemplates,
   getKubeResourceDefaults,
   getResourceMappings,
+  getResourceOptions,
   previewAppTemplate,
   updateAppTemplate,
   type AppContainerTemplate,
@@ -141,6 +142,33 @@ const ENV_OPTIONS = [
 
 /** 表单里的适用环境选项：「全部」存空串，应用模板时不限环境 */
 const ENV_FORM_OPTIONS = [{ label: "全部", value: "" }, ...ENV_OPTIONS];
+
+/** 适用环境标识值 → 中文名 */
+function envLabel(value: string) {
+  return ENV_OPTIONS.find(o => o.value === value)?.label || value;
+}
+
+/** CMDB 区域标识值 → 中文名（与应用发布页同一数据源） */
+const regionLabels = ref<Record<string, string>>({});
+
+/** 中文名（标识值），无中文名时只显示标识值 */
+function labeledText(map: Record<string, string>, value: string) {
+  const label = map[value];
+  return label && label !== value ? `${label}（${value}）` : value;
+}
+
+async function loadRegionLabels() {
+  try {
+    const r = await getResourceOptions("region");
+    const map: Record<string, string> = {};
+    for (const o of r.data || []) {
+      map[o.value] = o.label && o.label !== o.value ? o.label : o.value;
+    }
+    regionLabels.value = map;
+  } catch {
+    // 映射未配置时按原值显示
+  }
+}
 
 /** 资源清单：6 种 K8s 资源（顺序即展示顺序） */
 const KUBE_RESOURCE_KINDS: KubeResourceKind[] = [
@@ -882,13 +910,14 @@ const columns: DataTableColumns<AppTemplate> = [
   {
     title: "名称",
     key: "name",
-    minWidth: 160,
+    width: 180,
+    ellipsis: { tooltip: true },
     render: row => row.name || "-"
   },
   {
     title: "开发语言",
     key: "dev_language",
-    width: 100,
+    width: 90,
     align: "center",
     render: row => {
       const lang = LANGUAGE_MAP[row.dev_language] || {
@@ -903,9 +932,25 @@ const columns: DataTableColumns<AppTemplate> = [
     }
   },
   {
+    title: "适用区域",
+    key: "origin",
+    width: 130,
+    align: "center",
+    ellipsis: { tooltip: true },
+    render: row =>
+      row.origin ? labeledText(regionLabels.value, row.origin) : "不限"
+  },
+  {
+    title: "适用环境",
+    key: "env",
+    width: 90,
+    align: "center",
+    render: row => (row.env ? envLabel(row.env) : "不限")
+  },
+  {
     title: "参数个数",
     key: "variables",
-    width: 90,
+    width: 80,
     align: "center",
     render: row => (row.variables?.length ? row.variables.length : "-")
   },
@@ -919,7 +964,7 @@ const columns: DataTableColumns<AppTemplate> = [
   {
     title: "内置",
     key: "is_builtin",
-    width: 80,
+    width: 70,
     align: "center",
     render: row =>
       row.is_builtin
@@ -1016,7 +1061,10 @@ const columns: DataTableColumns<AppTemplate> = [
   }
 ];
 
-onMounted(load);
+onMounted(() => {
+  load();
+  loadRegionLabels();
+});
 </script>
 
 <template>
@@ -1079,7 +1127,7 @@ onMounted(load);
       :loading="loading"
       :pagination="{ pageSize: 20 }"
       :bordered="false"
-      :scroll-x="1100"
+      :scroll-x="1150"
       striped
     />
 

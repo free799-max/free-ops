@@ -10,6 +10,7 @@ import {
   type FormRules
 } from "naive-ui";
 import { message } from "@/utils/message";
+import dayjs from "dayjs";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import {
   createBuildRegion,
@@ -162,8 +163,22 @@ const EditIcon = useRenderIcon("ri:edit-2-line");
 const DeleteIcon = useRenderIcon("ri:delete-bin-6-line");
 
 const columns: DataTableColumns<BuildRegion> = [
-  { title: "名称", key: "name", minWidth: 160 },
-  { title: "编码", key: "code", minWidth: 140 },
+  { title: "名称", key: "name", minWidth: 140 },
+  { title: "编码", key: "code", minWidth: 130 },
+  {
+    title: "描述",
+    key: "description",
+    minWidth: 200,
+    ellipsis: { tooltip: true },
+    render: row => row.description || "-"
+  },
+  {
+    title: "节点数",
+    key: "node_count",
+    width: 80,
+    align: "center",
+    render: row => row.node_count ?? 0
+  },
   {
     title: "启用",
     key: "is_active",
@@ -177,10 +192,17 @@ const columns: DataTableColumns<BuildRegion> = [
       })
   },
   {
+    title: "创建人",
+    key: "created_by_name",
+    width: 100,
+    render: row => row.created_by_name || "-"
+  },
+  {
     title: "更新时间",
     key: "updated_at",
     width: 170,
-    render: row => row.updated_at || "-"
+    render: row =>
+      row.updated_at ? dayjs(row.updated_at).format("YYYY-MM-DD HH:mm:ss") : "-"
   },
   {
     title: "操作",

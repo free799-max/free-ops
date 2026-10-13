@@ -25,7 +25,6 @@ import {
   getJenkinsInstances,
   getJenkinsJobTemplates,
   getPipelines,
-  savePipelineAsTemplate,
   updateAtomicNode,
   updatePipeline,
   type JenkinsInstance,
@@ -38,12 +37,15 @@ import PipelineEdge from "./components/PipelineEdge.vue";
 import VariablesDrawer from "./components/VariablesDrawer.vue";
 import {
   activeNodeTypes,
+  ALL_RELEASE_ACTIONS,
   atomicNodes,
   DEFAULT_NODE_CONFIG,
   getNodeMeta,
   loadAtomicNodes,
+  RELEASE_ACTION_OPTIONS,
   type NodeConfig,
-  type PipelineNodeData
+  type PipelineNodeData,
+  type ReleaseAction
 } from "./nodeTypes";
 
 defineOptions({ name: "CicdPipelineConfig" });
@@ -184,15 +186,91 @@ async function removePipeline(row: Pipeline) {
   await loadPipelines();
 }
 
-const DesignIcon = useRenderIcon("ri:edit-2-line");
+const EditIcon = useRenderIcon("ri:edit-line");
+const DesignIcon = useRenderIcon("ri:flow-chart");
+const CopyIcon = useRenderIcon("ri:file-copy-line");
 const DeleteIcon = useRenderIcon("ri:delete-bin-6-line");
 
+// ---------------- 编辑基本信息 ----------------
+
+const editInfoVisible = ref(false);
+const editInfoForm = reactive({ id: 0, name: "", description: "" });
+
+function openEditInfo(row: Pipeline) {
+  editInfoForm.id = row.id;
+  editInfoForm.name = row.name;
+  editInfoForm.description = row.description || "";
+  editInfoVisible.value = true;
+}
+
+async function submitEditInfo() {
+  if (!editInfoForm.name.trim()) {
+    message("请填写流水线名称", { type: "warning" });
+    return;
+  }
+  await updatePipeline(editInfoForm.id, {
+    name: editInfoForm.name.trim(),
+    description: editInfoForm.description.trim()
+  });
+  editInfoVisible.value = false;
+  message("已保存", { type: "success" });
+  await loadPipelines();
+}
+
+// 复制流水线：弹窗确认，可改名称和描述，编排图、参数定义、通知配置一并拷贝
+const copyVisible = ref(false);
+const copyForm = reactive({ name: "", description: "" });
+let copySource: Pipeline | null = null;
+
+function openCopy(row: Pipeline) {
+  copySource = row;
+  copyForm.name = `${row.name}-副本`;
+  copyForm.description = row.description || "";
+  copyVisible.value = true;
+}
+
+async function submitCopy() {
+  if (!copySource) return;
+  if (!copyForm.name.trim()) {
+    message("请填写流水线名称", { type: "warning" });
+    return;
+  }
+  await createPipeline({
+    name: copyForm.name.trim(),
+    description: copyForm.description.trim(),
+    jenkins_instance: copySource.jenkins_instance,
+    job_template: copySource.job_template,
+    graph: copySource.graph,
+    variables: copySource.variables,
+    is_active: copySource.is_active,
+    notify_on_failure: copySource.notify_on_failure,
+    notify_on_success: copySource.notify_on_success,
+    notify_channels: copySource.notify_channels
+  });
+  copyVisible.value = false;
+  message("已复制", { type: "success" });
+  await loadPipelines();
+}
+
 const columns: DataTableColumns<Pipeline> = [
-  { title: "流水线名称", key: "name", minWidth: 180 },
+  {
+    title: "流水线名称",
+    key: "name",
+    width: 180,
+    ellipsis: { tooltip: true }
+  },
+  {
+    title: "描述",
+    key: "description",
+    minWidth: 200,
+    ellipsis: { tooltip: true },
+    render: row => row.description || "-"
+  },
   {
     title: "接入平台",
     key: "jenkins_instance_name",
-    width: 160,
+    width: 130,
+    align: "center",
     render: row =>
       row.jenkins_instance_name
         ? h(
@@ -205,32 +283,77 @@ const columns: DataTableColumns<Pipeline> = [
         : "-"
   },
   {
-    title: "描述",
-    key: "description",
-    minWidth: 220,
-    ellipsis: { tooltip: true }
+    title: "Job 模板",
+    key: "job_template_name",
+    width: 150,
+    align: "center",
+    ellipsis: { tooltip: true },
+    render: row => row.job_template_name || "-"
   },
   {
     title: "节点数",
     key: "nodes",
-    width: 90,
-    render: row =>
-      h(NTag, { size: "small" }, () => row.graph?.nodes?.length ?? 0)
+    width: 70,
+    align: "center",
+    render: row => row.graph?.nodes?.length ?? 0
   },
-  { title: "创建人", key: "created_by_name", width: 110 },
+  {
+    title: "关联应用",
+    key: "apps_count",
+    width: 80,
+    align: "center",
+    render: row => row.apps_count ?? 0
+  },
+  {
+    title: "状态",
+    key: "is_active",
+    width: 80,
+    align: "center",
+    render: row =>
+      h(
+        NTag,
+        {
+          size: "small",
+          type: row.is_active ? "success" : "default",
+          bordered: false
+        },
+        { default: () => (row.is_active ? "启用" : "停用") }
+      )
+  },
+  { title: "创建人", key: "created_by_name", width: 100, align: "center" },
   {
     title: "更新时间",
     key: "updated_at",
-    width: 170,
+    width: 165,
     render: row => fmtTime(row.updated_at)
   },
   {
     title: "操作",
     key: "actions",
-    width: 110,
+    width: 150,
     align: "center",
+    fixed: "right",
     render: row =>
       h("div", { class: "action-cell" }, [
+        h(
+          NTooltip,
+          { trigger: "hover" },
+          {
+            default: () => "编辑",
+            trigger: () =>
+              h(
+                NButton,
+                {
+                  quaternary: true,
+                  circle: true,
+                  size: "small",
+                  type: "primary",
+                  onClick: () => openEditInfo(row)
+                },
+                { icon: () => h(EditIcon) }
+              )
+          }
+        ),
         h(
           NTooltip,
           { trigger: "hover" },
@@ -247,6 +370,25 @@ const columns: DataTableColumns<Pipeline> = [
                   onClick: () => openDesigner(row)
                 },
                 { icon: () => h(DesignIcon) }
+              )
+          }
+        ),
+        h(
+          NTooltip,
+          { trigger: "hover" },
+          {
+            default: () => "复制",
+            trigger: () =>
+              h(
+                NButton,
+                {
+                  quaternary: true,
+                  circle: true,
+                  size: "small",
+                  type: "primary",
+                  onClick: () => openCopy(row)
+                },
+                { icon: () => h(CopyIcon) }
               )
           }
         ),
@@ -292,7 +434,15 @@ let nodeSeq = 0;
 
 function openDesigner(record: Pipeline) {
   current.value = record;
-  nodes.value = JSON.parse(JSON.stringify(record.graph?.nodes ?? []));
+  // 老节点未设置过 actions：归一化为全勾（所有动作都执行），保存后落库
+  nodes.value = JSON.parse(JSON.stringify(record.graph?.nodes ?? [])).map(
+    (n: { data?: Record<string, unknown> }) => {
+      if (n.data && !Array.isArray(n.data.actions)) {
+        n.data.actions = [...ALL_RELEASE_ACTIONS];
+      }
+      return n;
+    }
+  );
   edges.value = JSON.parse(JSON.stringify(record.graph?.edges ?? [])).map(
     (e: Edge) => ({ type: "custom", ...e })
   );
@@ -552,34 +702,6 @@ const nodeManageColumns: DataTableColumns<PipelineAtomicNode> = [
   }
 ];
 
-// ---------------- 存为模板 ----------------
-const tplVisible = ref(false);
-const tplForm = reactive({ name: "", category: "", description: "" });
-
-function openSaveTemplate() {
-  if (!current.value) return;
-  tplForm.name = current.value.name;
-  tplForm.category = "";
-  tplForm.description = current.value.description;
-  tplVisible.value = true;
-}
-
-async function submitSaveTemplate() {
-  if (!current.value) return;
-  if (!tplForm.name.trim()) {
-    message("请填写模板名称", { type: "warning" });
-    return;
-  }
-  await savePipeline();
-  await savePipelineAsTemplate(current.value.id, {
-    name: tplForm.name.trim(),
-    category: tplForm.category.trim(),
-    description: tplForm.description.trim()
-  });
-  tplVisible.value = false;
-  message("已保存为应用模板", { type: "success" });
-}
-
 // 拖拽放置节点
 function onDragStart(e: DragEvent, code: string) {
   e.dataTransfer?.setData("application/vueflow-node-type", code);
@@ -599,6 +721,7 @@ function onDrop(e: DragEvent) {
     position,
     data: {
       ...DEFAULT_NODE_CONFIG,
+      actions: [...ALL_RELEASE_ACTIONS],
       label: metaNode.name,
       nodeType: metaNode.code
     } satisfies PipelineNodeData
@@ -646,19 +769,25 @@ const editingId = ref<string | null>(null);
 const editForm = reactive<NodeConfig & { label: string; nodeType: string }>({
   label: "",
   nodeType: "",
-  ...DEFAULT_NODE_CONFIG
+  ...DEFAULT_NODE_CONFIG,
+  actions: [...ALL_RELEASE_ACTIONS]
 });
 
 const editingMeta = computed(() => getNodeMeta(editForm.nodeType));
 
 function onNodeClick({ node }: NodeMouseEvent) {
   editingId.value = node.id;
+  // 老节点未设置过 actions：按全勾展示，保存后落为显式列表
+  const actions = Array.isArray(node.data?.actions)
+    ? [...(node.data.actions as ReleaseAction[])]
+    : [...ALL_RELEASE_ACTIONS];
   Object.assign(editForm, {
     label: node.data?.label ?? "",
     nodeType: node.data?.nodeType ?? "",
     timeout: node.data?.timeout ?? DEFAULT_NODE_CONFIG.timeout,
     retries: node.data?.retries ?? 0,
-    onFailure: node.data?.onFailure ?? "abort"
+    onFailure: node.data?.onFailure ?? "abort",
+    actions
   });
   editorVisible.value = true;
 }
@@ -743,6 +872,9 @@ function clearCanvas() {
         :data="pipelines"
         :loading="listLoading"
         :pagination="{ pageSize: 15 }"
+        :bordered="false"
+        :scroll-x="1300"
+        striped
       />
     </template>
 
@@ -786,7 +918,6 @@ function clearCanvas() {
               </template>
               确认清空全部节点？
             </n-popconfirm>
-            <n-button size="small" @click="openSaveTemplate">存为模板</n-button>
             <n-button size="small" type="primary" @click="savePipeline">
               保存
             </n-button>
@@ -901,6 +1032,33 @@ function clearCanvas() {
                 <n-radio-button value="abort">终止流水线</n-radio-button>
                 <n-radio-button value="continue">继续流水线</n-radio-button>
               </n-radio-group>
+            </n-form-item>
+            <n-form-item>
+              <template #label>
+                发布动作
+                <n-tooltip trigger="hover">
+                  <template #trigger>
+                    <IconifyIconOnline
+                      icon="ri:question-line"
+                      class="action-label-icon"
+                    />
+                  </template>
+                  勾中的动作才会执行该节点，都不勾则所有动作都跳过
+                </n-tooltip>
+              </template>
+              <div class="action-select">
+                <n-checkbox-group v-model:value="editForm.actions">
+                  <n-space>
+                    <n-checkbox
+                      v-for="opt in RELEASE_ACTION_OPTIONS"
+                      :key="opt.value"
+                      :value="opt.value"
+                    >
+                      {{ opt.label }}
+                    </n-checkbox>
+                  </n-space>
+                </n-checkbox-group>
+              </div>
             </n-form-item>
           </n-form>
           <template #footer>
@@ -1018,41 +1176,64 @@ function clearCanvas() {
       </template>
     </n-modal>
 
-    <!-- 存为模板弹窗 -->
+    <!-- 编辑基本信息弹窗 -->
     <n-modal
-      v-model:show="tplVisible"
+      v-model:show="editInfoVisible"
       preset="card"
-      title="存为应用模板"
-      style="width: 460px"
+      class="pipeline-create-dialog"
+      title="编辑流水线"
+      style="width: 520px"
     >
-      <n-form label-placement="top" :show-feedback="false">
-        <n-form-item label="模板名称" required>
-          <n-input v-model:value="tplForm.name" placeholder="模板名称" />
-        </n-form-item>
-        <n-form-item label="分类">
-          <n-input
-            v-model:value="tplForm.category"
-            placeholder="如：前端 / 后端 / 数据"
-          />
+      <n-form label-placement="left" label-width="90px" :show-feedback="false">
+        <n-form-item label="流水线名称" required>
+          <n-input v-model:value="editInfoForm.name" />
         </n-form-item>
         <n-form-item label="描述">
           <n-input
-            v-model:value="tplForm.description"
+            v-model:value="editInfoForm.description"
             type="textarea"
             :autosize="{ minRows: 2 }"
-            placeholder="模板用途说明"
+            placeholder="流水线用途说明"
           />
         </n-form-item>
       </n-form>
       <template #footer>
         <div class="modal-footer">
-          <n-button @click="tplVisible = false">取消</n-button>
-          <n-button type="primary" @click="submitSaveTemplate">
-            保存模板
-          </n-button>
+          <n-button @click="editInfoVisible = false">取消</n-button>
+          <n-button type="primary" @click="submitEditInfo">保存</n-button>
         </div>
       </template>
     </n-modal>
+
+    <!-- 复制流水线弹窗 -->
+    <n-modal
+      v-model:show="copyVisible"
+      preset="card"
+      class="pipeline-create-dialog"
+      title="复制流水线"
+      style="width: 520px"
+    >
+      <n-form label-placement="left" label-width="90px" :show-feedback="false">
+        <n-form-item label="流水线名称" required>
+          <n-input v-model:value="copyForm.name" />
+        </n-form-item>
+        <n-form-item label="描述">
+          <n-input
+            v-model:value="copyForm.description"
+            type="textarea"
+            :autosize="{ minRows: 2 }"
+            placeholder="流水线用途说明"
+          />
+        </n-form-item>
+      </n-form>
+      <template #footer>
+        <div class="modal-footer">
+          <n-button @click="copyVisible = false">取消</n-button>
+          <n-button type="primary" @click="submitCopy">复制</n-button>
+        </div>
+      </template>
+    </n-modal>
+
     <!-- 原子节点维护弹窗 -->
     <n-modal
       v-model:show="nodeManageVisible"
@@ -1454,6 +1635,15 @@ function clearCanvas() {
 /* 失败策略：与上一行拉开间距，按钮组按内容自适应宽度 */
 .node-form .failure-policy {
   margin-top: 20px;
+}
+
+/* 发布动作：label 上的问号提示图标 */
+.node-form .action-label-icon {
+  margin-left: 4px;
+  font-size: 14px;
+  color: var(--el-text-color-secondary, #909399);
+  vertical-align: -2px;
+  cursor: help;
 }
 
 /* 失败策略按钮组：与应用配置一致的主题色填充选中态，去掉光晕 */

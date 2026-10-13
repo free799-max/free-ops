@@ -40,6 +40,8 @@ export interface Pipeline {
   graph: PipelineGraph;
   variables: PipelineVariable[];
   is_active: boolean;
+  /** 关联该流水线的应用配置数（列表接口注解统计） */
+  apps_count: number;
   /** 任一节点失败导致流水线终止时发送通知 */
   notify_on_failure: boolean;
   /** 流水线全部成功时发送通知 */
@@ -48,17 +50,6 @@ export interface Pipeline {
   notify_channels: number[];
   created_by: number | null;
   created_by_name: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface PipelineTemplate {
-  id: number;
-  name: string;
-  category: string;
-  description: string;
-  graph: PipelineGraph;
-  is_builtin: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -105,28 +96,6 @@ export const resolvePipelineContext = (
     `${base}/pipelines/${id}/resolve-context/`,
     { data: { values } }
   );
-
-/** 把流水线编排保存为流水线模板 */
-export const savePipelineAsTemplate = (
-  id: number,
-  data: { name: string; category?: string; description?: string }
-) =>
-  http.post<R<PipelineTemplate>, any>(
-    `${base}/pipelines/${id}/save-as-template/`,
-    { data }
-  );
-
-// ---------------- 流水线模板 ----------------
-
-export const getPipelineTemplates = () =>
-  http.get<R<PipelineTemplate[]>, any>(`${base}/templates/`);
-
-export const deletePipelineTemplate = (id: number) =>
-  http.request<R>("delete", `${base}/templates/${id}/`);
-
-/** 用模板创建流水线 */
-export const applyPipelineTemplate = (id: number, data: { name?: string }) =>
-  http.post<R<Pipeline>, any>(`${base}/templates/${id}/apply/`, { data });
 
 // ---------------- 原子节点 ----------------
 
@@ -500,6 +469,7 @@ export interface BuildRegion {
   code: string;
   description: string;
   is_active: boolean;
+  node_count: number;
   created_by: number | null;
   created_by_name: string | null;
   created_at: string;

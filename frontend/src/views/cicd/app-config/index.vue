@@ -19,9 +19,11 @@ import {
   getBuildRegions,
   getBuildRuntimes,
   getPipelines,
+  getResourceOptions,
   syncAppConfigJenkins,
   updateAppConfig,
   type AppConfig,
+  type BuildRuntime,
   type Pipeline
 } from "@/api/cicd";
 import AppConfigDetail from "./detail/index.vue";
@@ -61,6 +63,37 @@ const keyword = ref("");
 const releaseTypeFilter = ref<string>("");
 const devStageFilter = ref<string>("");
 
+/** CMDB 资源标识值 → 中文名（项目 / 系统，与应用发布页同一数据源） */
+const projectLabels = ref<Record<string, string>>({});
+const systemLabels = ref<Record<string, string>>({});
+
+/** 中文名（标识值），无中文名时只显示标识值 */
+function labeledText(map: Record<string, string>, value: string) {
+  const label = map[value];
+  return label && label !== value ? `${label}（${value}）` : value || "-";
+}
+
+async function loadResourceLabels() {
+  const jobs: Array<[string, typeof projectLabels]> = [
+    ["project", projectLabels],
+    ["system", systemLabels]
+  ];
+  await Promise.all(
+    jobs.map(async ([key, target]) => {
+      try {
+        const r = await getResourceOptions(key);
+        const map: Record<string, string> = {};
+        for (const o of r.data || []) {
+          map[o.value] = o.label && o.label !== o.value ? o.label : o.value;
+        }
+        target.value = map;
+      } catch {
+        // 映射未配置时按原值显示
+      }
+    })
+  );
+}
+
 const pipelines = ref<Pipeline[]>([]);
 
 /** 关联流水线选项（标注接入平台，Jenkins 平台会同步 Job） */
@@ -74,7 +107,24 @@ const pipelineOptions = computed(() =>
 );
 
 const regionOptions = ref<Array<{ label: string; value: string }>>([]);
-const runtimeOptions = ref<Array<{ label: string; value: string }>>([]);
+const runtimes = ref<BuildRuntime[]>([]);
+
+/** 开发语言 → 构建环境类型；rust 暂无专属类型，走自定义 */
+const LANGUAGE_CATEGORY_MAP: Record<string, string> = {
+  java: "java",
+  node: "node",
+  python: "python",
+  go: "go",
+  rust: "custom"
+};
+
+/** 构建环境选项：按当前开发语言过滤，自定义类型各语言通用 */
+const runtimeOptions = computed(() => {
+  const cat = LANGUAGE_CATEGORY_MAP[form.value.dev_language];
+  return runtimes.value
+    .filter(x => x.category === cat || x.category === "custom")
+    .map(x => ({ label: x.name, value: x.name }));
+});
 
 const dialog = ref(false);
 const editing = ref<AppConfig | null>(null);
@@ -165,12 +215,19 @@ async function loadBuildMeta() {
   }
   try {
     const r = await getBuildRuntimes({ page_size: 200, is_active: "true" });
-    runtimeOptions.value = (r.data?.list || []).map(x => ({
-      label: x.name,
-      value: x.name
-    }));
+    runtimes.value = r.data?.list || [];
   } catch {
     message("加载构建环境失败", { type: "error" });
+  }
+}
+
+/** 切换开发语言后，若已选构建环境不再适用则清空 */
+function onLanguageChange() {
+  if (
+    form.value.build_version &&
+    !runtimeOptions.value.some(o => o.value === form.value.build_version)
+  ) {
+    form.value.build_version = "";
   }
 }
 
@@ -331,14 +388,19 @@ const SyncIcon = useRenderIcon("ri:refresh-line");
 
 const columns: DataTableColumns<AppConfig> = [
   {
-    title: "配置名称",
-    key: "name",
-    width: 180,
+    title: "项目",
+    key: "project",
+    width: 200,
     ellipsis: { tooltip: true },
-    render: row => row.name || "-"
+    render: row => labeledText(projectLabels.value, row.project)
   },
-  { title: "项目", key: "project", width: 120 },
-  { title: "系统", key: "system", width: 120 },
+  {
+    title: "系统",
+    key: "system",
+    width: 200,
+    ellipsis: { tooltip: true },
+    render: row => labeledText(systemLabels.value, row.system)
+  },
   {
     title: "开发语言",
     key: "dev_language",
@@ -531,6 +593,7 @@ onMounted(() => {
   load();
   loadPipelines();
   loadBuildMeta();
+  loadResourceLabels();
 });
 </script>
 
@@ -586,7 +649,7 @@ onMounted(() => {
       :loading="loading"
       :pagination="pagination"
       :bordered="false"
-      :scroll-x="1500"
+      :scroll-x="1560"
       striped
     />
 
@@ -661,7 +724,10 @@ onMounted(() => {
             </n-radio-group>
           </n-form-item-gi>
           <n-form-item-gi label="开发语言" :span="2">
-            <n-radio-group v-model:value="form.dev_language">
+            <n-radio-group
+              v-model:value="form.dev_language"
+              @update:value="onLanguageChange"
+            >
               <n-radio-button value="java">Java</n-radio-button>
               <n-radio-button value="node">Node</n-radio-button>
               <n-radio-button value="python">Python</n-radio-button>
