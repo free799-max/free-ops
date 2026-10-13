@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { onClickOutside } from "@vueuse/core";
 import dayjs from "dayjs";
 import { message } from "@/utils/message";
@@ -106,6 +106,11 @@ function isUnchanged() {
 
 const rootRef = ref<HTMLElement>();
 
+/** 多行编辑控件（textarea / JSON 编辑器）高度大于单元格，改为在文档流中占位而非绝对定位覆盖 */
+const isBlockEditor = computed(
+  () => props.field.field_type === "text" || props.field.field_type === "json"
+);
+
 /**
  * 点击单元格以外自动保存；值未变化则静默退出编辑。
  * naive-ui 的下拉/日期面板 teleport 到 body（.v-binder-follower-content），
@@ -182,7 +187,8 @@ async function save() {
       :class="{
         editable: canEdit,
         'is-json': field.field_type === 'json',
-        hidden: editing
+        hidden: editing && !isBlockEditor,
+        gone: editing && isBlockEditor
       }"
     >
       <div class="cell-display">
@@ -210,8 +216,14 @@ async function save() {
       </n-button>
     </div>
 
-    <!-- 编辑态：绝对定位覆盖在展示文本之上，不改变文档流 -->
-    <div v-if="editing" class="edit-box" @keydown.esc="cancelEdit">
+    <!-- 编辑态：单行控件绝对定位覆盖在展示文本之上（不改变文档流）；
+         多行控件（textarea/JSON）在文档流中正常占位 -->
+    <div
+      v-if="editing"
+      class="edit-box"
+      :class="{ block: isBlockEditor }"
+      @keydown.esc="cancelEdit"
+    >
       <div class="edit-control">
         <n-input
           v-if="field.field_type === 'char'"
@@ -231,8 +243,9 @@ async function save() {
           v-else-if="field.field_type === 'text'"
           v-model:value="draft"
           type="textarea"
-          :rows="2"
+          :autosize="{ minRows: 2, maxRows: 10 }"
           size="small"
+          :placeholder="`请输入${field.name}`"
         />
         <n-input
           v-else-if="field.field_type === 'password'"
@@ -340,6 +353,11 @@ async function save() {
   visibility: hidden;
 }
 
+/* 多行编辑控件接管单元格：展示内容整体移除，避免与编辑框叠加占位 */
+.cell.gone {
+  display: none;
+}
+
 .cell-display {
   flex: 1;
   min-width: 0;
@@ -378,6 +396,12 @@ async function save() {
 .edit-control {
   flex: 1;
   min-width: 0;
+}
+
+/* 多行控件（textarea/JSON）：不覆盖、不居中，直接在文档流中撑开单元格 */
+.edit-box.block {
+  position: static;
+  transform: none;
 }
 
 /* 所有编辑控件都撑满单元格，与展示态同宽，避免切换时长度变化 */
