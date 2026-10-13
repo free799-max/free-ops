@@ -141,6 +141,70 @@ def render_script(script, context):
     return PLACEHOLDER_RE.sub(repl, script or "")
 
 
+# ---------------- 编排图节点按发布动作筛选 ----------------
+
+RELEASE_ACTIONS = ("build", "release", "back")
+RELEASE_ACTION_LABELS = {"build": "打包", "release": "发布", "back": "回退"}
+
+
+def nodes_for_action(graph, action):
+    """筛选编排图中本次发布动作应执行的节点，按连线拓扑排序返回。
+
+    节点 data.actions 显式列出了归属的发布动作，仅当 action 在列表中
+    才执行（空列表 = 所有动作都跳过）；老数据中未设置过 actions 的节点
+    视为所有动作都执行，前端打开设计器保存后即落为显式列表。
+    返回元素形如 {id, nodeType, label, timeout, retries, onFailure}，
+    触发时以 PIPELINE_NODES 参数传给 Jenkins，脚本按序执行其中的节点。
+    """
+    nodes = [n for n in (graph or {}).get("nodes") or [] if isinstance(n, dict)]
+    edges = [e for e in (graph or {}).get("edges") or [] if isinstance(e, dict)]
+
+    def executable(node):
+        data = node.get("data") or {}
+        if "actions" not in data:
+            return True
+        return action in (data.get("actions") or [])
+
+    kept = [n for n in nodes if executable(n)]
+    kept_ids = {n.get("id") for n in kept}
+    order = {n.get("id"): i for i, n in enumerate(nodes)}
+    indeg = {nid: 0 for nid in kept_ids}
+    adj = {nid: [] for nid in kept_ids}
+    for e in edges:
+        s, t = e.get("source"), e.get("target")
+        if s in kept_ids and t in kept_ids:
+            adj[s].append(t)
+            indeg[t] += 1
+    ready = sorted((nid for nid in kept_ids if indeg[nid] == 0),
+                   key=order.get)
+    sorted_ids = []
+    while ready:
+        cur = ready.pop(0)
+        sorted_ids.append(cur)
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                ready.append(nxt)
+        ready.sort(key=order.get)
+    if len(sorted_ids) < len(kept_ids):
+        # 成环兜底：按画布原顺序追加剩余节点
+        sorted_ids.extend(nid for nid in sorted(kept_ids, key=order.get)
+                          if nid not in sorted_ids)
+    by_id = {n.get("id"): n for n in kept}
+    result = []
+    for nid in sorted_ids:
+        data = by_id[nid].get("data") or {}
+        result.append({
+            "id": nid,
+            "nodeType": data.get("nodeType", ""),
+            "label": data.get("label", ""),
+            "timeout": data.get("timeout", 0),
+            "retries": data.get("retries", 0),
+            "onFailure": data.get("onFailure", "abort"),
+        })
+    return result
+
+
 # ---------------- 应用模板渲染 ----------------
 
 class TemplateRenderError(Exception):

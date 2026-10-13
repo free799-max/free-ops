@@ -20,7 +20,6 @@ from .views import (
     JenkinsJobTemplateViewSet,
     JenkinsPodTemplateViewSet,
     PipelineAtomicNodeViewSet,
-    PipelineTemplateViewSet,
     PipelineViewSet,
     ReleasePlanViewSet,
     ReleaseRecordViewSet,
@@ -30,7 +29,6 @@ router = DefaultRouter()
 router.register("pipelines", PipelineViewSet, basename="pipeline")
 router.register("atomic-nodes", PipelineAtomicNodeViewSet,
                 basename="pipeline-atomic-node")
-router.register("templates", PipelineTemplateViewSet, basename="pipeline-template")
 router.register("app-templates", AppTemplateViewSet, basename="app-template")
 router.register("container-templates", AppContainerTemplateViewSet,
                 basename="container-template")

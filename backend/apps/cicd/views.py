@@ -1,4 +1,7 @@
+import json
 import re
+
+from django.db.models import Count
 
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -26,7 +29,6 @@ from .models import (
     JenkinsPodTemplate,
     Pipeline,
     PipelineAtomicNode,
-    PipelineTemplate,
     ReleasePlan,
     ReleaseRecord,
 )
@@ -51,7 +53,6 @@ from .serializers import (
     JenkinsPodTemplateSerializer,
     PipelineAtomicNodeSerializer,
     PipelineSerializer,
-    PipelineTemplateSerializer,
     ReleasePlanSerializer,
     ReleaseRecordSerializer,
     normalize_deploy_hosts,
@@ -65,10 +66,12 @@ from .services import (
     build_trigger_values,
     find_instance_by_value,
     list_git_refs,
+    nodes_for_action,
     render_app_template,
     render_kube_manifest,
     resolve_resource_model,
 )
+from .services import RELEASE_ACTION_LABELS
 
 
 def template_param_defaults(template):
@@ -94,12 +97,24 @@ def fail(message, status_code=400, data=None):
 
 
 def validate_graph(graph):
-    """编排图基础校验：必须是 {nodes: [], edges: []} 结构。"""
+    """编排图基础校验：{nodes: [], edges: []} 结构，节点 actions 取值合法。"""
     if not isinstance(graph, dict):
         return False
-    return isinstance(graph.get("nodes", []), list) and isinstance(
-        graph.get("edges", []), list
-    )
+    nodes, edges = graph.get("nodes", []), graph.get("edges", [])
+    if not isinstance(nodes, list) or not isinstance(edges, list):
+        return False
+    from .services import RELEASE_ACTIONS
+
+    for node in nodes:
+        if not isinstance(node, dict):
+            return False
+        actions = (node.get("data") or {}).get("actions")
+        if actions is None:
+            continue
+        if not isinstance(actions, list) or any(
+                a not in RELEASE_ACTIONS for a in actions):
+            return False
+    return True
 
 
 class GraphValidateMixin:
@@ -116,7 +131,8 @@ class GraphValidateMixin:
 
 class PipelineViewSet(GraphValidateMixin, viewsets.ModelViewSet):
     queryset = Pipeline.objects.select_related(
-        "jenkins_instance", "created_by")
+        "jenkins_instance", "created_by").annotate(
+            apps_count=Count("app_configs", distinct=True))
     serializer_class = PipelineSerializer
     pagination_class = None
 
@@ -143,20 +159,6 @@ class PipelineViewSet(GraphValidateMixin, viewsets.ModelViewSet):
             return fail("参数校验失败", data={"errors": errors, "context": ctx})
         return ok(ctx)
 
-    @action(detail=True, methods=["post"], url_path="save-as-template")
-    def save_as_template(self, request, pk=None):
-        """把当前流水线编排保存为应用模板：{name, category?, description?}。"""
-        pipeline = self.get_object()
-        name = (request.data.get("name") or "").strip() or pipeline.name
-        tpl = PipelineTemplate.objects.create(
-            name=name,
-            category=request.data.get("category", ""),
-            description=request.data.get("description") or pipeline.description,
-            graph=pipeline.graph,
-        )
-        return ok(PipelineTemplateSerializer(tpl).data, "已保存为模板",
-                  status.HTTP_201_CREATED)
-
 
 class PipelineAtomicNodeViewSet(viewsets.ModelViewSet):
     """原子节点类型维护：列表所有人可读，写操作限管理员。"""
@@ -173,36 +175,6 @@ class PipelineAtomicNodeViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user)
-
-
-class PipelineTemplateViewSet(GraphValidateMixin, viewsets.ModelViewSet):
-    queryset = PipelineTemplate.objects.all()
-    serializer_class = PipelineTemplateSerializer
-    pagination_class = None
-
-    def get_permissions(self):
-        if self.action in ("list", "retrieve"):
-            return super().get_permissions()
-        return [IsAdminUser()]
-
-    def destroy(self, request, *args, **kwargs):
-        if self.get_object().is_builtin:
-            return fail("内置模板不允许删除", status.HTTP_403_FORBIDDEN)
-        return super().destroy(request, *args, **kwargs)
-
-    @action(detail=True, methods=["post"], url_path="apply")
-    def apply(self, request, pk=None):
-        """用模板创建流水线：{name?}。"""
-        tpl = self.get_object()
-        name = (request.data.get("name") or "").strip() or f"{tpl.name}-副本"
-        pipeline = Pipeline.objects.create(
-            name=name,
-            description=tpl.description,
-            graph=tpl.graph,
-            created_by=request.user,
-        )
-        return ok(PipelineSerializer(pipeline).data, "已创建流水线",
-                  status.HTTP_201_CREATED)
 
 
 class AppTemplateViewSet(viewsets.ModelViewSet):
@@ -515,7 +487,7 @@ class AppEnvVarViewSet(viewsets.ModelViewSet):
 
 
 class BuildRegionViewSet(viewsets.ModelViewSet):
-    queryset = BuildRegion.objects.all()
+    queryset = BuildRegion.objects.annotate(node_count=Count("nodes"))
     serializer_class = BuildRegionSerializer
     search_fields = ["name", "code"]
     filterset_fields = ["is_active"]
@@ -937,7 +909,10 @@ class ReleasePlanViewSet(viewsets.ModelViewSet):
         流水线脚本凭它回查应用配置与发布计划）、TAG_BRANCH 作为固定触发
         参数传入；每次发布/回退可用 deploy_hosts 单独选定机器（未传时
         沿用发布计划的选定机器，空 = 部署配置全部机器），逗号拼接为
-        DEPLOY_HOSTS 固定传入，并在发布记录上留存快照。
+        DEPLOY_HOSTS 固定传入，并在发布记录上留存快照。流水线编排图
+        非空时，按 action 筛选节点（节点 actions 勾选的动作才执行，空 =
+        全跳过；未设置过 actions 的老节点 = 所有动作都执行）并拓扑排序，
+        以 PIPELINE_NODES（JSON）固定传入。
         """
         from .jenkins import JenkinsClient, JenkinsError
 
@@ -990,6 +965,16 @@ class ReleasePlanViewSet(viewsets.ModelViewSet):
                         "请先在流水线中配置")
         if not template.is_active:
             return fail(f"Job 模板「{template.name}」未启用")
+        # 按发布动作筛选本次应执行的节点（节点 actions 勾选的动作才执行，
+        # 空 = 全跳过；未设置过的老节点 = 全执行），按连线拓扑排序后以
+        # PIPELINE_NODES 参数传给 Jenkins，流水线脚本据此按序执行/跳过节点
+        graph_nodes = (pipeline.graph or {}).get("nodes") or []
+        exec_nodes = (nodes_for_action(pipeline.graph, act)
+                      if graph_nodes else [])
+        if graph_nodes and not exec_nodes:
+            return fail(f"流水线「{pipeline.name}」中没有"
+                        f"「{RELEASE_ACTION_LABELS[act]}」动作可执行的节点，"
+                        "请先在设计中检查节点的发布动作标记")
         # 先落发布记录：DEPLOY_ID（记录 ID）要作为触发参数传给 Jenkins，
         # 流水线脚本凭它回查本次发布的应用配置与发布计划
         record = ReleaseRecord.objects.create(
@@ -1021,6 +1006,9 @@ class ReleasePlanViewSet(viewsets.ModelViewSet):
         # "Nothing is submitted"
         params["RELEASE_ACTION"] = act
         params["DEPLOY_ID"] = str(record.id)
+        if graph_nodes:
+            params["PIPELINE_NODES"] = json.dumps(exec_nodes,
+                                                  ensure_ascii=False)
         if tag_branch:
             params["TAG_BRANCH"] = tag_branch
         if deploy_hosts:

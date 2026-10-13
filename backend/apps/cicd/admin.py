@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Pipeline, PipelineAtomicNode, PipelineTemplate
+from .models import Pipeline, PipelineAtomicNode
 
 
 @admin.register(Pipeline)
@@ -15,10 +15,3 @@ class PipelineAtomicNodeAdmin(admin.ModelAdmin):
     list_display = ("id", "code", "name", "sort", "is_active", "updated_at")
     list_filter = ("is_active",)
     search_fields = ("code", "name", "description")
-
-
-@admin.register(PipelineTemplate)
-class PipelineTemplateAdmin(admin.ModelAdmin):
-    list_display = ("id", "name", "category", "is_builtin", "updated_at")
-    list_filter = ("is_builtin", "category")
-    search_fields = ("name", "description")

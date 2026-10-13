@@ -1,5 +1,6 @@
 """应用模板 Jinja 渲染、资源清单渲染与容器模板的测试。"""
 
+import json
 from types import SimpleNamespace
 from unittest import mock
 
@@ -31,6 +32,7 @@ from .services import (
     TemplateRenderError,
     TriggerValueError,
     build_trigger_values,
+    nodes_for_action,
     render_app_template,
     render_config_value,
     render_jinja,
@@ -38,6 +40,7 @@ from .services import (
     sync_app_jenkins_job,
     validate_jinja_source,
 )
+from .views import validate_graph
 
 
 def make_template(**kube_config):
@@ -1058,6 +1061,99 @@ class AppConfigJenkinsSyncTests(APITestCase):
         self.assertIn("接入平台", resp.data["message"])
 
 
+class NodesForActionTests(TestCase):
+    """编排图节点按发布动作筛选 + 拓扑排序。"""
+
+    GRAPH = {
+        "nodes": [
+            {"id": "n1", "data": {"nodeType": "git-checkout", "label": "拉代码",
+                                  "actions": ["build", "release"]}},
+            {"id": "n2", "data": {"nodeType": "shell", "label": "打包",
+                                  "actions": ["build"]}},
+            {"id": "n3", "data": {"nodeType": "deploy", "label": "部署",
+                                  "timeout": 300}},
+            {"id": "n4", "data": {"nodeType": "shell", "label": "回退脚本",
+                                  "actions": ["back"]}},
+            {"id": "n5", "data": {"nodeType": "shell", "label": "废弃节点",
+                                  "actions": []}},
+        ],
+        "edges": [
+            {"source": "n1", "target": "n2"},
+            {"source": "n2", "target": "n3"},
+            {"source": "n1", "target": "n3"},
+        ],
+    }
+
+    def test_filters_by_action(self):
+        ids = [n["id"] for n in nodes_for_action(self.GRAPH, "build")]
+        self.assertEqual(ids, ["n1", "n2", "n3"])
+        ids = [n["id"] for n in nodes_for_action(self.GRAPH, "release")]
+        self.assertEqual(ids, ["n1", "n3"])
+        ids = [n["id"] for n in nodes_for_action(self.GRAPH, "back")]
+        self.assertEqual(ids, ["n3", "n4"])
+
+    def test_explicit_empty_actions_skipped_for_all_actions(self):
+        """显式空 actions = 所有动作都跳过；未设置过 actions 的老节点全执行。"""
+        for act in ("build", "release", "back"):
+            ids = [n["id"] for n in nodes_for_action(self.GRAPH, act)]
+            self.assertNotIn("n5", ids)
+            self.assertIn("n3", ids)
+
+    def test_topo_order_keeps_transitive_dependency(self):
+        """中间节点被动作过滤掉后，剩余节点仍按连线先后排序。"""
+        graph = {
+            "nodes": [
+                {"id": "a", "data": {"actions": ["build"]}},
+                {"id": "b", "data": {"actions": ["release"]}},
+                {"id": "c", "data": {}},
+            ],
+            "edges": [{"source": "a", "target": "b"},
+                      {"source": "b", "target": "c"}],
+        }
+        ids = [n["id"] for n in nodes_for_action(graph, "build")]
+        self.assertEqual(ids, ["a", "c"])
+
+    def test_cycle_falls_back_to_canvas_order(self):
+        graph = {
+            "nodes": [{"id": "a", "data": {}}, {"id": "b", "data": {}}],
+            "edges": [{"source": "a", "target": "b"},
+                      {"source": "b", "target": "a"}],
+        }
+        ids = [n["id"] for n in nodes_for_action(graph, "build")]
+        self.assertEqual(ids, ["a", "b"])
+
+    def test_node_fields_and_defaults(self):
+        nodes = nodes_for_action(self.GRAPH, "build")
+        by_id = {n["id"]: n for n in nodes}
+        self.assertEqual(by_id["n3"]["timeout"], 300)
+        self.assertEqual(by_id["n1"]["timeout"], 0)
+        self.assertEqual(by_id["n1"]["onFailure"], "abort")
+        self.assertEqual(by_id["n1"]["nodeType"], "git-checkout")
+
+    def test_empty_graph(self):
+        self.assertEqual(nodes_for_action({}, "build"), [])
+        self.assertEqual(nodes_for_action(None, "build"), [])
+
+
+class ValidateGraphTests(TestCase):
+    """graph 保存校验：节点 actions 只能取 build/release/back。"""
+
+    def test_actions_values_validated(self):
+        self.assertTrue(validate_graph({"nodes": [], "edges": []}))
+        self.assertTrue(validate_graph({
+            "nodes": [{"id": "n1", "data": {"actions": ["build", "back"]}}],
+            "edges": [],
+        }))
+        self.assertFalse(validate_graph({
+            "nodes": [{"id": "n1", "data": {"actions": ["deploy"]}}],
+            "edges": [],
+        }))
+        self.assertFalse(validate_graph({
+            "nodes": [{"id": "n1", "data": {"actions": "build"}}],
+            "edges": [],
+        }))
+
+
 class ReleasePlanExecuteTests(APITestCase):
     """发布执行：固定参数 DEPLOY_ID/RELEASE_ACTION/TAG_BRANCH 与记录落库。"""
 
@@ -1193,6 +1289,53 @@ class ReleasePlanExecuteTests(APITestCase):
         resp = self.execute(action="release", deploy_hosts=[{"value": ""}])
         self.assertEqual(resp.status_code, 400)
         self.assertIn("部署机器", resp.data["message"])
+
+    def test_execute_passes_pipeline_nodes_filtered_by_action(self):
+        """编排图非空时按动作筛选节点，拓扑排序后以 PIPELINE_NODES 传入。"""
+        self.pipeline.graph = {
+            "nodes": [
+                {"id": "n1", "data": {"nodeType": "git", "label": "拉代码"}},
+                {"id": "n2", "data": {"nodeType": "shell", "label": "打包",
+                                      "actions": ["build"]}},
+                {"id": "n3", "data": {"nodeType": "deploy", "label": "部署",
+                                      "actions": ["release", "back"]}},
+            ],
+            "edges": [{"source": "n1", "target": "n2"},
+                      {"source": "n2", "target": "n3"}],
+        }
+        self.pipeline.save(update_fields=["graph"])
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/1/"
+            resp = self.execute(action="release")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        params = client.trigger_build.call_args[0][1]
+        nodes = json.loads(params["PIPELINE_NODES"])
+        self.assertEqual([n["id"] for n in nodes], ["n1", "n3"])
+        self.assertEqual(nodes[1]["nodeType"], "deploy")
+
+    def test_execute_no_matching_nodes_rejected(self):
+        """所有节点都未标记本次动作时拒绝执行，提示检查动作标记。"""
+        self.pipeline.graph = {
+            "nodes": [{"id": "n1", "data": {"actions": ["build"]}}],
+            "edges": [],
+        }
+        self.pipeline.save(update_fields=["graph"])
+        resp = self.execute(action="release")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("发布", resp.data["message"])
+
+    def test_execute_empty_graph_omits_pipeline_nodes(self):
+        """空编排图不传 PIPELINE_NODES，保持旧行为。"""
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/1/"
+            resp = self.execute(action="release")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        params = client.trigger_build.call_args[0][1]
+        self.assertNotIn("PIPELINE_NODES", params)
 
     def test_trigger_failure_marks_record_failed(self):
         with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:

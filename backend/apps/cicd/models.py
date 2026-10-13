@@ -106,24 +106,6 @@ class PipelineAtomicNode(models.Model):
         return self.name
 
 
-class PipelineTemplate(models.Model):
-    """流水线模板：可复用的流水线编排模板，可一键生成流水线。"""
-
-    name = models.CharField("模板名称", max_length=128)
-    category = models.CharField("分类", max_length=64, blank=True, default="")
-    description = models.CharField("描述", max_length=255, blank=True, default="")
-    graph = models.JSONField("编排图", default=default_graph)
-    is_builtin = models.BooleanField("内置", default=False)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        ordering = ["id"]
-
-    def __str__(self):
-        return self.name
-
-
 class AppConfig(JenkinsSyncMixin):
     """应用发布配置：应用基础信息 + 关联流水线，发布参数的来源。
 

@@ -22,7 +22,6 @@ from .models import (
     JenkinsPodTemplate,
     Pipeline,
     PipelineAtomicNode,
-    PipelineTemplate,
     ReleasePlan,
     ReleaseRecord,
 )
@@ -38,6 +37,7 @@ class PipelineSerializer(serializers.ModelSerializer):
     created_by_name = serializers.CharField(
         source="created_by.username", read_only=True, default=None
     )
+    apps_count = serializers.IntegerField(read_only=True, default=0)
     notify_channels = serializers.PrimaryKeyRelatedField(
         many=True, queryset=NotifyChannel.objects.all(), required=False
     )
@@ -47,7 +47,7 @@ class PipelineSerializer(serializers.ModelSerializer):
         fields = [
             "id", "name", "description", "jenkins_instance",
             "jenkins_instance_name", "job_template", "job_template_name",
-            "graph", "variables", "is_active",
+            "graph", "variables", "is_active", "apps_count",
             "notify_on_failure", "notify_on_success", "notify_channels",
             "created_by", "created_by_name", "created_at", "updated_at",
         ]
@@ -91,16 +91,6 @@ class PipelineAtomicNodeSerializer(serializers.ModelSerializer):
             "created_at", "updated_at",
         ]
         read_only_fields = ["created_by"]
-
-
-class PipelineTemplateSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = PipelineTemplate
-        fields = [
-            "id", "name", "category", "description", "graph",
-            "is_builtin", "created_at", "updated_at",
-        ]
-        read_only_fields = ["is_builtin"]
 
 
 class AppTemplateSerializer(serializers.ModelSerializer):
@@ -392,12 +382,14 @@ class BuildRegionSerializer(serializers.ModelSerializer):
     created_by_name = serializers.CharField(
         source="created_by.username", read_only=True, default=None
     )
+    node_count = serializers.IntegerField(read_only=True)
 
     class Meta:
         model = BuildRegion
         fields = [
             "id", "name", "code", "description", "is_active",
-            "created_by", "created_by_name", "created_at", "updated_at",
+            "node_count", "created_by", "created_by_name", "created_at",
+            "updated_at",
         ]
         read_only_fields = ["created_by"]
 
