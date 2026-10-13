@@ -681,7 +681,6 @@ onMounted(loadBase);
 
 .role-item.active {
   background: var(--primary-light);
-  box-shadow: inset 2px 0 0 var(--primary);
 }
 
 .role-item-main {
