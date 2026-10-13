@@ -1,16 +1,70 @@
-# free-ops 运维平台
+<div align="center">
 
-后端：Python + Django + DRF（PostgreSQL） ｜ 前端：vue-pure-admin 精简版（pure-admin-thin）
+# FreeOps 运维平台
 
-## 目录结构
+**一站式轻量运维平台：CMDB 配置管理 · CI/CD 流水线 · 系统管理**
+
+[![Demo](https://img.shields.io/badge/demo-online-brightgreen?style=for-the-badge)](https://free-ops.cacty.top)
+[![Backend](https://img.shields.io/badge/backend-Django%20%2B%20DRF-092e20?style=for-the-badge&logo=django)](https://www.djangoproject.com/)
+[![Frontend](https://img.shields.io/badge/frontend-Vue3%20%2B%20TS-42b883?style=for-the-badge&logo=vuedotjs)](https://vuejs.org/)
+[![DB](https://img.shields.io/badge/database-PostgreSQL-336791?style=for-the-badge&logo=postgresql)](https://www.postgresql.org/)
+
+🌐 **在线体验：<https://free-ops.cacty.top>**
+
+</div>
+
+---
+
+## ✨ 功能特性
+
+### 🗄️ CMDB 配置管理（核心模块）
+
+- **可配置数据模型**：可视化模型/字段设计器，支持 14 种字段类型（文本、数值、枚举、多选枚举、日期时间、引用、JSON 等），字段分组、必填、唯一、默认值、字段模板库
+- **实例数据管理**：动态列表格、组合查询、批量导入、行内快捷编辑、详情抽屉（数据详情 / 关联关系 / 关联表格）
+- **数据变更记录**：字段级变更历史（新旧值对比），支持**一键回退**到任意历史版本
+- **关系管理**：模型间关系定义（含基数约束）、实例关系维护、**关系图谱**可视化（拓扑图）
+- **细粒度权限**：模型订阅（用户/角色）+ 角色×模型操作权限 + 角色×字段读写权限
+
+### 🚀 CI/CD 流水线
+
+- **流水线**：可视化流水线编排与执行
+- **应用管理**：应用模板、应用配置、应用发布
+- **配置中心**：基本配置、构建环境、资源映射，内置变量与管理配置示例
+- **Jenkins 集成**：后端对接 Jenkins 执行构建部署
+
+### ⚙️ 系统管理
+
+- **用户管理**：用户与角色（多对多），角色菜单权限
+- **通知管理**：多渠道通知发送
+- **认证鉴权**：JWT（simplejwt）登录，按钮级权限控制
+
+### 🧭 规划中
+
+容器管理 · 监控大盘 · 任务中心 · 工单系统 · 操作审计（页面已预留，持续迭代中）
+
+## 🛠 技术栈
+
+| 端 | 技术 |
+| --- | --- |
+| 后端 | Python · Django · DRF · simplejwt · PostgreSQL |
+| 前端 | Vue 3 · TypeScript · Vite · Pinia · Naive UI（基于 pure-admin-thin） |
+
+## 📁 目录结构
 
 ```
 free-ops/
-├── backend/    # Django + DRF + simplejwt
-└── frontend/   # pure-admin-thin
+├── backend/            # Django + DRF
+│   ├── apps/
+│   │   ├── cmdb/       # CMDB：模型/字段/实例(EAV)/关系/订阅/权限/变更记录
+│   │   ├── cicd/       # 流水线、应用发布、Jenkins 集成
+│   │   ├── notify/     # 通知渠道与发送
+│   │   └── users/      # 用户与角色
+│   └── config/         # 设置、URL、统一响应/异常
+└── frontend/           # Vue 3 + pure-admin-thin
+    └── src/views/      # cmdb / cicd / system / ...
 ```
 
-## 快速启动
+## 🚀 快速启动
 
 ### 后端（端口 8010）
 
@@ -23,7 +77,7 @@ python manage.py createsuperuser   # 创建管理员账号
 python manage.py runserver 127.0.0.1:8010
 ```
 
-数据库默认连接 `127.0.0.1:5433/free_ops`（用户 free_ops），可用环境变量 `DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD` 覆盖。
+数据库默认连接 `127.0.0.1:5433/free_ops`（用户 free_ops），可用环境变量 `DB_HOST / DB_PORT / DB_NAME / DB_USER / DB_PASSWORD` 覆盖。
 
 ### 前端（端口 8848）
 
@@ -33,7 +87,7 @@ pnpm install
 pnpm dev        # http://localhost:8848，已配置 /api 代理到 127.0.0.1:8010
 ```
 
-登录：使用上面 `createsuperuser` 创建的管理员账号
+登录：使用上面 `createsuperuser` 创建的管理员账号。
 
 ### 测试与检查
 
@@ -42,14 +96,17 @@ cd backend && python manage.py test apps.cmdb apps.users
 cd frontend && pnpm typecheck
 ```
 
-## CMDB 设计
+## 🗄️ CMDB 设计
 
-- **可配置模型**：`AssetModel` + `ModelField` 定义模型与字段（char/text/int/float/bool/date/datetime/enum/enum_multi/ref），实例数据存 EAV（`AssetInstance` + `InstanceValue` 分类型值列）
+- **可配置模型**：`AssetModel` + `ModelField` 定义模型与字段，实例数据存 EAV（`AssetInstance` + `InstanceValue` 分类型值列）
+- **变更记录**：`InstanceChange` 记录实例字段级变更（新增/修改/删除/回退），修改含新旧值 diff，删除含全量快照，回退复用写入校验链路
 - **订阅**：`ModelSubscription`（用户或角色订阅模型）是查看实例数据的前置条件；超管豁免
 - **权限**：`ModelPermission`（角色×模型：增/改/删）+ `FieldPermission`（角色×字段：读/写，多角色取并集，无配置默认放开）
-- **关系**：`ModelRelation`（关系类型：源模型→目标模型）+ `InstanceRelation`（实例间关系）
+- **关系**：`ModelRelation`（关系类型）+ `ModelRelationBinding`（模型间绑定，含基数约束）+ `InstanceRelation`（实例间关系）
 
-## API 概览（统一响应 `{code, message, data}`）
+## 📡 API 概览
+
+统一响应格式 `{code, message, data}`。
 
 | 路径 | 说明 |
 | --- | --- |
@@ -57,9 +114,19 @@ cd frontend && pnpm typecheck
 | `GET /api/auth/user-info/` | 当前用户信息 + 权限汇总 |
 | `/api/cmdb/models/` `/fields/` | 模型与字段（字段设计器） |
 | `/api/cmdb/instances/?model=<code>` | 实例动态列表/详情/增改删；`?search=` 按名称搜索，`?<field_code>=` 精确过滤 |
+| `/api/cmdb/instances/{id}/history/` | 实例变更记录（分页） |
+| `POST /api/cmdb/instances/{id}/rollback/` | 回退到指定变更前的字段值 |
 | `/api/cmdb/instances/{id}/relations/` | 实例关系增删查 |
 | `/api/cmdb/relations/` | 关系定义 |
 | `/api/cmdb/subscriptions/` | 订阅管理 |
 | `/api/cmdb/model-permissions/` `/field-permissions/`（含 `/bulk/`） | 权限配置 |
+| `/api/cicd/...` | 流水线 / 应用配置 / 发布 / 构建环境 |
+| `/api/notify/...` | 通知渠道与记录 |
 
-前端页面：资产管理（动态列/动态表单）、资产详情（含关系）、模型管理（字段设计器）、关系定义、订阅管理、权限配置，菜单位于「CMDB」分组。
+---
+
+<div align="center">
+
+**Demo：<https://free-ops.cacty.top>** ｜ 欢迎体验与反馈
+
+</div>
