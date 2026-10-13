@@ -568,6 +568,7 @@ onMounted(loadModels);
       :model="currentModel"
       :instance-id="detailId"
       :initial-tab="detailTab"
+      @changed="loadRows"
     />
   </div>
 </template>

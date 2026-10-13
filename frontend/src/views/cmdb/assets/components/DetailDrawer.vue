@@ -31,6 +31,8 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (e: "update:show", v: boolean): void;
+  /** 实例数据发生变化（字段编辑 / 回退），父级据此刷新列表 */
+  (e: "changed"): void;
 }>();
 
 const drawerShow = computed({
@@ -84,12 +86,19 @@ const canChange = computed(() =>
 async function onFieldSaved(code: string, value: any) {
   if (!instance.value) return;
   instance.value[code] = value;
+  emit("changed");
   try {
     const res = await getInstance(props.instanceId!);
     instance.value = res.data;
   } catch {
     // 刷新失败不影响已保存的值
   }
+}
+
+/** 回退成功：刷新抽屉内数据并通知外层列表 */
+function onRolledBack() {
+  emit("changed");
+  load();
 }
 
 // ---------------- 数据加载 ----------------
@@ -204,7 +213,7 @@ watch(
         <HistoryPanel
           :model="model"
           :instance-id="instanceId"
-          @rolled-back="load"
+          @rolled-back="onRolledBack"
         />
       </div>
     </n-drawer-content>
