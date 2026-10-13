@@ -12,6 +12,7 @@ from .models import (
     AssetModel,
     FieldPermission,
     FieldTemplate,
+    InstanceChange,
     InstanceRelation,
     InstanceValue,
     ModelField,
@@ -35,6 +36,7 @@ from .serializers import (
     ModelRelationSerializer,
     ModelSubscriptionSerializer,
     read_instance_values,
+    record_change,
     validate_instance_data,
     write_instance_values,
 )
@@ -460,6 +462,8 @@ class InstanceViewSet(viewsets.ViewSet):
             instance = AssetInstance.objects.create(model=model, created_by=request.user,
                                                     updated_by=request.user)
             write_instance_values(instance, cleaned)
+            record_change(instance, "create", snapshot=cleaned,
+                          operator=request.user)
         readable = perms_svc.readable_field_ids(request.user, model)
         return ok(self._serialize_many(model, [instance], readable)[0], status_code=201)
 
@@ -510,6 +514,11 @@ class InstanceViewSet(viewsets.ViewSet):
                     obj.value = value
                     values.append(obj)
             InstanceValue.objects.bulk_create(values)
+            InstanceChange.objects.bulk_create([
+                InstanceChange(instance=inst, model=model, action="create",
+                               snapshot=cleaned, operator=request.user)
+                for inst, cleaned in zip(instances, cleaned_rows)
+            ])
         return ok({"created": len(instances)}, status_code=201)
 
     def partial_update(self, request, pk=None):
@@ -535,10 +544,13 @@ class InstanceViewSet(viewsets.ViewSet):
         except Exception as e:
             detail = getattr(e, "detail", str(e))
             return fail("校验失败", 400, detail)
+        diff = []
         with transaction.atomic():
-            write_instance_values(instance, cleaned)
+            write_instance_values(instance, cleaned, diff)
             instance.updated_by = request.user
             instance.save(update_fields=["updated_by", "updated_at"])
+            if diff:
+                record_change(instance, "update", diff=diff, operator=request.user)
         readable = perms_svc.readable_field_ids(request.user, instance.model)
         return ok(self._serialize_many(instance.model, [instance], readable)[0])
 
@@ -549,8 +561,117 @@ class InstanceViewSet(viewsets.ViewSet):
             return fail("实例不存在", 404)
         if not perms_svc.get_model_permission(request.user, instance.model)["can_delete"]:
             return fail(f"无模型 {instance.model.name} 的删除权限", 403)
-        instance.delete()
+        snapshot = read_instance_values(instance)
+        with transaction.atomic():
+            record_change(instance, "delete", snapshot=snapshot,
+                          operator=request.user)
+            instance.delete()
         return ok(None)
+
+    # ---- 变更历史与回退 ----
+    @action(detail=True, methods=["get"])
+    def history(self, request, pk=None):
+        """实例变更历史：?page=&page_size=（默认 1/20，上限 100）。"""
+        try:
+            instance = AssetInstance.objects.select_related("model").get(pk=pk)
+        except AssetInstance.DoesNotExist:
+            return fail("实例不存在", 404)
+        if (err := self._check_view(request, instance.model)) is not None:
+            return err
+        try:
+            page = max(int(request.query_params.get("page", 1)), 1)
+            page_size = min(max(int(request.query_params.get("page_size", 20)), 1), 100)
+        except ValueError:
+            page, page_size = 1, 20
+        qs = instance.changes.select_related("operator")
+        total = qs.count()
+        items = list(qs[(page - 1) * page_size: page * page_size])
+
+        # ref 字段的 old/new 是目标实例 id，批量解析展示名，避免 N+1
+        ref_codes = {
+            f.code for f in instance.model.fields.all() if f.field_type == "ref"
+        }
+        ref_ids = set()
+        for ch in items:
+            for entry in ch.changes or []:
+                if entry.get("field") in ref_codes:
+                    for key in ("old", "new"):
+                        if isinstance(entry.get(key), int):
+                            ref_ids.add(entry[key])
+        names = {}
+        if ref_ids:
+            targets = (
+                AssetInstance.objects.filter(id__in=ref_ids)
+                .select_related("model")
+                .prefetch_related("values__field")
+            )
+            names = {t.id: t.display_name for t in targets}
+
+        records = []
+        for ch in items:
+            changes = []
+            for entry in ch.changes or []:
+                entry = dict(entry)
+                if entry.get("field") in ref_codes:
+                    for key, disp in (("old", "old_display"), ("new", "new_display")):
+                        v = entry.get(key)
+                        if isinstance(v, int):
+                            entry[disp] = names.get(v, f"#{v}")
+                changes.append(entry)
+            records.append({
+                "id": ch.id,
+                "action": ch.action,
+                "changes": changes,
+                "snapshot": ch.snapshot,
+                "operator": ch.operator.username if ch.operator else None,
+                "created_at": ch.created_at.isoformat(),
+            })
+        return ok({"total": total, "list": records})
+
+    @action(detail=True, methods=["post"])
+    def rollback(self, request, pk=None):
+        """回退某次变更：{change_id}，把该次 update/rollback 涉及的字段改回 old 值。"""
+        try:
+            instance = AssetInstance.objects.select_related("model").get(pk=pk)
+        except AssetInstance.DoesNotExist:
+            return fail("实例不存在", 404)
+        model = instance.model
+        if not perms_svc.get_model_permission(request.user, model)["can_change"]:
+            return fail(f"无模型 {model.name} 的编辑权限", 403)
+        change = instance.changes.filter(pk=request.data.get("change_id")).first()
+        if change is None:
+            return fail("变更记录不存在或不属于该实例", 400)
+        if change.action not in ("update", "rollback"):
+            return fail("仅支持回退 update/rollback 类型的变更记录", 400)
+
+        active_codes = {f.code for f in model.fields.filter(is_active=True)}
+        data = {
+            entry["field"]: entry.get("old")
+            for entry in change.changes or []
+            if entry.get("field") in active_codes
+        }
+        if not data:
+            return fail("该记录涉及的字段均已删除或停用，无法回退", 400)
+        writable = perms_svc.writable_field_ids(request.user, model)
+        try:
+            cleaned = validate_instance_data(
+                model, data, partial=True,
+                writable_fields=writable, instance=instance,
+            )
+        except Exception as e:
+            detail = getattr(e, "detail", str(e))
+            return fail("校验失败", 400, detail)
+
+        diff = []
+        with transaction.atomic():
+            write_instance_values(instance, cleaned, diff)
+            instance.updated_by = request.user
+            instance.save(update_fields=["updated_by", "updated_at"])
+            if diff:
+                record_change(instance, "rollback", diff=diff,
+                              operator=request.user)
+        readable = perms_svc.readable_field_ids(request.user, model)
+        return ok(self._serialize_many(model, [instance], readable)[0])
 
     # ---- 实例关系 ----
     @action(detail=True, methods=["get", "post"], url_path="relations")

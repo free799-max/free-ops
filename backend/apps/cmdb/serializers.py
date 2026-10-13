@@ -8,6 +8,7 @@ from .models import (
     AssetModel,
     FieldPermission,
     FieldTemplate,
+    InstanceChange,
     InstanceRelation,
     InstanceValue,
     ModelField,
@@ -345,10 +346,12 @@ def read_instance_values(instance: AssetInstance, readable_fields=None) -> dict:
     return result
 
 
-def write_instance_values(instance: AssetInstance, data: dict):
+def write_instance_values(instance: AssetInstance, data: dict, diff: list | None = None):
     """把 {field_code: value} 写入 EAV，未提交的字段保持不变；提交 None 表示清空。
 
     一次性读出已有值，按 新增/更新/删除 分批 bulk 执行，避免逐字段往返。
+    无实际变化的字段不写库；diff 非 None 时，对每个实际变化的字段追加
+    (field, old_value, new_value) 元组。
     """
     fields = {f.code: f for f in instance.model.fields.filter(is_active=True)}
     coerced = {}
@@ -368,14 +371,23 @@ def write_instance_values(instance: AssetInstance, data: dict):
         if value is None:
             if obj is not None:
                 to_delete.append(obj.pk)
+                if diff is not None:
+                    diff.append((field, obj.value, None))
             continue
         if obj is None:
             obj = InstanceValue(instance=instance, field=field)
             obj.value = value
             to_create.append(obj)
+            if diff is not None:
+                diff.append((field, None, value))
         else:
+            old = obj.value
+            if old == value:
+                continue
             obj.value = value
             to_update.append(obj)
+            if diff is not None:
+                diff.append((field, old, value))
 
     with transaction.atomic():
         if to_delete:
@@ -388,6 +400,23 @@ def write_instance_values(instance: AssetInstance, data: dict):
                 ["value_char", "value_int", "value_float",
                  "value_bool", "value_datetime", "value_json"],
             )
+
+
+def record_change(instance: AssetInstance, action: str, *, diff=None, snapshot=None,
+                  operator=None) -> InstanceChange:
+    """写入一条实例变更记录并返回。
+
+    diff 为 write_instance_values 产出的 (field, old, new) 元组列表；
+    snapshot 为 {field_code: value} 全量快照（create/delete 用）。
+    """
+    changes = [
+        {"field": field.code, "field_name": field.name, "old": old, "new": new}
+        for field, old, new in (diff or [])
+    ]
+    return InstanceChange.objects.create(
+        instance=instance, model=instance.model, action=action,
+        changes=changes, snapshot=snapshot or {}, operator=operator,
+    )
 
 
 def validate_instance_data(model: AssetModel, data: dict, *, partial=False,

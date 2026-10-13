@@ -343,6 +343,38 @@ export const updateInstance = (id: number, data: Record<string, any>) =>
 export const deleteInstance = (id: number) =>
   http.request<R>("delete", `${base}/instances/${id}/`);
 
+export interface InstanceChangeItem {
+  field: string;
+  field_name: string;
+  old: any;
+  new: any;
+  old_display?: string | null;
+  new_display?: string | null;
+}
+
+export interface InstanceChange {
+  id: number;
+  action: "create" | "update" | "delete" | "rollback";
+  changes: InstanceChangeItem[];
+  snapshot: Record<string, any>;
+  operator: string | null;
+  created_at: string;
+}
+
+export const getInstanceHistory = (
+  id: number,
+  params?: { page?: number; page_size?: number }
+) =>
+  http.get<R<{ total: number; list: InstanceChange[] }>, any>(
+    `${base}/instances/${id}/history/`,
+    { params }
+  );
+
+export const rollbackInstance = (id: number, changeId: number) =>
+  http.post<R<InstanceRow>, any>(`${base}/instances/${id}/rollback/`, {
+    data: { change_id: changeId }
+  });
+
 // ---------------- 实例关系 ----------------
 
 export const getInstanceRelations = (id: number) =>

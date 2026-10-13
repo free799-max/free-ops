@@ -469,3 +469,45 @@ class FieldPermission(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["role", "field"], name="uniq_perm_role_field")
         ]
+
+
+class InstanceChange(models.Model):
+    """实例字段变更记录：create/delete 存全量快照，update/rollback 存字段差异。"""
+
+    class Action(models.TextChoices):
+        CREATE = "create", "新增"
+        UPDATE = "update", "编辑"
+        DELETE = "delete", "删除"
+        ROLLBACK = "rollback", "回退"
+
+    instance = models.ForeignKey(
+        AssetInstance, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="changes", verbose_name="实例",
+    )
+    model = models.ForeignKey(
+        AssetModel, on_delete=models.CASCADE, related_name="instance_changes",
+        verbose_name="模型",
+    )
+    action = models.CharField("操作类型", max_length=16, choices=Action.choices)
+    changes = models.JSONField(
+        "字段差异", default=list, blank=True,
+        help_text='update/rollback 时记录，如 [{"field", "field_name", "old", "new"}]',
+    )
+    snapshot = models.JSONField(
+        "字段快照", default=dict, blank=True,
+        help_text="create/delete 时记录全量字段值",
+    )
+    operator = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="cmdb_instance_changes",
+        verbose_name="操作人",
+    )
+    created_at = models.DateTimeField("操作时间", auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "实例变更记录"
+        verbose_name_plural = "实例变更记录"
+
+    def __str__(self):
+        return f"{self.model.code}#{self.instance_id} {self.action}"

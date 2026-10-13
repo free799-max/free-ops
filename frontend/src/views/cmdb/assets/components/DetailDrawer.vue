@@ -13,6 +13,7 @@ import { IconifyIconOnline } from "@/components/ReIcon";
 import InlineEditCell from "./InlineEditCell.vue";
 import RelationsPanel from "./RelationsPanel.vue";
 import RelationsTable from "./RelationsTable.vue";
+import HistoryPanel from "./HistoryPanel.vue";
 
 defineOptions({ name: "CmdbAssetDetailDrawer" });
 
@@ -126,7 +127,7 @@ watch(
           <n-tab name="data" tab="数据详情" />
           <n-tab name="relation" tab="关联关系" />
           <n-tab name="relTable" tab="关联表格" />
-          <n-tab name="history" tab="变更历史" />
+          <n-tab name="history" tab="数据变更" />
         </n-tabs>
         <n-button quaternary circle @click="drawerShow = false">
           <template #icon>
@@ -198,11 +199,12 @@ watch(
         <RelationsTable :instance-id="instanceId" :model="model" />
       </div>
 
-      <!-- 变更历史 -->
+      <!-- 数据变更 -->
       <div v-if="activeTab === 'history'" class="pane">
-        <n-empty
-          description="变更历史功能建设中，敬请期待"
-          class="history-empty"
+        <HistoryPanel
+          :model="model"
+          :instance-id="instanceId"
+          @rolled-back="load"
         />
       </div>
     </n-drawer-content>
@@ -259,9 +261,5 @@ watch(
   font-weight: 600;
   line-height: 1.4;
   border-left: 3px solid var(--primary-color);
-}
-
-.history-empty {
-  padding: 64px 0;
 }
 </style>
