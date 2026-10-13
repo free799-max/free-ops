@@ -7,6 +7,7 @@ import {
   SearchOutline
 } from "@vicons/ionicons5";
 import { appModules, type AppModuleKey } from "@/config/modules";
+import { IconifyIconOnline } from "@/components/ReIcon";
 import { message } from "@/utils/message";
 
 defineOptions({
@@ -237,6 +238,16 @@ function go(path?: string) {
 <template>
   <div class="page welcome">
     <div class="hero">
+      <a
+        class="hero-gitee"
+        href="https://gitee.com/chengcuichao/free-ops"
+        target="_blank"
+        rel="noopener noreferrer"
+        title="Gitee 项目仓库"
+      >
+        <IconifyIconOnline icon="simple-icons:gitee" width="15" />
+        <span>Gitee</span>
+      </a>
       <h1 class="hero-title">FreeOps 运维平台</h1>
       <p class="hero-desc">
         以可配置 CMDB
@@ -424,6 +435,7 @@ function go(path?: string) {
 .hero::before,
 .hero::after {
   position: absolute;
+  pointer-events: none;
   content: "";
   background: rgba(255, 255, 255, 0.08);
   border-radius: 50%;
@@ -450,6 +462,33 @@ function go(path?: string) {
   font-size: 24px;
   font-weight: 800;
   letter-spacing: -0.01em;
+}
+
+/* 右上角 Gitee 入口 */
+.hero-gitee {
+  position: absolute;
+  top: 20px;
+  right: 24px;
+  z-index: 2;
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 5px 12px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.92);
+  text-decoration: none;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  transition:
+    background 0.15s ease,
+    transform 0.15s ease;
+}
+
+.hero-gitee:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.22);
+  transform: translateY(-1px);
 }
 
 .hero-desc {
