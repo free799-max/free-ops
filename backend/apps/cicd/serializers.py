@@ -123,6 +123,19 @@ class AppTemplateSerializer(serializers.ModelSerializer):
     def validate_kube_config(self, value):
         if not isinstance(value, dict):
             raise serializers.ValidationError("kube_config 应为对象")
+        from .services import validate_jinja_source
+
+        labels = dict(AppResourceTemplate.KIND_CHOICES)
+        resources = value.get("resources") or {}
+        if isinstance(resources, dict):
+            for kind, spec in resources.items():
+                template = spec.get("template") if isinstance(spec, dict) else None
+                if not isinstance(template, str) or not template.strip():
+                    continue
+                error = validate_jinja_source(template)
+                if error:
+                    raise serializers.ValidationError(
+                        f"{labels.get(kind, kind)} 模板：{error}")
         return value
 
 
@@ -201,7 +214,7 @@ class AppConfigSerializer(serializers.ModelSerializer):
             "dev_language", "dev_stage", "gray_type", "is_offline",
             "build_region", "build_version", "pipeline", "pipeline_name",
             "sync_status", "sync_status_label", "sync_message", "synced_at",
-            "description", "created_by", "created_by_name",
+            "description", "step_hooks", "created_by", "created_by_name",
             "created_at", "updated_at",
         ]
         read_only_fields = ["created_by", "sync_status", "sync_message",
@@ -212,6 +225,49 @@ class AppConfigSerializer(serializers.ModelSerializer):
                 or not value.endswith(".git"):
             raise serializers.ValidationError(
                 "Git 仓库地址应以 http(s):// 开头并以 .git 结尾")
+        return value
+
+    def validate_step_hooks(self, value):
+        if not isinstance(value, list):
+            raise serializers.ValidationError("步骤钩子必须是列表")
+        for i, hook in enumerate(value, 1):
+            prefix = f"第 {i} 个钩子"
+            if not isinstance(hook, dict):
+                raise serializers.ValidationError(f"{prefix}必须是对象")
+            if not str(hook.get("node_id") or "").strip():
+                raise serializers.ValidationError(
+                    f"{prefix}的 node_id（流水线节点）不能为空")
+            if not str(hook.get("name") or "").strip():
+                raise serializers.ValidationError(f"{prefix}的名称不能为空")
+            if hook.get("position") not in ("pre", "post"):
+                raise serializers.ValidationError(
+                    f"{prefix}的 position 仅支持 pre（执行前）/ post（执行后）")
+            htype = hook.get("type")
+            if htype not in ("shell", "http"):
+                raise serializers.ValidationError(
+                    f"{prefix}的 type 仅支持 shell / http")
+            if htype == "shell":
+                if not str(hook.get("script") or "").strip():
+                    raise serializers.ValidationError(
+                        f"{prefix}为 shell 类型时 script 不能为空")
+            else:
+                url = str(hook.get("url") or "").strip()
+                if not url:
+                    raise serializers.ValidationError(
+                        f"{prefix}为 http 类型时 url 不能为空")
+                if not url.startswith(("http://", "https://")):
+                    raise serializers.ValidationError(
+                        f"{prefix}的 url 应以 http(s):// 开头")
+                method = hook.get("method")
+                if method is not None and method not in ("GET", "POST",
+                                                         "PUT", "DELETE"):
+                    raise serializers.ValidationError(
+                        f"{prefix}的 method 仅支持 GET/POST/PUT/DELETE")
+            on_failure = hook.get("on_failure")
+            if on_failure is not None and on_failure not in ("abort",
+                                                             "continue"):
+                raise serializers.ValidationError(
+                    f"{prefix}的 on_failure 仅支持 abort / continue")
         return value
 
 

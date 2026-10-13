@@ -150,6 +150,7 @@ class AppConfig(JenkinsSyncMixin):
     )
     description = models.CharField("描述", max_length=255, blank=True,
                                    default="")
+    step_hooks = models.JSONField("步骤钩子", default=list, blank=True)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True,
         on_delete=models.SET_NULL, related_name="app_configs",

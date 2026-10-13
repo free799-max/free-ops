@@ -185,7 +185,8 @@ class AppTemplateViewSet(viewsets.ModelViewSet):
     filterset_fields = ["dev_language", "is_builtin"]
 
     def get_permissions(self):
-        if self.action in ("list", "retrieve", "kube_resource_defaults"):
+        if self.action in ("list", "retrieve", "kube_resource_defaults",
+                           "validate_template"):
             return super().get_permissions()
         return [IsAdminUser()]
 
@@ -208,6 +209,16 @@ class AppTemplateViewSet(viewsets.ModelViewSet):
             AppResourceTemplate.objects.values_list("kind", "template"))
         return ok({kind: overrides.get(kind) or DEFAULT_MANIFESTS[kind]
                    for kind in RESOURCE_KIND_ORDER})
+
+    @action(detail=False, methods=["post"], url_path="validate-template")
+    def validate_template(self, request):
+        """Jinja 模板语法校验：{template} → {error: 错误信息或 None}。"""
+        from .services import validate_jinja_source
+
+        template = request.data.get("template")
+        if not isinstance(template, str):
+            return fail("template 应为字符串")
+        return ok({"error": validate_jinja_source(template)})
 
     @action(detail=True, methods=["post"], url_path="preview")
     def preview(self, request, pk=None):
@@ -340,7 +351,7 @@ class AppConfigViewSet(viewsets.ModelViewSet):
 
     def get_permissions(self):
         if self.action in ("list", "retrieve", "detail_config", "servers",
-                           "git_refs"):
+                           "git_refs", "pipeline_nodes"):
             return super().get_permissions()
         return [IsAdminUser()]
 
@@ -393,6 +404,17 @@ class AppConfigViewSet(viewsets.ModelViewSet):
             return ok(list_git_refs(app.git_url))
         except GitRefError as e:
             return fail(str(e))
+
+    @action(detail=True, methods=["get"], url_path="pipeline-nodes")
+    def pipeline_nodes(self, request, pk=None):
+        """关联流水线编排图的分层泳道视图（步骤钩子配置界面用）：
+        nodes 带拓扑层级 level，edges 为两端都在节点集内的边；
+        未关联流水线时返回空的 nodes/edges。"""
+        from .services import pipeline_lane_view
+        app = self.get_object()
+        if not app.pipeline_id:
+            return ok({"nodes": [], "edges": []})
+        return ok(pipeline_lane_view(app.pipeline.graph))
 
 
     @action(detail=True, methods=["post"], url_path="apply-template")
@@ -992,6 +1014,9 @@ class ReleasePlanViewSet(viewsets.ModelViewSet):
             if isinstance(h, dict) and str(h.get("value") or "").strip())
         if deploy_hosts:
             overrides["DEPLOY_HOSTS"] = deploy_hosts
+        from .services import attach_step_hooks
+        exec_nodes = attach_step_hooks(exec_nodes, app.step_hooks or [],
+                                       overrides)
         try:
             params = build_trigger_values(template, app, plan.origin,
                                           plan.env, overrides)

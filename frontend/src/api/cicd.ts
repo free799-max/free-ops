@@ -231,6 +231,13 @@ export const getKubeResourceDefaults = () =>
     `${base}/app-templates/kube-resource-defaults/`
   );
 
+/** Jinja 模板语法校验：error 为 null 表示合法 */
+export const validateJinjaTemplate = (template: string) =>
+  http.post<R<{ error: string | null }>, any>(
+    `${base}/app-templates/validate-template/`,
+    { data: { template } }
+  );
+
 // ---------------- 容器模板 ----------------
 
 /**
@@ -315,6 +322,40 @@ export const resetResourceTemplate = (kind: KubeResourceKind) =>
 
 // ---------------- 应用配置 ----------------
 
+/** 流水线步骤钩子：挂在画布节点上的前置/后置动作（shell 脚本或 HTTP 请求） */
+export interface AppStepHook {
+  /** 流水线画布节点 id */
+  node_id: string;
+  /** pre=步骤前 / post=步骤后 */
+  position: "pre" | "post";
+  name: string;
+  type: "shell" | "http";
+  /** type=shell 时的脚本内容，可用 ${VAR} 引用发布参数 */
+  script?: string;
+  /** type=http 时的请求方法，GET/POST/PUT/DELETE，默认 POST */
+  method?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  on_failure: "abort" | "continue";
+  enabled: boolean;
+}
+
+/** 流水线画布节点（步骤）；level 为拓扑深度（0 起） */
+export interface PipelineNodeItem {
+  id: string;
+  nodeType: string;
+  label: string;
+  actions?: string[];
+  level: number;
+}
+
+/** 分层泳道视图：nodes 按画布顺序，edges 只含两端都在 nodes 内的边 */
+export interface PipelineLaneView {
+  nodes: PipelineNodeItem[];
+  edges: Array<{ source: string; target: string }>;
+}
+
 export interface AppConfig {
   id: number;
   name: string;
@@ -330,6 +371,8 @@ export interface AppConfig {
   build_version: string;
   pipeline: number | null;
   pipeline_name: string | null;
+  /** 流水线步骤钩子列表 */
+  step_hooks: AppStepHook[];
   /** Jenkins Job 同步状态（关联流水线的接入平台是 Jenkins 时自动同步） */
   sync_status: "never" | "success" | "failed";
   sync_status_label: string;
@@ -420,6 +463,12 @@ export const syncAppConfigJenkins = (id: number) =>
 /** 应用配置聚合详情（含 deploy_configs 与 env_vars，不分页） */
 export const getAppConfigDetail = (id: number) =>
   http.get<R<AppConfigDetail>, any>(`${base}/app-configs/${id}/detail-config/`);
+
+/** 关联流水线的画布节点分层视图（含 level 与边），用于步骤钩子配置 */
+export const getAppConfigPipelineNodes = (id: number) =>
+  http.get<R<PipelineLaneView>, any>(
+    `${base}/app-configs/${id}/pipeline-nodes/`
+  );
 
 /** 从模板创建/重渲染指定 (origin, env) 的部署配置；preview=true 只返回渲染结果不落库 */
 export interface AppTemplateApplyPreview {

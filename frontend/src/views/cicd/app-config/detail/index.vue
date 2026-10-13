@@ -12,6 +12,7 @@ import {
 import DeployConfigView from "./DeployConfigView.vue";
 import DeployConfigModal from "./DeployConfigModal.vue";
 import ApplyTemplateModal from "./ApplyTemplateModal.vue";
+import StepHooksPanel from "./StepHooksPanel.vue";
 import SyncStatusTag from "../../basic-config/components/jenkins/SyncStatusTag.vue";
 
 defineOptions({ name: "AppConfigDetail" });
@@ -233,6 +234,12 @@ function formatTime(v: string) {
             {{ formatTime(detail.updated_at) }}
           </n-descriptions-item>
         </n-descriptions>
+
+        <div class="section-header">
+          <span class="section-title">步骤钩子</span>
+        </div>
+
+        <StepHooksPanel :app-config="detail" @saved="load()" />
 
         <div class="section-header">
           <span class="section-title">发布配置</span>

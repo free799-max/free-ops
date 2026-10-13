@@ -205,6 +205,103 @@ def nodes_for_action(graph, action):
     return result
 
 
+def attach_step_hooks(exec_nodes, step_hooks, context):
+    """把应用配置的步骤钩子合并进 PIPELINE_NODES 节点列表。
+
+    按 node_id 匹配 enabled 的钩子，挂到节点元素的 "hooks" 键下
+    （pre 在前，同 position 保持配置顺序）；script/url/body 用
+    render_script 渲染 ${VAR} 占位符。节点已不在流水线中的钩子跳过。
+    """
+    by_id = {}
+    for node in exec_nodes or []:
+        if isinstance(node, dict):
+            by_id.setdefault(node.get("id"), node)
+    rendered = []
+    for hook in step_hooks or []:
+        if not isinstance(hook, dict) or not hook.get("enabled", True):
+            continue
+        node = by_id.get(hook.get("node_id"))
+        if node is None:
+            continue
+        entry = {
+            "position": hook.get("position"),
+            "name": hook.get("name", ""),
+            "type": hook.get("type"),
+            "on_failure": hook.get("on_failure", "abort"),
+        }
+        if hook.get("type") == "shell":
+            entry["script"] = render_script(hook.get("script") or "",
+                                            context)
+        else:
+            entry["method"] = hook.get("method", "POST")
+            entry["url"] = render_script(hook.get("url") or "", context)
+            entry["headers"] = hook.get("headers") or {}
+            entry["body"] = render_script(hook.get("body") or "", context)
+        rendered.append((node, entry))
+    per_node = {}
+    for node, entry in rendered:
+        per_node.setdefault(id(node), (node, []))[1].append(entry)
+    for node, entries in per_node.values():
+        entries.sort(key=lambda e: 0 if e["position"] == "pre" else 1)
+        node["hooks"] = entries
+    return exec_nodes
+
+
+def pipeline_lane_view(graph):
+    """编排图的分层泳道视图：节点带拓扑层级 level + 过滤后的边列表。
+
+    level = 拓扑深度：无入边的节点为 0，其余为 max(前驱 level)+1
+    （只考虑两端都在节点集内的边）；成环时剩余节点按画布顺序递增
+    level 兜底，不死循环。返回 {"nodes": [...], "edges": [...]}。
+    """
+    nodes = [n for n in (graph or {}).get("nodes") or [] if isinstance(n, dict)]
+    ids = [n.get("id") for n in nodes]
+    id_set = set(ids)
+    order = {nid: i for i, nid in enumerate(ids)}
+    edges = []
+    indeg = {nid: 0 for nid in ids}
+    preds = {nid: [] for nid in ids}
+    adj = {nid: [] for nid in ids}
+    for e in (graph or {}).get("edges") or []:
+        if not isinstance(e, dict):
+            continue
+        s, t = e.get("source"), e.get("target")
+        if s in id_set and t in id_set:
+            edges.append({"source": s, "target": t})
+            adj[s].append(t)
+            preds[t].append(s)
+            indeg[t] += 1
+
+    level = {}
+    ready = sorted((nid for nid in ids if indeg[nid] == 0), key=order.get)
+    while ready:
+        cur = ready.pop(0)
+        level[cur] = max((level[p] for p in preds[cur]), default=-1) + 1
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                ready.append(nxt)
+        ready.sort(key=order.get)
+    # 成环兜底：未分出层级的节点按画布顺序递增 level
+    nxt_level = max(level.values(), default=-1) + 1
+    for nid in ids:
+        if nid not in level:
+            level[nid] = nxt_level
+            nxt_level += 1
+
+    out_nodes = []
+    for n in nodes:
+        data = n.get("data") or {}
+        out_nodes.append({
+            "id": n.get("id"),
+            "nodeType": data.get("nodeType", ""),
+            "label": data.get("label", ""),
+            "actions": data.get("actions"),
+            "level": level[n.get("id")],
+        })
+    return {"nodes": out_nodes, "edges": edges}
+
+
 # ---------------- 应用模板渲染 ----------------
 
 class TemplateRenderError(Exception):
