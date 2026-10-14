@@ -2,7 +2,7 @@ from django.contrib.auth import authenticate
 from rest_framework import serializers
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import Role, User
+from .models import ApiKey, Role, User
 
 
 class RoleSerializer(serializers.ModelSerializer):
@@ -50,6 +50,13 @@ class UserSerializer(serializers.ModelSerializer):
         if roles is not None:
             instance.roles.set(roles)
         return instance
+
+
+class ApiKeySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ApiKey
+        fields = ["id", "name", "prefix", "is_active", "expires_at", "last_used_at", "created_at"]
+        read_only_fields = ["prefix", "is_active", "last_used_at", "created_at"]
 
 
 class LoginSerializer(serializers.Serializer):

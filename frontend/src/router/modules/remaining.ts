@@ -44,5 +44,26 @@ export default [
         component: () => import("@/layout/redirect.vue")
       }
     ]
+  },
+  // 个人中心：所有登录用户可访问（不设置 roles），showLink:false 不出现在菜单，
+  // 也不进入守卫的静态菜单 name 集合，不会被 menus 白名单拦截
+  {
+    path: "/profile",
+    component: Layout,
+    meta: {
+      title: "个人中心",
+      showLink: false
+    },
+    children: [
+      {
+        path: "",
+        name: "Profile",
+        component: () => import("@/views/profile/index.vue"),
+        meta: {
+          title: "个人中心",
+          showLink: false
+        }
+      }
+    ]
   }
 ] satisfies Array<RouteConfigsTable>;

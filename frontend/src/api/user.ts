@@ -117,3 +117,37 @@ export const refreshTokenApi = (data?: {
       }
     }));
 };
+
+// ---------------- API Key ----------------
+
+export interface ApiKey {
+  id: number;
+  name: string;
+  /** 密钥前缀，如 fok_ab12cd34 */
+  prefix: string;
+  is_active: boolean;
+  /** 过期时间，`null` 表示永不过期 */
+  expires_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+/** API Key 列表（分页） */
+export const getApiKeys = (params?: { page?: number; page_size?: number }) =>
+  http.get<BackendResult<{ total: number; list: ApiKey[] }>, any>(
+    "/api/api-keys/",
+    { params }
+  );
+
+/** 创建 API Key（响应 data 中额外携带仅此一次可见的明文 `key`） */
+export const createApiKey = (data: {
+  name: string;
+  expires_at?: string | null;
+}) =>
+  http.post<BackendResult<ApiKey & { key: string }>, any>("/api/api-keys/", {
+    data
+  });
+
+/** 删除 API Key */
+export const deleteApiKey = (id: number) =>
+  http.request<BackendResult>("delete", `/api/api-keys/${id}/`);

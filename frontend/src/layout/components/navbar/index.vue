@@ -2,6 +2,7 @@
 import { NIcon } from "naive-ui";
 import { useFullscreen } from "@vueuse/core";
 import { computed, h } from "vue";
+import { useRouter } from "vue-router";
 import { isAllEmpty } from "@pureadmin/utils";
 import { useAppStoreHook } from "@/store/modules/app";
 import { useUserStoreHook } from "@/store/modules/user";
@@ -15,8 +16,10 @@ import Unfold from "~icons/ri/menu-unfold-line";
 import Fullscreen from "~icons/ri/fullscreen-fill";
 import ExitFullscreen from "~icons/ri/fullscreen-exit-fill";
 import ArrowDown from "~icons/ri/arrow-down-s-line";
+import ProfileIcon from "~icons/ri/user-settings-line";
 import LogoutIcon from "~icons/ri/logout-box-r-line";
 
+const router = useRouter();
 const appStore = useAppStoreHook();
 const userStore = useUserStoreHook();
 const { isFullscreen, toggle } = useFullscreen();
@@ -35,6 +38,11 @@ const avatarLetter = computed(() =>
 
 const userOptions: DropdownOption[] = [
   {
+    label: "个人中心",
+    key: "profile",
+    icon: () => h(NIcon, null, { default: () => h(ProfileIcon) })
+  },
+  {
     label: "退出登录",
     key: "logout",
     icon: () => h(NIcon, null, { default: () => h(LogoutIcon) })
@@ -43,6 +51,7 @@ const userOptions: DropdownOption[] = [
 
 function handleUserSelect(key: string) {
   if (key === "logout") userStore.logOut();
+  else if (key === "profile") router.push("/profile");
 }
 </script>
 

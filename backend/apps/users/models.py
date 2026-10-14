@@ -1,5 +1,9 @@
+import hashlib
+import secrets
+
 from django.contrib.auth.models import AbstractUser
 from django.db import models
+from django.utils import timezone
 
 
 class Role(models.Model):
@@ -31,3 +35,40 @@ class User(AbstractUser):
 
     def __str__(self):
         return self.nickname or self.username
+
+
+class ApiKey(models.Model):
+    """API Key，供脚本/CI 等程序调用接口，明文只在创建时返回一次。"""
+
+    KEY_PREFIX = "fok_"
+
+    user = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="api_keys", verbose_name="所属用户"
+    )
+    name = models.CharField("名称", max_length=64, help_text="用途备注，如 Jenkins 发布程序")
+    prefix = models.CharField("密钥前缀", max_length=16, db_index=True, editable=False)
+    key_hash = models.CharField("密钥摘要", max_length=64, unique=True, editable=False)
+    is_active = models.BooleanField("启用", default=True)
+    expires_at = models.DateTimeField("过期时间", null=True, blank=True)
+    last_used_at = models.DateTimeField("最近使用时间", null=True, blank=True)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+
+    class Meta:
+        ordering = ["-id"]
+
+    def __str__(self):
+        return f"{self.name}({self.prefix})"
+
+    @classmethod
+    def generate(cls):
+        """生成密钥，返回 (明文, 前缀, sha256 摘要)，明文不落库。"""
+        raw_key = cls.KEY_PREFIX + secrets.token_urlsafe(32)
+        prefix = raw_key[:12]
+        key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
+        return raw_key, prefix, key_hash
+
+    def is_valid(self):
+        """启用且未过期。"""
+        if not self.is_active:
+            return False
+        return self.expires_at is None or self.expires_at > timezone.now()
