@@ -15,10 +15,11 @@ def api_exception_handler(exc, context):
         # 校验错误：取第一条
         parts = []
         for field, errors in detail.items():
-            if isinstance(errors, (list, tuple)):
-                parts.append(f"{field}: {errors[0]}")
+            error = errors[0] if isinstance(errors, (list, tuple)) else errors
+            if field == "non_field_errors":
+                parts.append(str(error))
             else:
-                parts.append(f"{field}: {errors}")
+                parts.append(f"{field}: {error}")
         message = "; ".join(parts)
     elif isinstance(detail, list):
         message = str(detail[0]) if detail else "error"

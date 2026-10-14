@@ -58,8 +58,13 @@ const onLogin = async (formEl: FormInst | undefined) => {
                 .finally(() => (disabled.value = false));
             });
           } else {
-            message("登录失败", { type: "error" });
+            message((res as any).message || "登录失败", { type: "error" });
           }
+        })
+        .catch(error => {
+          message(error?.message || "网络异常，请稍后重试", {
+            type: "error"
+          });
         })
         .finally(() => (loading.value = false));
     }
