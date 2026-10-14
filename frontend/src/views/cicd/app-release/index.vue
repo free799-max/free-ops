@@ -44,8 +44,10 @@ defineOptions({ name: "CicdAppRelease" });
 interface ReleasePlanForm {
   /** 级联辅助：先选项目再选系统 */
   project: string | null;
-  /** 应用配置 id */
-  app: number | null;
+  /** 系统标识值（同一系统按部署方式区分多条应用配置，提交时解析出配置 id） */
+  system: string | null;
+  /** 部署方式：server 虚拟机 / kube 容器 */
+  releaseType: "server" | "kube" | null;
   pipeline: number | null;
   /** 区域环境组合键：`${origin}-${env}`（提交时按部署配置精确匹配拆分） */
   envKey: string | null;
@@ -103,7 +105,7 @@ const ACTION_ICONS: Record<ReleaseRecordAction, string> = {
 };
 
 const RELEASE_TYPE_OPTIONS = [
-  { label: "虚拟机", value: "server" },
+  { label: "服务器", value: "server" },
   { label: "容器", value: "kube" }
 ];
 
@@ -128,7 +130,8 @@ function envLabel(env: string) {
 
 const blankForm: ReleasePlanForm = {
   project: null,
-  app: null,
+  system: null,
+  releaseType: null,
   pipeline: null,
   envKey: null,
   tagBranch: null,
@@ -251,18 +254,42 @@ const projectOptions = computed(() =>
   }))
 );
 
-/** 系统选项：所选项目下的应用配置，label 显示系统中文名（标识值） */
-const appOptions = computed(() =>
-  appConfigs.value
-    .filter(a => !form.value.project || a.project === form.value.project)
-    .map(a => ({
-      label: labeledText(systemLabels.value, a.system),
-      value: a.id
-    }))
+/** 系统选项：所选项目下的系统按标识值去重（同系统多部署方式只显示一条） */
+const systemOptions = computed(() =>
+  [
+    ...new Set(
+      appConfigs.value
+        .filter(a => !form.value.project || a.project === form.value.project)
+        .map(a => a.system)
+        .filter(Boolean)
+    )
+  ].map(s => ({
+    label: labeledText(systemLabels.value, s),
+    value: s
+  }))
 );
 
+/** 部署方式选项：当前项目 + 系统下已配置的 release_type */
+const releaseTypeOptions = computed(() =>
+  RELEASE_TYPE_OPTIONS.filter(o =>
+    appConfigs.value.some(
+      a =>
+        a.project === form.value.project &&
+        a.system === form.value.system &&
+        a.release_type === o.value
+    )
+  )
+);
+
+/** 当前选中的应用配置：项目 + 系统 + 部署方式唯一确定 */
 const selectedApp = computed(
-  () => appConfigs.value.find(a => a.id === form.value.app) || null
+  () =>
+    appConfigs.value.find(
+      a =>
+        a.project === form.value.project &&
+        a.system === form.value.system &&
+        a.release_type === form.value.releaseType
+    ) || null
 );
 
 /** 区域环境分组选项：按 origin 分组（显示区域中文名），子项为环境中文名 */
@@ -348,13 +375,15 @@ const tagBranchOptions = computed<SelectGroupOption[]>(() => {
 const formRules = computed<FormRules>(() => {
   const r: FormRules = {
     project: { required: true, message: "请选择项目", trigger: "change" },
-    app: {
-      required: true,
-      type: "number",
-      message: "请选择系统",
+    system: { required: true, message: "请选择系统", trigger: "change" },
+    envKey: {
+      validator: () => {
+        if (!form.value.releaseType) return new Error("请选择部署方式");
+        if (!form.value.envKey) return new Error("请选择区域环境");
+        return true;
+      },
       trigger: "change"
     },
-    envKey: { required: true, message: "请选择区域环境", trigger: "change" },
     hosts: {
       validator: (_rule, value: string[]) => {
         // 无可选机器（部署配置未解析到主机）时不拦截，按部署配置全部机器发布
@@ -416,32 +445,37 @@ async function loadGitRefs(appId: number) {
 }
 
 function onProjectChange() {
-  form.value.app = null;
-  form.value.pipeline = null;
-  form.value.envKey = null;
-  form.value.tagBranch = null;
-  form.value.hosts = [];
-  deployConfigs.value = [];
-  gitBranches.value = [];
-  gitTags.value = [];
+  form.value.system = null;
+  form.value.releaseType = null;
 }
 
-function onAppChange(appId: number | null) {
-  form.value.envKey = null;
-  form.value.tagBranch = null;
-  form.value.hosts = [];
-  deployConfigs.value = [];
-  gitBranches.value = [];
-  gitTags.value = [];
-  if (!appId) {
-    form.value.pipeline = null;
-    return;
+function onSystemChange() {
+  form.value.releaseType = null;
+  // 只有一种部署方式时自动选中
+  if (releaseTypeOptions.value.length === 1) {
+    form.value.releaseType = releaseTypeOptions.value[0].value as
+      | "server"
+      | "kube";
   }
-  const app = appConfigs.value.find(a => a.id === appId);
-  form.value.pipeline = app?.pipeline ?? null;
-  loadDeployConfigs(appId);
-  loadGitRefs(appId);
 }
+
+/** 应用配置（项目+系统+部署方式）变化：清空下游字段并按新配置加载部署配置与 Git 引用 */
+watch(
+  () => selectedApp.value?.id,
+  id => {
+    form.value.pipeline = id ? (selectedApp.value?.pipeline ?? null) : null;
+    form.value.envKey = null;
+    form.value.tagBranch = null;
+    form.value.hosts = [];
+    deployConfigs.value = [];
+    gitBranches.value = [];
+    gitTags.value = [];
+    if (id) {
+      loadDeployConfigs(id);
+      loadGitRefs(id);
+    }
+  }
+);
 
 /** 切换区域环境：清空已选机器，手动选择目标机器 */
 function onEnvKeyChange() {
@@ -462,6 +496,10 @@ async function save() {
   } catch {
     return;
   }
+  if (!selectedApp.value) {
+    message("请选择系统与部署方式", { type: "warning" });
+    return;
+  }
   const envKey = form.value.envKey || "";
   // 优先按部署配置精确匹配（区域名可能含 -）；兜底按最后一个 - 拆分，
   // 环境枚举 dev/test/staging/prod 本身不含 -
@@ -478,7 +516,7 @@ async function save() {
       tagBranch = `origin/${tagBranch}`;
     }
     const data: Partial<ReleasePlan> = {
-      app: form.value.app,
+      app: selectedApp.value.id,
       pipeline: form.value.pipeline,
       origin,
       env,
@@ -1122,24 +1160,25 @@ onMounted(() => {
             @update:value="onProjectChange"
           />
         </n-form-item>
-        <n-form-item label="系统" path="app">
+        <n-form-item label="系统" path="system">
           <n-select
-            v-model:value="form.app"
+            v-model:value="form.system"
             clearable
             filterable
-            :options="appOptions"
+            :options="systemOptions"
             :placeholder="form.project ? '选择系统' : '请先选择项目'"
-            @update:value="onAppChange"
+            @update:value="onSystemChange"
           />
         </n-form-item>
         <n-form-item label="区域环境" path="envKey">
           <div class="origin-env-row">
             <n-select
+              v-model:value="form.releaseType"
               class="release-type-select"
-              :value="selectedApp?.release_type ?? null"
-              disabled
-              :options="RELEASE_TYPE_OPTIONS"
-              placeholder="部署类型"
+              clearable
+              :disabled="!form.system"
+              :options="releaseTypeOptions"
+              :placeholder="form.system ? '部署方式' : '请先选择系统'"
             />
             <n-select
               v-model:value="form.envKey"
@@ -1147,7 +1186,9 @@ onMounted(() => {
               clearable
               filterable
               :options="envGroupOptions"
-              :placeholder="form.app ? '选择区域环境' : '请先选择系统'"
+              :placeholder="
+                form.releaseType ? '选择区域环境' : '请先选择部署方式'
+              "
               @update:value="onEnvKeyChange"
             />
           </div>
@@ -1161,7 +1202,9 @@ onMounted(() => {
             :loading="gitRefsLoading"
             :options="tagBranchOptions"
             :placeholder="
-              form.app ? '选择需要发版的标签和分支，可手动输入' : '请先选择系统'
+              selectedApp
+                ? '选择需要发版的标签和分支，可手动输入'
+                : '请先选择系统与部署方式'
             "
           />
         </n-form-item>
