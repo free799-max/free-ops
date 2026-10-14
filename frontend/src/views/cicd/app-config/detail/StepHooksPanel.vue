@@ -458,6 +458,7 @@ onBeforeUnmount(() => {
             <div v-for="node in col" :key="node.id" class="lane-row">
               <div class="hook-zone pre">
                 <button
+                  v-if="!hooksOf(node.id, 'pre').length"
                   class="hook-add"
                   title="添加前置钩子"
                   @click="openAdd(node.id, 'pre')"
@@ -542,6 +543,7 @@ onBeforeUnmount(() => {
                   </div>
                 </n-tooltip>
                 <button
+                  v-if="!hooksOf(node.id, 'post').length"
                   class="hook-add"
                   title="添加后置钩子"
                   @click="openAdd(node.id, 'post')"
@@ -599,7 +601,7 @@ onBeforeUnmount(() => {
           />
         </n-form-item>
         <n-form-item label="执行时机">
-          <n-radio-group v-model:value="form.position">
+          <n-radio-group v-model:value="form.position" :disabled="!!editingHook">
             <n-radio-button value="pre">步骤前</n-radio-button>
             <n-radio-button value="post">步骤后</n-radio-button>
           </n-radio-group>

@@ -249,7 +249,6 @@ async function remove(row: AppEnvVar) {
         </n-tooltip>
       </div>
     </div>
-    <n-empty v-else description="暂无环境变量" class="var-empty" />
 
     <n-modal
       v-model:show="dialog"
@@ -521,10 +520,6 @@ async function remove(row: AppEnvVar) {
 
 .var-action-danger:hover {
   color: var(--error-color, #d03050);
-}
-
-.var-empty {
-  padding: 24px 0;
 }
 
 .var-option-tag {

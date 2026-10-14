@@ -475,8 +475,7 @@ const columns: DataTableColumns<AppConfig> = [
     render: row =>
       h(SyncStatusTag, {
         status: row.sync_status,
-        message: row.sync_message,
-        syncedAt: row.synced_at
+        message: row.sync_message
       })
   },
   {

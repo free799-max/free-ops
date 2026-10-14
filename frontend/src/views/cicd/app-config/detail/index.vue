@@ -221,7 +221,6 @@ function formatTime(v: string) {
             <SyncStatusTag
               :status="detail.sync_status"
               :message="detail.sync_message"
-              :synced-at="detail.synced_at"
             />
           </n-descriptions-item>
           <n-descriptions-item label="灰度类型">
