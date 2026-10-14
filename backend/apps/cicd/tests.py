@@ -24,6 +24,7 @@ from .models import (
     AppTemplate,
     JenkinsInstance,
     JenkinsJobTemplate,
+    ObjectStorage,
     Pipeline,
     ReleasePlan,
     ReleaseRecord,
@@ -1556,6 +1557,149 @@ class ReleaseRecordCancelTests(APITestCase):
         resp = self.client.post(
             f"/api/cicd/release-records/{record.id}/cancel/")
         self.assertEqual(resp.data["code"], 400, resp.data)
+
+
+class DeployContextObjectStorageTests(APITestCase):
+    """deploy-context 聚合：按发布计划 (origin, env) 下发对象存储配置。
+
+    使用普通登录用户（非 staff）验证 deploy_context 在权限白名单里。
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = User.objects.create_user(
+            username="dev", password="dev123456")
+        cls.app = AppConfig.objects.create(
+            name="shop/order/server", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="server", dev_language="java")
+        cls.plan = ReleasePlan.objects.create(
+            name="p1", app=cls.app, origin="cn-north-4", env="test")
+        cls.record = ReleaseRecord.objects.create(
+            plan=cls.plan, action="release", tag_branch="v1.0.0")
+
+    def setUp(self):
+        self.client.force_authenticate(self.user)
+
+    def deploy_context(self):
+        return self.client.get(
+            f"/api/cicd/release-records/{self.record.id}/deploy-context/")
+
+    def make_storage(self, **kwargs):
+        defaults = dict(
+            name="minio-test", endpoint="127.0.0.1:9000",
+            access_key="ak", secret_key="sk", bucket="free-cicd",
+            origin="cn-north-4", env="test")
+        defaults.update(kwargs)
+        return ObjectStorage.objects.create(**defaults)
+
+    def test_matched_storage_returned_with_secret_key(self):
+        self.make_storage()
+        resp = self.deploy_context()
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        storage = resp.data["data"]["object_storage"]
+        self.assertEqual(storage["name"], "minio-test")
+        self.assertEqual(storage["storage_type"], "minio")
+        self.assertEqual(storage["endpoint"], "127.0.0.1:9000")
+        self.assertEqual(storage["secret_key"], "sk")
+        self.assertEqual(storage["bucket"], "free-cicd")
+        self.assertFalse(storage["secure"])
+        # 原有 record/plan/app/pipeline 结构不变
+        self.assertEqual(resp.data["data"]["record"]["id"], self.record.id)
+        self.assertEqual(resp.data["data"]["plan"]["id"], self.plan.id)
+
+    def test_no_match_returns_null(self):
+        resp = self.deploy_context()
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        self.assertIsNone(resp.data["data"]["object_storage"])
+
+    def test_other_origin_env_not_matched(self):
+        self.make_storage(name="minio-other", origin="cn-east-1", env="prod")
+        resp = self.deploy_context()
+        self.assertIsNone(resp.data["data"]["object_storage"])
+
+    def test_inactive_storage_ignored(self):
+        self.make_storage(is_active=False)
+        resp = self.deploy_context()
+        self.assertIsNone(resp.data["data"]["object_storage"])
+
+
+class ObjectStorageApiTests(APITestCase):
+    """对象存储管理接口：admin 可写，普通用户只读，secret_key 只写不回显。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_superuser(
+            username="admin", password="admin123")
+        cls.user = User.objects.create_user(
+            username="dev", password="dev123456")
+
+    def setUp(self):
+        self.client.force_authenticate(self.admin)
+
+    def payload(self, **kwargs):
+        data = {
+            "name": "minio-a", "endpoint": "127.0.0.1:9000",
+            "access_key": "ak", "secret_key": "sk", "bucket": "free-cicd",
+            "origin": "cn-north-4", "env": "test",
+        }
+        data.update(kwargs)
+        return data
+
+    def create_storage(self, **kwargs):
+        payload = self.payload(**kwargs)
+        secret_key = payload.pop("secret_key")
+        return ObjectStorage.objects.create(secret_key=secret_key, **payload)
+
+    def test_admin_crud(self):
+        resp = self.client.post("/api/cicd/object-storages/",
+                                self.payload(), format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        data = resp.data
+        self.assertNotIn("secret_key", data)
+        storage = ObjectStorage.objects.get(id=data["id"])
+        self.assertEqual(storage.secret_key, "sk")
+        self.assertEqual(storage.created_by, self.admin)
+
+        resp = self.client.patch(f"/api/cicd/object-storages/{storage.id}/",
+                                 {"bucket": "ops"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertNotIn("secret_key", resp.data)
+        storage.refresh_from_db()
+        self.assertEqual(storage.bucket, "ops")
+        # 不回显也不能被顺带清空
+        self.assertEqual(storage.secret_key, "sk")
+
+        resp = self.client.get("/api/cicd/object-storages/")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["data"]["total"], 1)
+        self.assertNotIn("secret_key", resp.data["data"]["list"][0])
+
+        resp = self.client.delete(f"/api/cicd/object-storages/{storage.id}/")
+        self.assertEqual(resp.status_code, 204)
+        self.assertFalse(ObjectStorage.objects.filter(id=storage.id).exists())
+
+    def test_normal_user_read_only(self):
+        storage = self.create_storage()
+        self.client.force_authenticate(self.user)
+        resp = self.client.get("/api/cicd/object-storages/")
+        self.assertEqual(resp.status_code, 200)
+        resp = self.client.get(f"/api/cicd/object-storages/{storage.id}/")
+        self.assertEqual(resp.status_code, 200)
+        resp = self.client.post("/api/cicd/object-storages/",
+                                self.payload(name="minio-b"), format="json")
+        self.assertEqual(resp.status_code, 403)
+        resp = self.client.patch(f"/api/cicd/object-storages/{storage.id}/",
+                                 {"bucket": "ops"}, format="json")
+        self.assertEqual(resp.status_code, 403)
+        resp = self.client.delete(f"/api/cicd/object-storages/{storage.id}/")
+        self.assertEqual(resp.status_code, 403)
+
+    def test_unique_together_conflict_returns_400(self):
+        self.create_storage()
+        resp = self.client.post("/api/cicd/object-storages/",
+                                self.payload(name="minio-dup"), format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
 
 
 class _FakeResponse:

@@ -19,6 +19,7 @@ from .views import (
     JenkinsInstanceViewSet,
     JenkinsJobTemplateViewSet,
     JenkinsPodTemplateViewSet,
+    ObjectStorageViewSet,
     PipelineAtomicNodeViewSet,
     PipelineViewSet,
     ReleasePlanViewSet,
@@ -60,5 +61,7 @@ router.register("resource-mappings", CmdbResourceMappingViewSet,
 router.register("release-plans", ReleasePlanViewSet, basename="release-plan")
 router.register("release-records", ReleaseRecordViewSet,
                 basename="release-record")
+router.register("object-storages", ObjectStorageViewSet,
+                basename="object-storage")
 
 urlpatterns = [path("", include(router.urls))]

@@ -27,6 +27,7 @@ from .models import (
     JenkinsInstance,
     JenkinsJobTemplate,
     JenkinsPodTemplate,
+    ObjectStorage,
     Pipeline,
     PipelineAtomicNode,
     ReleasePlan,
@@ -51,6 +52,8 @@ from .serializers import (
     JenkinsInstanceSerializer,
     JenkinsJobTemplateSerializer,
     JenkinsPodTemplateSerializer,
+    ObjectStorageManageSerializer,
+    ObjectStorageSerializer,
     PipelineAtomicNodeSerializer,
     PipelineSerializer,
     ReleasePlanSerializer,
@@ -513,6 +516,23 @@ class BuildRegionViewSet(viewsets.ModelViewSet):
     serializer_class = BuildRegionSerializer
     search_fields = ["name", "code"]
     filterset_fields = ["is_active"]
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return super().get_permissions()
+        return [IsAdminUser()]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+
+class ObjectStorageViewSet(viewsets.ModelViewSet):
+    """对象存储配置：按 (origin, env) 维护，发布时下发给发布程序。"""
+
+    queryset = ObjectStorage.objects.all()
+    serializer_class = ObjectStorageManageSerializer
+    search_fields = ["name", "endpoint", "bucket"]
+    filterset_fields = ["origin", "env", "storage_type", "is_active"]
 
     def get_permissions(self):
         if self.action in ("list", "retrieve"):
@@ -1077,23 +1097,30 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
     def deploy_context(self, request, pk=None):
         """发布上下文聚合：凭记录 ID 一次拉取发布程序所需的全部信息。
 
-        返回 {record, plan, app, pipeline}：record 为发布记录本体，
-        plan 为发布计划（origin/env/variables/deploy_hosts），app 为
-        应用发布配置聚合（含 deploy_configs/env_vars/step_hooks 钩子），
-        pipeline 为流水线定义（graph/variables）；计划快照未存流水线时
-        回退应用当前关联的流水线，均未关联则为 None。
+        返回 {record, plan, app, pipeline, object_storage}：record 为发布
+        记录本体，plan 为发布计划（origin/env/variables/deploy_hosts），
+        app 为应用发布配置聚合（含 deploy_configs/env_vars/step_hooks
+        钩子），pipeline 为流水线定义（graph/variables）；计划快照未存
+        流水线时回退应用当前关联的流水线，均未关联则为 None。
+        object_storage 按计划的 (origin, env) 匹配启用的对象存储配置
+        （取最新一条，含 secret_key），无匹配为 None。
         供运行在 Jenkins 节点的发布程序凭 DEPLOY_ID 单次回查。
         """
         record = self.get_object()
         plan = record.plan
         app = plan.app
         pipeline = plan.pipeline if plan.pipeline_id else app.pipeline
+        storage = ObjectStorage.objects.filter(
+            origin=plan.origin, env=plan.env, is_active=True,
+        ).order_by("-id").first()
         return ok({
             "record": ReleaseRecordSerializer(record).data,
             "plan": ReleasePlanSerializer(plan).data,
             "app": AppConfigDetailSerializer(app).data,
             "pipeline": (
                 PipelineSerializer(pipeline).data if pipeline else None),
+            "object_storage": (
+                ObjectStorageSerializer(storage).data if storage else None),
         })
 
     @action(detail=True, methods=["get"])

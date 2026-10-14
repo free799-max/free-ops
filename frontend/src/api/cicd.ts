@@ -1319,3 +1319,49 @@ export const getAppGitRefs = (id: number) =>
   http.get<R<{ branches: string[]; tags: string[] }>, any>(
     `${base}/app-configs/${id}/git-refs/`
   );
+
+// ---------------- 对象存储 ----------------
+
+export interface ObjectStorage {
+  id: number;
+  name: string;
+  /** 存储类型，目前只有 minio */
+  storage_type: string;
+  endpoint: string;
+  /** 发布用 endpoint，为空则与 endpoint 相同 */
+  release_endpoint: string | null;
+  access_key: string;
+  /** write-only，响应不回显 */
+  secret_key?: string;
+  bucket: string;
+  origin: string;
+  env: string;
+  /** 是否使用 https */
+  secure: boolean;
+  is_active: boolean;
+  description: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export const getObjectStorages = (params?: {
+  page?: number;
+  page_size?: number;
+  search?: string;
+  is_active?: boolean | string;
+}) =>
+  http.get<R<{ total: number; list: ObjectStorage[] }>, any>(
+    `${base}/object-storages/`,
+    { params }
+  );
+
+export const createObjectStorage = (data: Partial<ObjectStorage>) =>
+  http.post<R<ObjectStorage>, any>(`${base}/object-storages/`, { data });
+
+export const updateObjectStorage = (id: number, data: Partial<ObjectStorage>) =>
+  http.request<R<ObjectStorage>>("patch", `${base}/object-storages/${id}/`, {
+    data
+  });
+
+export const deleteObjectStorage = (id: number) =>
+  http.request<R>("delete", `${base}/object-storages/${id}/`);

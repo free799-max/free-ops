@@ -961,3 +961,47 @@ class ReleaseRecord(models.Model):
 
     def __str__(self):
         return f"{self.plan.name} #{self.jenkins_build_number or '-'}"
+
+
+class ObjectStorage(models.Model):
+    """对象存储（MinIO/S3）：发布产物上传与临时下载链接的存储配置。
+
+    按 (origin, env, storage_type) 匹配发布计划。endpoint 供构建端
+    （K8s Job 里的发布程序）上传产物，release_endpoint 供发布服务器
+    下载产物（构建机与发布机网络不同时配置），为空时发布侧也用 endpoint。
+    """
+
+    STORAGE_TYPE_CHOICES = [("minio", "MinIO")]
+
+    name = models.CharField("名称", max_length=128, unique=True)
+    storage_type = models.CharField("存储类型", max_length=16,
+                                    choices=STORAGE_TYPE_CHOICES,
+                                    default="minio")
+    endpoint = models.CharField("构建端 Endpoint", max_length=255,
+                                help_text="不带协议，如 127.0.0.1:9000")
+    release_endpoint = models.CharField(
+        "发布端 Endpoint", max_length=255, blank=True, default="",
+        help_text="发布服务器下载产物用的地址；空 = 与构建端相同")
+    access_key = models.CharField("Access Key", max_length=128)
+    secret_key = models.CharField("Secret Key", max_length=255)
+    bucket = models.CharField("Bucket", max_length=128)
+    origin = models.CharField("部署区域", max_length=64)
+    env = models.CharField("环境", max_length=64)
+    secure = models.BooleanField("HTTPS", default=False)
+    is_active = models.BooleanField("启用", default=True)
+    description = models.CharField("描述", max_length=255, blank=True,
+                                   default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="object_storages",
+        verbose_name="创建人",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["origin", "env"]
+        unique_together = ("origin", "env", "storage_type")
+
+    def __str__(self):
+        return f"{self.name} {self.origin}/{self.env}"

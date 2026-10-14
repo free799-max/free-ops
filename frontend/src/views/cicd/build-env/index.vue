@@ -3,6 +3,7 @@ import { ref } from "vue";
 import RuntimePanel from "./components/RuntimePanel.vue";
 import RegionPanel from "./components/RegionPanel.vue";
 import BaseImagePanel from "./components/BaseImagePanel.vue";
+import StoragePanel from "./components/StoragePanel.vue";
 
 defineOptions({ name: "CicdBuildEnv" });
 
@@ -36,6 +37,9 @@ function onTabChange(name: string) {
           v-if="activated['base-image']"
           v-show="tab === 'base-image'"
         />
+      </n-tab-pane>
+      <n-tab-pane name="storage" tab="对象存储">
+        <StoragePanel v-if="activated.storage" v-show="tab === 'storage'" />
       </n-tab-pane>
     </n-tabs>
   </div>

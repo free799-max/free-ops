@@ -20,6 +20,7 @@ from .models import (
     JenkinsInstance,
     JenkinsJobTemplate,
     JenkinsPodTemplate,
+    ObjectStorage,
     Pipeline,
     PipelineAtomicNode,
     ReleasePlan,
@@ -268,6 +269,14 @@ class AppConfigSerializer(serializers.ModelSerializer):
                                                              "continue"):
                 raise serializers.ValidationError(
                     f"{prefix}的 on_failure 仅支持 abort / continue")
+        seen = set()
+        for hook in value:
+            key = (str(hook.get("node_id")), hook.get("position"))
+            if key in seen:
+                raise serializers.ValidationError(
+                    "同一流水线节点的前置/后置各只允许一个钩子"
+                    f"（node_id={key[0]}，position={key[1]} 重复）")
+            seen.add(key)
         return value
 
 
@@ -835,3 +844,29 @@ class ReleaseRecordSerializer(serializers.ModelSerializer):
             "triggered_at", "finished_at",
         ]
         read_only_fields = ["triggered_by"]
+
+
+class ObjectStorageSerializer(serializers.ModelSerializer):
+    """deploy-context 用：下发给发布程序的存储配置（含 secret_key）。"""
+
+    class Meta:
+        model = ObjectStorage
+        fields = [
+            "name", "storage_type", "endpoint", "release_endpoint",
+            "access_key", "secret_key", "bucket", "secure",
+        ]
+
+
+class ObjectStorageManageSerializer(serializers.ModelSerializer):
+    """管理接口用：secret_key 只写不回显。"""
+
+    secret_key = serializers.CharField(max_length=255, write_only=True)
+
+    class Meta:
+        model = ObjectStorage
+        fields = [
+            "id", "name", "storage_type", "endpoint", "release_endpoint",
+            "access_key", "secret_key", "bucket", "origin", "env",
+            "secure", "is_active", "description", "created_at",
+            "updated_at",
+        ]
