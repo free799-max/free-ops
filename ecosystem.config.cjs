@@ -14,6 +14,7 @@ module.exports = {
       ignore_watch: ['**/__pycache__', '*.pyc'],
       watch_delay: 1000,
       max_memory_restart: '500M',
+      // 环境变量统一走 backend/.env（由 settings.py 的 dotenv 加载），此处不再注入
       error_file: './logs/pm2-backend-error.log',
       out_file: './logs/pm2-backend-out.log',
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
