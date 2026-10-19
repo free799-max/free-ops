@@ -26,6 +26,9 @@ INSTALLED_APPS = [
     "apps.cmdb",
     "apps.cicd",
     "apps.notify",
+    "apps.ticket",
+    "apps.task",
+    "apps.secret",
 ]
 
 MIDDLEWARE = [

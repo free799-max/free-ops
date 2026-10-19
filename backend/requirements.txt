@@ -7,3 +7,6 @@ psycopg[binary]
 requests
 pyyaml
 jinja2
+ansible-core
+kubernetes
+cryptography
