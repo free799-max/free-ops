@@ -10,6 +10,7 @@ import type { DropdownOption } from "naive-ui";
 
 import LayTags from "../tags/index.vue";
 import ModuleSwitch from "../module-switch/index.vue";
+import NotifyBell from "./notify-bell.vue";
 
 import Fold from "~icons/ri/menu-fold-line";
 import Unfold from "~icons/ri/menu-unfold-line";
@@ -69,6 +70,9 @@ function handleUserSelect(key: string) {
     </div>
 
     <div class="header-right">
+      <!-- 工单通知 -->
+      <NotifyBell />
+
       <!-- 全屏切换 -->
       <n-tooltip>
         <template #trigger>

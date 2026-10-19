@@ -142,13 +142,14 @@ const modules: PlatformModule[] = [
     key: "ticket",
     name: "工单系统",
     desc: "运维工单提交、审批与流转跟踪",
+    path: "/ticket/mine",
     features: [
-      { name: "我的工单", status: "todo" },
-      { name: "工单管理", status: "todo" },
-      { name: "工单分类", status: "todo" },
-      { name: "流程定义", status: "todo" },
-      { name: "审批中心", status: "todo" },
-      { name: "工单统计", status: "todo" }
+      { name: "我的工单", status: "done", path: "/ticket/mine" },
+      { name: "工单管理", status: "done", path: "/ticket/manage" },
+      { name: "工单分类", status: "done", path: "/ticket/category" },
+      { name: "流程定义", status: "done", path: "/ticket/process" },
+      { name: "审批中心", status: "done", path: "/ticket/approval" },
+      { name: "工单统计", status: "done", path: "/ticket/stats" }
     ]
   }
 ];
