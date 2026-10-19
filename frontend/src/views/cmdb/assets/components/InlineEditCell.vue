@@ -25,6 +25,11 @@ const emit = defineEmits<{
   (e: "saved", value: any): void;
 }>();
 
+/** password 字段不再存值（在密钥管理维护），禁止行内编辑 */
+const editable = computed(
+  () => props.canEdit && props.field.field_type !== "password"
+);
+
 const editing = ref(false);
 const saving = ref(false);
 const draft = ref<any>(null);
@@ -63,6 +68,7 @@ function normalizeForEdit(v: any) {
 const originalDraft = ref<any>(null);
 
 async function startEdit() {
+  if (!editable.value) return;
   draft.value = normalizeForEdit(props.value);
   originalDraft.value = cloneValue(draft.value);
   editing.value = true;
@@ -185,13 +191,20 @@ async function save() {
     <div
       class="cell"
       :class="{
-        editable: canEdit,
+        editable: editable,
         'is-json': field.field_type === 'json',
         hidden: editing && !isBlockEditor,
         gone: editing && isBlockEditor
       }"
     >
-      <div class="cell-display">
+      <div
+        class="cell-display"
+        :title="
+          field.field_type === 'password'
+            ? '认证密钥请在「密钥管理 - 资源关联」中维护'
+            : undefined
+        "
+      >
         <JsonEditor
           v-if="
             field.field_type === 'json' && value !== null && value !== undefined
@@ -203,7 +216,7 @@ async function save() {
         <template v-else>{{ fmtCell(field, value, refLabel) }}</template>
       </div>
       <n-button
-        v-if="canEdit"
+        v-if="editable"
         quaternary
         circle
         size="tiny"
@@ -246,13 +259,6 @@ async function save() {
           :autosize="{ minRows: 2, maxRows: 10 }"
           size="small"
           :placeholder="`请输入${field.name}`"
-        />
-        <n-input
-          v-else-if="field.field_type === 'password'"
-          v-model:value="draft"
-          type="password"
-          show-password-on="click"
-          size="small"
         />
         <n-input-number
           v-else-if="field.field_type === 'int'"

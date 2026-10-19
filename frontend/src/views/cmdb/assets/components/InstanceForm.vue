@@ -55,6 +55,8 @@ function initForm() {
   const values: Record<string, any> = {};
   props.model?.fields.forEach(f => {
     if (!f.is_active) return;
+    // password 字段不再存值（在密钥管理维护），不进入表单
+    if (f.field_type === "password") return;
     if (props.initial && f.code in props.initial) {
       values[f.code] = props.initial[f.code];
     } else if (f.default !== null && f.default !== undefined) {
@@ -117,6 +119,8 @@ watch(
   m => {
     const r: FormRules = {};
     m?.fields.forEach(f => {
+      // password 字段不参与表单校验（密钥在密钥管理维护）
+      if (f.field_type === "password") return;
       const items: NonNullable<FormRules[string]> = [];
       if (f.required) {
         items.push({
@@ -145,7 +149,17 @@ async function submit() {
   if (!formRef.value) return;
   try {
     await formRef.value.validate();
-    emit("submit", { ...form.value });
+    // 剔除 password 字段：凭证在密钥管理维护，不随实例提交
+    const passwordCodes = new Set(
+      (props.model?.fields || [])
+        .filter(f => f.field_type === "password")
+        .map(f => f.code)
+    );
+    const values: Record<string, any> = {};
+    Object.entries(form.value).forEach(([k, v]) => {
+      if (!passwordCodes.has(k)) values[k] = v;
+    });
+    emit("submit", values);
   } catch {
     // 校验未通过，naive-ui 会自动展示错误信息
   }
@@ -200,14 +214,14 @@ defineExpose({ submit, formRef });
             :readonly="!isWritable(f)"
             height="180px"
           />
-          <n-input
-            v-else-if="f.field_type === 'password'"
-            v-model:value="form[f.code]"
-            type="password"
-            show-password-on="click"
-            :disabled="!isWritable(f)"
-            :placeholder="`请输入${f.name}`"
-          />
+          <div v-else-if="f.field_type === 'password'" class="password-hint">
+            <span class="hint-text">
+              认证密钥请在「密钥管理 - 资源关联」中维护
+            </span>
+            <router-link to="/secret/bindings" class="hint-link">
+              前往维护
+            </router-link>
+          </div>
           <n-input
             v-else-if="f.field_type === 'url'"
             v-model:value="form[f.code]"
@@ -284,6 +298,19 @@ defineExpose({ submit, formRef });
 </template>
 
 <style scoped>
+.password-hint {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  font-size: 12px;
+  color: #a8abb2;
+}
+
+.password-hint .hint-link {
+  color: var(--primary-color);
+}
+
 .field-section + .field-section {
   margin-top: 4px;
 }

@@ -332,8 +332,13 @@ def _coerce(field: ModelField, raw):
     return raw
 
 
-def read_instance_values(instance: AssetInstance, readable_fields=None) -> dict:
-    """从 EAV 读出 {field_code: value}。"""
+def read_instance_values(instance: AssetInstance, readable_fields=None,
+                         *, mask_secrets=True) -> dict:
+    """从 EAV 读出 {field_code: value}。
+
+    password 字段不再存值（认证密钥在密钥管理-资源关联维护），一律返回
+    None；mask_secrets 参数为兼容调用方保留，已无实际作用。
+    """
     values = instance.values.select_related("field").all()
     result = {}
     allowed = None if readable_fields is None else {f.id for f in readable_fields}
@@ -342,13 +347,15 @@ def read_instance_values(instance: AssetInstance, readable_fields=None) -> dict:
             continue
         if allowed is not None and v.field_id not in allowed:
             continue
-        result[v.field.code] = v.value
+        result[v.field.code] = (None if v.field.field_type == "password"
+                                else v.value)
     return result
 
 
 def write_instance_values(instance: AssetInstance, data: dict, diff: list | None = None):
     """把 {field_code: value} 写入 EAV，未提交的字段保持不变；提交 None 表示清空。
 
+    password 字段不存值，提交时静默忽略（不报错、不落库）。
     一次性读出已有值，按 新增/更新/删除 分批 bulk 执行，避免逐字段往返。
     无实际变化的字段不写库；diff 非 None 时，对每个实际变化的字段追加
     (field, old_value, new_value) 元组。
@@ -359,6 +366,8 @@ def write_instance_values(instance: AssetInstance, data: dict, diff: list | None
         field = fields.get(code)
         if field is None:
             raise serializers.ValidationError(f"模型 {instance.model.code} 不存在字段 {code}")
+        if field.field_type == "password":
+            continue
         coerced[code] = (field, _coerce(field, raw))
 
     existing = {
@@ -408,11 +417,20 @@ def record_change(instance: AssetInstance, action: str, *, diff=None, snapshot=N
 
     diff 为 write_instance_values 产出的 (field, old, new) 元组列表；
     snapshot 为 {field_code: value} 全量快照（create/delete 用）。
+    password 字段不存值，变更记录与快照中一律跳过。
     """
+    password_codes = set(
+        instance.model.fields.filter(field_type="password")
+        .values_list("code", flat=True))
+
     changes = [
         {"field": field.code, "field_name": field.name, "old": old, "new": new}
         for field, old, new in (diff or [])
+        if field.code not in password_codes
     ]
+    if snapshot and password_codes:
+        snapshot = {code: value for code, value in snapshot.items()
+                    if code not in password_codes}
     return InstanceChange.objects.create(
         instance=instance, model=instance.model, action=action,
         changes=changes, snapshot=snapshot or {}, operator=operator,
@@ -421,7 +439,11 @@ def record_change(instance: AssetInstance, action: str, *, diff=None, snapshot=N
 
 def validate_instance_data(model: AssetModel, data: dict, *, partial=False,
                            writable_fields=None, instance=None):
-    """按字段元数据校验提交数据，返回规整后的数据。"""
+    """按字段元数据校验提交数据，返回规整后的数据。
+
+    password 字段不存值（认证密钥在密钥管理-资源关联维护），提交时静默
+    忽略，必填校验也跳过。
+    """
     fields = {f.code: f for f in model.fields.filter(is_active=True)}
     writable = None if writable_fields is None else {f.code for f in writable_fields}
     cleaned = {}
@@ -431,6 +453,8 @@ def validate_instance_data(model: AssetModel, data: dict, *, partial=False,
         field = fields.get(code)
         if field is None:
             errors[code] = "字段不存在"
+            continue
+        if field.field_type == "password":
             continue
         if writable is not None and code not in writable:
             errors[code] = "无该字段的写权限"
@@ -442,6 +466,8 @@ def validate_instance_data(model: AssetModel, data: dict, *, partial=False,
 
     if not partial:
         for code, field in fields.items():
+            if field.field_type == "password":
+                continue
             if field.required and code not in cleaned:
                 errors.setdefault(code, "必填字段缺失")
             elif field.required and cleaned.get(code) is None:
