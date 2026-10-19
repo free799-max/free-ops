@@ -98,6 +98,14 @@ class Command(BaseCommand):
     def get(self, model_code, key):
         return self.inst[model_code][key]
 
+    def add_conn_fields(self, model_code, data, **fields):
+        """追加任务中心连接信息示例字段；模型无对应字段时跳过，保持容错。"""
+        known = self.fields.get(model_code, {})
+        for code, value in fields.items():
+            if code in known:
+                data[code] = value
+        return data
+
     def link(self, rel_code, src, tgt):
         """按绑定与基数约束创建实例关系（与接口逻辑一致）。"""
         relation = self.relations[rel_code]
@@ -259,7 +267,8 @@ class Command(BaseCommand):
             sn = (f"{sn_prefix}{purchase[2:4]}{purchase[5:7]}A{idx:04d}"
                   if sn_prefix != "DELL" else
                   f"{7 - idx % 7}XKZ{idx}R{(idx * 3) % 10}")
-            self.create("physical_machine", name, {
+            self.create("physical_machine", name,
+                        self.add_conn_fields("physical_machine", {
                 "name": name, "hostname": f"{name}.idc.example.com",
                 "sn": sn, "ip": f"192.168.{seg}.{last}",
                 "os": "CentOS Linux 7.9", "status": "online",
@@ -271,7 +280,8 @@ class Command(BaseCommand):
                 "disk_gb": disk, "purchase_date": purchase,
                 "warranty_expire": warranty,
                 "remark": "KVM 虚拟化宿主机" if role == "kvm" else "大数据裸金属节点",
-            })
+            }, ssh_port=22, ssh_user="opsadmin", ssh_auth_type="password",
+                ssh_password="Ops@Demo#2024"))
             self.link("belong",
                       self.get("physical_machine", name),
                       self.get("rack", rack_key))
@@ -315,13 +325,14 @@ class Command(BaseCommand):
             city = idc_key.split("xx")[0] if idc_key == "hzxx" else \
                 ("sh" if idc_key == "shwgq" else "bj")
             host_name = f"pm-{city}-kvm-0{host_idx + 1}"
-            self.create("vm", name, {
+            self.create("vm", name, self.add_conn_fields("vm", {
                 "name": name, "hostname": f"{name}.vm.example.com", "ip": ip,
                 "os": os_, "status": "running", "cpu": cpu, "memory_gb": mem,
                 "disk_gb": disk, "host": self.get("physical_machine", host_name).id,
                 "create_date": "2024-03-12", "expire_date": "2027-03-11",
                 "remark": remark,
-            })
+            }, ssh_port=22, ssh_user="opsadmin", ssh_auth_type="password",
+                ssh_password="Ops@Demo#2024"))
             self.link("run",
                       self.get("vm", name),
                       self.get("physical_machine", host_name))
@@ -544,7 +555,11 @@ class Command(BaseCommand):
             }
             if v.get("pub"):
                 data["public_ip"] = v["pub"]
-            self.create("cloud_vm", v["key"], data)
+            self.create("cloud_vm", v["key"],
+                        self.add_conn_fields(
+                            "cloud_vm", data, ssh_port=22, ssh_user="opsadmin",
+                            ssh_auth_type="password",
+                            ssh_password="Ops@Demo#2024"))
             self.link("belong",
                       self.get("cloud_vm", v["key"]),
                       self.get("region", v["region"]))
@@ -569,13 +584,15 @@ class Command(BaseCommand):
         ]
         for key, name, version, mode, provider, plugin, pod_cidr, svc_cidr, \
                 api, masters, nodes, desc in clusters:
-            self.create("k8s_cluster", key, {
+            self.create("k8s_cluster", key,
+                        self.add_conn_fields("k8s_cluster", {
                 "name": name, "version": version, "deploy_mode": mode,
                 "provider": provider, "status": "running",
                 "network_plugin": plugin, "pod_cidr": pod_cidr,
                 "service_cidr": svc_cidr, "api_server": api,
-                "master_count": masters, "node_count": nodes, "description": desc,
-            })
+                "master_count": masters, "node_count": nodes,
+                "description": desc,
+            }, tls_skip_verify=(key == "test")))
 
         # 集群 -> 节点（云主机）
         node_map = {

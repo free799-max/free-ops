@@ -15,7 +15,7 @@ export default {
     {
       path: "/task/list",
       name: "TaskList",
-      component: () => import("@/views/common/under-construction/index.vue"),
+      component: () => import("@/views/task/list/index.vue"),
       meta: { title: "任务列表" }
     },
     {
