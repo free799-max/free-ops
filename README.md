@@ -38,6 +38,15 @@
 - **通知管理**：多渠道通知发送
 - **认证鉴权**：JWT（simplejwt）登录，按钮级权限控制
 
+### 🔐 密钥管理
+
+- **加密密钥库**：密钥（密码/SSH 私钥/API Token/kubeconfig 等）经 Fernet 对称加密落库，主密钥由环境变量 `SECRET_ENCRYPTION_KEY` 注入
+- **资源关联**：密钥通过「资源关联」绑定到 CMDB 资源（模型 × 实例 × 凭证字段，如服务器的 `ssh_password`/`ssh_key`、集群的 `kubeconfig`/`api_token`），支持批量绑定；CMDB 实例不再保存密码字段值
+- **分组默认 + 单机覆盖**：可为某类资源（模型级）的凭证用途设默认密钥，实例未单独绑定时自动回落，实例级绑定优先（借鉴 Rundeck/Spug 的分层覆盖模式）
+- **引用解耦**：Git / Jenkins 等 CICD 凭证支持 `secret://<id>` 引用密钥库条目，执行时才解密，明文不落库
+- **访问审计**：查看明文、绑定/解绑/换绑、被任务/流水线引用使用均记录审计日志
+- **权限两级**：普通用户管理自己的密钥及其关联，管理员可管理全部
+
 ## 🧭 路线图
 
 ### 进行中
@@ -100,6 +109,18 @@ python manage.py runserver 127.0.0.1:8010
 
 数据库默认连接 `127.0.0.1:5433/free_ops`（用户 free_ops），可用环境变量 `DB_HOST / DB_PORT / DB_NAME / DB_USER / DB_PASSWORD` 覆盖。
 
+密钥管理模块需要主密钥环境变量 `SECRET_ENCRYPTION_KEY`（不配置时仅密钥库加解密接口报错，其他功能不受影响）：
+
+```bash
+# 生成主密钥（安装依赖后）
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+export SECRET_ENCRYPTION_KEY=<上面生成的值>
+# 部署后自检主密钥可用
+python manage.py secret_check
+```
+
+任务中心（配置比对/回写/服务初始化）的服务器型任务通过 ansible 直连目标主机：**密码方式 SSH 需要部署机安装 `sshpass`**（推荐改用密钥方式，无此依赖）；容器型任务通过 kubernetes SDK 直连集群，凭证从 CMDB 读取（约定字段见「CMDB 设计」）。
+
 ### 前端（端口 8848）
 
 ```bash
@@ -124,6 +145,7 @@ cd frontend && pnpm typecheck
 - **订阅**：`ModelSubscription`（用户或角色订阅模型）是查看实例数据的前置条件；超管豁免
 - **权限**：`ModelPermission`（角色×模型：增/改/删）+ `FieldPermission`（角色×字段：读/写，多角色取并集，无配置默认放开）
 - **关系**：`ModelRelation`（关系类型）+ `ModelRelationBinding`（模型间绑定，含基数约束）+ `InstanceRelation`（实例间关系）
+- **任务中心连接字段约定**：主机模型（vm/physical_machine/cloud_vm）用 `ssh_port`(缺省22)/`ssh_user`/`ssh_auth_type`(password|key)，cloud_vm 另可用 `ssh_addr` 指定登录地址（缺省取 `private_ip` 回退 `public_ip`）；k8s_cluster 用 `api_server`、`tls_skip_verify` 跳过证书校验。凭证字段（`ssh_password`/`ssh_key`/`kubeconfig`/`api_token`）**不在 CMDB 存值**，统一在密钥管理的「资源关联 / 默认密钥」中绑定到实例或模型（实例绑定优先于模型默认），执行时解析解密并记审计；password 类型字段在 API 输出恒为空、不可写入、变更记录跳过
 
 ## 📡 API 概览
 
@@ -142,6 +164,10 @@ cd frontend && pnpm typecheck
 | `/api/cmdb/subscriptions/` | 订阅管理 |
 | `/api/cmdb/model-permissions/` `/field-permissions/`（含 `/bulk/`） | 权限配置 |
 | `/api/cicd/...` | 流水线 / 应用配置 / 发布 / 构建环境 |
+| `/api/secret/secrets/` | 密钥库 CRUD（加密存储，列表/详情不回传明文） |
+| `POST /api/secret/secrets/{id}/reveal/` | 查看密钥明文（记录审计） |
+| `/api/secret/bindings/`（含 `/batch/`） | 密钥-资源关联（实例绑定与模型默认，批量绑定/换绑/解绑） |
+| `/api/secret/access-logs/` | 密钥访问审计日志 |
 | `/api/notify/...` | 通知渠道与记录 |
 
 ---
