@@ -23,6 +23,11 @@ const themeOverrides: GlobalThemeOverrides = {
     primaryColorHover: "#6366F1",
     primaryColorPressed: "#4338CA",
     primaryColorSuppl: "#4F46E5"
+  },
+  Radio: {
+    buttonColorActive: "#4F46E5",
+    buttonTextColorActive: "#FFFFFF",
+    buttonBorderColorActive: "#4F46E5"
   }
 };
 </script>

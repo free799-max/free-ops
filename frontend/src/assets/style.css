@@ -375,3 +375,42 @@ body {
   accent-color: var(--primary);
   cursor: pointer;
 }
+
+/* naive-ui 悬浮提示统一字号：tooltip 传送到 body 渲染，需全局规则覆盖默认 14px */
+.n-tooltip {
+  font-size: 12px;
+}
+
+/* ====== 页面查询头部（.toolbar）统一密度标准 ======
+   标准：控件文字 13px、控件内图标 14px、按钮文字 13px、下拉选项 13px */
+.toolbar .n-base-selection-label,
+.toolbar .n-base-selection-placeholder,
+.toolbar .n-base-selection-input,
+.toolbar .n-input__input-el,
+.toolbar .n-input__placeholder {
+  font-size: 13px;
+}
+
+/* 控件内图标（下拉箭头/清除/日历等） */
+.toolbar .n-base-suffix svg,
+.toolbar .n-base-prefix svg,
+.toolbar .n-input__suffix svg,
+.toolbar .n-input__prefix svg,
+.toolbar .n-icon {
+  width: 14px;
+  height: 14px;
+  font-size: 14px;
+}
+
+/* 工具栏按钮文字 */
+.toolbar .n-button {
+  font-size: 13px;
+}
+
+/* 下拉选项面板（teleport 到 body，全站统一 13px）
+   naive-ui 运行时注入的规则为 .n-base-select-menu .n-base-select-option，
+   这里需提高优先级才能覆盖其 14px 的选项字号 */
+body .n-base-select-menu .n-base-select-option {
+  font-size: 13px;
+}
+

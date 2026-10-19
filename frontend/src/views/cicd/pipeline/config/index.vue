@@ -1646,7 +1646,7 @@ function clearCanvas() {
   cursor: help;
 }
 
-/* 失败策略按钮组：与应用配置一致的主题色填充选中态，去掉光晕 */
+/* 失败策略按钮组 */
 .node-form .n-radio-group {
   display: inline-flex;
   width: auto;
@@ -1654,34 +1654,5 @@ function clearCanvas() {
 
 .node-form .n-radio-group .n-radio-button {
   padding: 0 16px;
-  transition:
-    color 0.2s ease,
-    background-color 0.2s ease,
-    border-color 0.2s ease;
-}
-
-.node-form .n-radio-button.n-radio-button--checked {
-  background: var(--primary);
-  border-color: var(--primary);
-  box-shadow: none;
-}
-
-/* 光晕画在 state-border 上，需压过 naive :not(:active) 规则的优先级 */
-.node-form
-  .n-radio-button.n-radio-button--checked
-  .n-radio-button__state-border,
-.node-form
-  .n-radio-button.n-radio-button--focus:not(:active)
-  .n-radio-button__state-border {
-  box-shadow: none;
-}
-
-.node-form .n-radio-button.n-radio-button--checked .n-radio__label {
-  font-weight: 500;
-  color: #fff;
-}
-
-.node-form .n-radio-button:not(.n-radio-button--checked):hover {
-  color: var(--primary);
 }
 </style>

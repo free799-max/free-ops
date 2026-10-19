@@ -2076,37 +2076,4 @@ onMounted(() => {
 .app-template-dialog .n-base-selection {
   font-size: 13px;
 }
-
-/* 单选按钮：选中态改为主题色填充，替代默认的描边样式 */
-.app-template-dialog .n-radio-button {
-  transition:
-    color 0.2s ease,
-    background-color 0.2s ease,
-    border-color 0.2s ease;
-}
-
-.app-template-dialog .n-radio-button.n-radio-button--checked {
-  background: var(--primary);
-  border-color: var(--primary);
-  box-shadow: none;
-}
-
-/* 去掉选中态外圈的光晕层（naive 的 focus 环画在 state-border 上，需压过其 :not(:active) 规则的优先级） */
-.app-template-dialog
-  .n-radio-button.n-radio-button--checked
-  .n-radio-button__state-border,
-.app-template-dialog
-  .n-radio-button.n-radio-button--focus:not(:active)
-  .n-radio-button__state-border {
-  box-shadow: none;
-}
-
-.app-template-dialog .n-radio-button.n-radio-button--checked .n-radio__label {
-  font-weight: 500;
-  color: #fff;
-}
-
-.app-template-dialog .n-radio-button:not(.n-radio-button--checked):hover {
-  color: var(--primary);
-}
 </style>
