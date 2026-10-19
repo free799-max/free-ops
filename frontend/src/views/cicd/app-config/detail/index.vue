@@ -13,6 +13,7 @@ import DeployConfigView from "./DeployConfigView.vue";
 import DeployConfigModal from "./DeployConfigModal.vue";
 import ApplyTemplateModal from "./ApplyTemplateModal.vue";
 import StepHooksPanel from "./StepHooksPanel.vue";
+import InitPanel from "./InitPanel.vue";
 import SyncStatusTag from "../../basic-config/components/jenkins/SyncStatusTag.vue";
 
 defineOptions({ name: "AppConfigDetail" });
@@ -138,6 +139,14 @@ function openEdit() {
 
 async function onSaved() {
   await load();
+}
+
+// ---------------- 初始化面板（配置比对 / 配置回写 / 服务初始化） ----------------
+
+const initPanelRef = ref<InstanceType<typeof InitPanel>>();
+
+function openInit() {
+  if (activeConfig.value) initPanelRef.value?.open(activeConfig.value);
 }
 
 // ---------------- 从模板创建 / 渲染、删除 ----------------
@@ -266,8 +275,8 @@ function formatTime(v: string) {
               >
                 创建
               </n-button>
-              <n-button size="small" type="primary" secondary @click="load()">
-                刷新
+              <n-button size="small" type="primary" secondary @click="openInit">
+                初始化
               </n-button>
               <n-button size="small" type="primary" secondary @click="openEdit">
                 编辑
@@ -313,6 +322,13 @@ function formatTime(v: string) {
       ref="applyModalRef"
       :app-config="detail"
       @saved="onSaved"
+    />
+    <InitPanel
+      v-if="detail"
+      ref="initPanelRef"
+      :app-config="detail"
+      :region-labels="regionLabels"
+      @refresh="load()"
     />
   </n-modal>
 </template>

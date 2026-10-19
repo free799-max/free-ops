@@ -45,15 +45,44 @@ let timer: ReturnType<typeof setInterval> | null = null;
 let notifiedFinished = false;
 
 const lines = computed(() =>
-  text.value.split("\n").map(line => ({ text: line, type: detect(line) }))
+  cleanLogText(text.value)
+    .split("\n")
+    .map(raw => {
+      const { ts, text: line } = splitTimestamp(raw);
+      return { text: line, ts, type: detect(line) };
+    })
 );
+
+/** 清洗 Jenkins 控制台日志：剥离 Pipeline 步骤的隐藏超链接注解
+ * （\x1b[8mha:////…base64…\x1b[0m，Jenkins UI 用来做步骤跳转）和
+ * ANSI 颜色/控制码。对累积全文清洗，注解跨轮询分片也能完整剥离。 */
+function cleanLogText(raw: string): string {
+  return raw
+    .replace(/(?:\x1b)?\[8mha:\/\/\/\/[A-Za-z0-9+/=]+(?:\x1b)?\[0m/g, "")
+    .replace(/\x1b\[[0-9;]*m/g, "");
+}
+
+/** 行首 ISO 时间戳（timestamps 插件，UTC）拆出来转本地时间，单独淡化展示。
+ * 只吃掉分隔用的一个空格，保留内容自身的缩进（如 YAML 输出）。 */
+const TS_RE = /^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.\d+Z\] ?/;
+
+function splitTimestamp(line: string): { ts: string; text: string } {
+  const m = line.match(TS_RE);
+  if (!m) return { ts: "", text: line };
+  const d = new Date(`${m[1]}Z`);
+  const ts = Number.isNaN(d.getTime())
+    ? m[1].split("T")[1]
+    : d.toLocaleTimeString("zh-CN", { hour12: false });
+  return { ts, text: line.slice(m[0].length) };
+}
 
 const statusMeta = computed(
   () => RECORD_STATUS_MAP[status.value] || RECORD_STATUS_MAP.unknown
 );
 
-/** 参考 veops 日志着色：流水线步骤灰、命令蓝、INFO 绿、WARN 黄、ERROR 红 */
+/** 参考 veops 日志着色：阶段标题青、流水线步骤灰、命令蓝、INFO 绿、WARN 黄、ERROR 红 */
 function detect(line: string) {
+  if (/\[Pipeline\] (stage|\{ \()/.test(line)) return "stage";
   if (line.includes("[Pipeline]")) return "pipe";
   if (line.includes("ERROR") || line.startsWith("ERROR")) return "error";
   if (line.includes("WARN") || line.includes("Warning")) return "warning";
@@ -139,7 +168,7 @@ watch(
     preset="card"
     class="release-log-modal"
     :title="`发布日志${record?.jenkins_build_number ? ` #${record.jenkins_build_number}` : ''}`"
-    style="width: 960px; max-width: 92vw"
+    style="width: 1200px; max-width: 94vw"
     @update:show="emit('update:show', $event)"
   >
     <div class="log-toolbar">
@@ -170,7 +199,10 @@ watch(
               :class="`log-line log-line-${line.type}`"
             >
               <td class="line-number">{{ i + 1 }}</td>
-              <td class="line-content">{{ line.text }}</td>
+              <td class="line-content">
+                <span v-if="line.ts" class="line-ts">{{ line.ts }}</span
+                >{{ line.text }}
+              </td>
             </tr>
           </tbody>
         </table>
@@ -187,6 +219,7 @@ watch(
   display: flex;
   gap: 10px;
   align-items: center;
+  padding: 14px 16px 0;
   margin-bottom: 10px;
 }
 
@@ -208,16 +241,16 @@ watch(
 }
 
 .log-viewer {
-  height: 60vh;
-  padding: 6px 0;
+  height: 65vh;
+  padding: 8px 0;
   overflow: auto;
-  font-family: "Courier New", Courier, monospace;
-  font-size: 12px;
-  line-height: 1.6;
-  color: #d4d4d4;
+  font-family: Consolas, "JetBrains Mono", "Courier New", Courier, monospace;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: #e8e8e8;
   background-color: #1e1e1e;
-  border: 1px solid #333;
-  border-radius: 4px;
+  border-top: 1px solid #333;
+  border-radius: 0 0 6px 6px;
 }
 
 .log-table {
@@ -233,18 +266,32 @@ watch(
 .line-number {
   width: 48px;
   padding: 0 8px 0 10px;
-  color: #6a9955;
+  color: #5c5c5c;
   text-align: right;
   user-select: none;
-  border-right: 1px solid #444;
+  border-right: 1px solid #333;
 }
 
 .line-content {
   padding-left: 10px;
 }
 
+.line-ts {
+  display: inline-block;
+  width: 62px;
+  margin-right: 10px;
+  color: #787878;
+  text-align: right;
+  user-select: none;
+}
+
 .log-line-pipe {
-  color: #727272;
+  color: #8c8c8c;
+}
+
+.log-line-stage {
+  color: #4ec9b0;
+  font-weight: 600;
 }
 
 .log-line-info {
@@ -274,5 +321,12 @@ watch(
 <style>
 .release-log-modal .n-card-header__main {
   font-size: 15px;
+}
+
+/* 日志区撑满卡片：内容区 padding 清零。naive-ui 2.45 内容区类名是
+   .n-card-content（不是旧版的 .n-card__content），其样式运行时注入
+   且优先级相同，需要 !important 覆盖；留白由工具栏自己控制 */
+.release-log-modal .n-card-content {
+  padding: 0 !important;
 }
 </style>

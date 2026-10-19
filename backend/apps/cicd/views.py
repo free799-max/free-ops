@@ -1,7 +1,9 @@
 import json
 import re
 
-from django.db.models import Count
+import django_filters
+
+from django.db.models import Count, Q
 
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -629,7 +631,7 @@ class JenkinsJobTemplateViewSet(JenkinsSyncViewSetMixin,
     queryset = JenkinsJobTemplate.objects.select_related("instance",
                                                          "created_by")
     serializer_class = JenkinsJobTemplateSerializer
-    search_fields = ["name", "job_name"]
+    search_fields = ["name"]
     filterset_fields = ["instance", "is_active", "sync_status"]
     sync_method = "sync_job"
 
@@ -950,7 +952,8 @@ class ReleasePlanViewSet(viewsets.ModelViewSet):
         tag_branch 任选版本。RELEASE_ACTION、DEPLOY_ID（发布记录 ID，
         流水线脚本凭它回查应用配置与发布计划）、TAG_BRANCH 作为固定触发
         参数传入；每次发布/回退可用 deploy_hosts 单独选定机器（未传时
-        沿用发布计划的选定机器，空 = 部署配置全部机器），逗号拼接为
+        沿用发布计划的选定机器；server 型发布/回退必须选定机器，空 =
+        一台都不部署，直接拒绝），逗号拼接为
         DEPLOY_HOSTS 固定传入，并在发布记录上留存快照。流水线编排图
         非空时，按 action 筛选节点（节点 actions 勾选的动作才执行，空 =
         全跳过；未设置过 actions 的老节点 = 所有动作都执行）并拓扑排序，
@@ -993,6 +996,11 @@ class ReleasePlanViewSet(viewsets.ModelViewSet):
                    else str(detail))
             return fail(msg)
         app = plan.app
+        # server 型发布/回退必须显式选定机器：空 = 一台都不部署，
+        # 不允许再按「全部机器」兜底，防止误发
+        if app.release_type == "server" and act in ("release", "back") \
+                and not hosts:
+            return fail("服务器发布必须选择要部署的机器")
         pipeline = plan.pipeline if plan.pipeline_id else app.pipeline
         if pipeline is None:
             return fail("发布计划未关联流水线，且应用配置也未关联流水线")
@@ -1028,7 +1036,7 @@ class ReleasePlanViewSet(viewsets.ModelViewSet):
         overrides["DEPLOY_ID"] = str(record.id)
         if tag_branch:
             overrides["TAG_BRANCH"] = tag_branch
-        # 本次动作选定机器（空 = 部署配置的全部机器）以逗号拼接传入
+        # 本次动作选定机器以逗号拼接传入
         deploy_hosts = ",".join(
             str(h["value"]) for h in hosts
             if isinstance(h, dict) and str(h.get("value") or "").strip())
@@ -1079,19 +1087,73 @@ class ReleasePlanViewSet(viewsets.ModelViewSet):
                   status.HTTP_201_CREATED)
 
 
+class ReleaseRecordFilter(django_filters.FilterSet):
+    """发布记录全局列表过滤：项目/系统/区域/环境/动作/状态/版本/时间范围。"""
+
+    tag_branch = django_filters.CharFilter(lookup_expr="icontains")
+    triggered_at_after = django_filters.IsoDateTimeFilter(
+        field_name="triggered_at", lookup_expr="gte")
+    triggered_at_before = django_filters.IsoDateTimeFilter(
+        field_name="triggered_at", lookup_expr="lte")
+
+    class Meta:
+        model = ReleaseRecord
+        fields = {
+            "plan": ["exact"],
+            "plan__app": ["exact"],
+            "plan__app__project": ["exact"],
+            "plan__app__system": ["exact"],
+            "plan__origin": ["exact"],
+            "plan__env": ["exact"],
+            "action": ["exact"],
+            "status": ["exact"],
+            "triggered_by": ["exact"],
+        }
+
+
 class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
-    """发布记录：列表（?plan= 过滤）+ refresh 回查 Jenkins 构建状态。"""
+    """发布记录：全局列表（分页 + 多维过滤）+ 历史版本时间线 + 状态操作。"""
 
     queryset = ReleaseRecord.objects.select_related(
-        "plan", "plan__app", "plan__pipeline", "triggered_by")
+        "plan", "plan__app", "plan__app__pipeline",
+        "plan__app__pipeline__jenkins_instance",
+        "plan__pipeline", "plan__pipeline__jenkins_instance",
+        "triggered_by",
+    ).order_by("-triggered_at")
     serializer_class = ReleaseRecordSerializer
-    pagination_class = None
-    filterset_fields = ["plan", "status"]
+    filterset_class = ReleaseRecordFilter
 
     def get_permissions(self):
-        if self.action in ("list", "retrieve", "log", "deploy_context"):
+        if self.action in ("list", "retrieve", "log", "deploy_context",
+                           "history"):
             return super().get_permissions()
         return [IsAdminUser()]
+
+    @action(detail=True, methods=["get"])
+    def history(self, request, pk=None):
+        """历史版本时间线：同 应用+区域+环境 下，当前记录前后各 10 条记录。
+
+        部署记录只读本页不触碰 Jenkins；时间线完全来自库内记录，
+        以 (triggered_at, id) 排序定位当前记录的邻接记录。
+        """
+        record = self.get_object()
+        plan = record.plan
+        base = self.get_queryset().filter(
+            plan__app_id=plan.app_id, plan__origin=plan.origin,
+            plan__env=plan.env)
+        before = base.filter(
+            Q(triggered_at__lt=record.triggered_at) |
+            Q(triggered_at=record.triggered_at, id__lt=record.id)
+        ).order_by("-triggered_at", "-id")[:10]
+        after = base.filter(
+            Q(triggered_at__gt=record.triggered_at) |
+            Q(triggered_at=record.triggered_at, id__gt=record.id)
+        ).order_by("triggered_at", "id")[:10]
+        return ok({
+            "current_id": record.id,
+            "before": self.get_serializer(before, many=True).data,
+            "after": self.get_serializer(after, many=True).data,
+        })
 
     @action(detail=True, methods=["get"], url_path="deploy-context")
     def deploy_context(self, request, pk=None):
@@ -1157,7 +1219,7 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
         except JenkinsError as e:
             return fail(f"查询 Jenkins 失败：{e}")
         record.finished_at = record.finished_at or (
-            timezone.now() if record.status in ("success", "failed")
+            timezone.now() if record.status in self.TERMINAL_STATUS
             else None)
         record.save()
         data["status"] = record.status
@@ -1218,7 +1280,7 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
         except JenkinsError as e:
             return fail(f"查询 Jenkins 失败：{e}")
         record.finished_at = record.finished_at or (
-            timezone.now() if record.status in ("success", "failed")
+            timezone.now() if record.status in self.TERMINAL_STATUS
             else None)
         record.save()
         return ok(self.get_serializer(record).data)
@@ -1253,3 +1315,5 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
         else:
             record.status = "unknown"
             record.message = f"Jenkins 构建结果: {st['result'] or '无'}"
+
+    TERMINAL_STATUS = ("success", "failed", "unknown")

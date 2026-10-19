@@ -75,7 +75,10 @@ def builtin_context(pipeline):
 
 
 def resolve_instance(instance_id):
-    """把 CMDB 实例 ID 解析为完整属性字典；不存在返回 None。"""
+    """把 CMDB 实例 ID 解析为完整属性字典；不存在返回 None。
+
+    password 字段不再存值（认证密钥走密钥管理-资源关联），统一返回 None。
+    """
     try:
         inst = AssetInstance.objects.select_related("model").get(pk=instance_id)
     except (AssetInstance.DoesNotExist, ValueError, TypeError):
@@ -86,7 +89,7 @@ def resolve_instance(instance_id):
         "display_name": inst.display_name,
     }
     fields = inst.model.fields.filter(is_active=True)
-    row.update(read_instance_values(inst, fields))
+    row.update(read_instance_values(inst, fields, mask_secrets=False))
     return row
 
 
@@ -569,16 +572,18 @@ class GitRefError(Exception):
     """查询远程 Git 仓库分支/标签失败，message 可直接展示（不含凭据）。"""
 
 
-def _git_auth_url(git_url, config):
+def _git_auth_url(git_url, config, credential=None):
     """把凭据注入 http(s) 仓库地址；不适用于 http(s) 时原样返回。
 
-    返回的地址含明文凭据，仅用于子进程调用，不得写日志或错误消息。
+    credential 为已解析（secret:// 引用解密后）的凭据，缺省取
+    config.credential。返回的地址含明文凭据，仅用于子进程调用，
+    不得写日志或错误消息。
     """
     from urllib.parse import quote
 
     if not git_url.startswith(("http://", "https://")):
         return git_url
-    credential = config.credential or ""
+    credential = config.credential if credential is None else credential
     if not credential:
         return git_url
     scheme, rest = git_url.split("://", 1)
@@ -602,12 +607,15 @@ def list_git_refs(git_url):
 
     凭据取自默认且启用的 GitConfig（无默认则取第一个启用的）：token/
     password 注入 http(s) 地址，ssh_key 写入临时文件并设
-    GIT_SSH_COMMAND（用完删除）。凭据只用于子进程，不出现在错误消息里。
+    GIT_SSH_COMMAND（用完删除）。凭据支持 secret://<id> 引用密钥库
+    （此处解密并写 use 审计），只用于子进程，不出现在错误消息里。
     失败抛 GitRefError。
     """
     import os
     import subprocess
     import tempfile
+
+    from apps.secret.services import resolve_value
 
     from .models import GitConfig
 
@@ -618,11 +626,17 @@ def list_git_refs(git_url):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     key_path = None
     if config is not None:
-        if config.auth_type == "ssh_key" and config.credential \
+        try:
+            credential = resolve_value(
+                config.credential or "",
+                source=f"cicd:git:{config.id}") if config.credential else ""
+        except ValueError as e:
+            raise GitRefError(str(e)) from None
+        if config.auth_type == "ssh_key" and credential \
                 and not git_url.startswith(("http://", "https://")):
             fd, key_path = tempfile.mkstemp(prefix="freeops_gitkey_")
             try:
-                os.write(fd, config.credential.encode())
+                os.write(fd, credential.encode())
             finally:
                 os.close(fd)
             os.chmod(key_path, 0o600)
@@ -630,7 +644,7 @@ def list_git_refs(git_url):
                 f"ssh -i {key_path} -o BatchMode=yes"
                 " -o StrictHostKeyChecking=no")
         else:
-            url = _git_auth_url(git_url, config)
+            url = _git_auth_url(git_url, config, credential)
     try:
         proc = subprocess.run(
             ["git", "ls-remote", "--heads", "--tags", url],

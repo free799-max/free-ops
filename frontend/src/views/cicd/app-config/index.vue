@@ -35,7 +35,6 @@ defineOptions({ name: "CicdAppConfig" });
 interface AppConfigForm {
   project: string;
   system: string;
-  name: string;
   git_url: string;
   release_type: "server" | "kube";
   dev_language: "java" | "node" | "python" | "go" | "rust";
@@ -133,7 +132,6 @@ const formRef = ref<FormInst | null>(null);
 const form = ref<AppConfigForm>({
   project: "",
   system: "",
-  name: "",
   git_url: "",
   release_type: "server",
   dev_language: "java",
@@ -241,7 +239,6 @@ function openCreate() {
   form.value = {
     project: "",
     system: "",
-    name: "",
     git_url: "",
     release_type: "server",
     dev_language: "java",
@@ -260,7 +257,6 @@ function openEdit(row: AppConfig) {
   form.value = {
     project: row.project,
     system: row.system,
-    name: row.name,
     git_url: row.git_url,
     release_type: row.release_type,
     dev_language: row.dev_language,
@@ -280,15 +276,12 @@ async function save() {
   } catch {
     return;
   }
-  const name =
-    form.value.name.trim() ||
-    `${form.value.project.trim()}/${form.value.system.trim()}/${form.value.release_type}`;
   saving.value = true;
   try {
     let saved: AppConfig;
     if (editing.value) {
       const res = await updateAppConfig(editing.value.id, {
-        name,
+        name: editing.value.name,
         git_url: form.value.git_url.trim(),
         dev_language: form.value.dev_language,
         dev_stage: form.value.dev_stage,
@@ -301,7 +294,7 @@ async function save() {
       saved = res.data;
     } else {
       const res = await createAppConfig({
-        name,
+        name: `${form.value.project.trim()}/${form.value.system.trim()}/${form.value.release_type}`,
         project: form.value.project.trim(),
         system: form.value.system.trim(),
         git_url: form.value.git_url.trim(),
@@ -689,10 +682,7 @@ onMounted(() => {
               @update:value="v => (form.system = (v as string) || '')"
             />
           </n-form-item-gi>
-          <n-form-item-gi label="配置名称" path="name">
-            <n-input v-model:value="form.name" placeholder="留空则自动生成" />
-          </n-form-item-gi>
-          <n-form-item-gi label="关联流水线">
+          <n-form-item-gi label="关联流水线" :span="2">
             <n-select
               v-model:value="form.pipeline"
               clearable
@@ -850,38 +840,5 @@ onMounted(() => {
 .app-config-dialog .n-input,
 .app-config-dialog .n-base-selection {
   font-size: 13px;
-}
-
-/* 单选按钮：选中态改为主题色填充，替代默认的描边样式 */
-.app-config-dialog .n-radio-button {
-  transition:
-    color 0.2s ease,
-    background-color 0.2s ease,
-    border-color 0.2s ease;
-}
-
-.app-config-dialog .n-radio-button.n-radio-button--checked {
-  background: var(--primary);
-  border-color: var(--primary);
-  box-shadow: none;
-}
-
-/* 去掉选中态外圈的光晕层（naive 的 focus 环画在 state-border 上，需压过其 :not(:active) 规则的优先级） */
-.app-config-dialog
-  .n-radio-button.n-radio-button--checked
-  .n-radio-button__state-border,
-.app-config-dialog
-  .n-radio-button.n-radio-button--focus:not(:active)
-  .n-radio-button__state-border {
-  box-shadow: none;
-}
-
-.app-config-dialog .n-radio-button.n-radio-button--checked .n-radio__label {
-  font-weight: 500;
-  color: #fff;
-}
-
-.app-config-dialog .n-radio-button:not(.n-radio-button--checked):hover {
-  color: var(--primary);
 }
 </style>

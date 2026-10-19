@@ -13,7 +13,6 @@ import {
 
 interface JobTemplateForm {
   name: string;
-  job_name: string;
   variables: JenkinsJobTemplateVariable[];
   trigger_variables: JenkinsJobTemplateVariable[];
   config_xml: string;
@@ -41,7 +40,6 @@ const CONFIG_XML_PLACEHOLDER = `<?xml version="1.0" encoding="UTF-8"?>
 
 const blankForm: JobTemplateForm = {
   name: "",
-  job_name: "",
   variables: [],
   trigger_variables: [],
   config_xml: "",
@@ -56,6 +54,8 @@ const loading = ref(false);
 
 const dialog = ref(false);
 const editing = ref<JenkinsJobTemplate | null>(null);
+/** 复制模式：复用添加对话框，标题区分 */
+const copying = ref(false);
 const saving = ref(false);
 const formRef = ref<FormInst | null>(null);
 const form = ref<JobTemplateForm>({
@@ -104,15 +104,35 @@ async function load() {
 
 function openCreate() {
   editing.value = null;
+  copying.value = false;
   form.value = { ...blankForm, variables: [], trigger_variables: [] };
   dialog.value = true;
 }
 
 function openEdit(row: JenkinsJobTemplate) {
   editing.value = row;
+  copying.value = false;
   form.value = {
     name: row.name,
-    job_name: row.job_name,
+    variables: (row.variables || []).map(v => ({ ...v })),
+    trigger_variables: (row.trigger_variables || []).map(v => ({ ...v })),
+    config_xml: row.config_xml,
+    is_active: row.is_active,
+    description: row.description
+  };
+  dialog.value = true;
+}
+
+/** 复制模板：预填源模板内容，名称自动追加 -副本（撞名再加序号，
+ *  (instance, name) 有唯一约束），保存时走新建 */
+function openCopy(row: JenkinsJobTemplate) {
+  editing.value = null;
+  copying.value = true;
+  const names = new Set(rows.value.map(r => r.name));
+  let name = `${row.name}-副本`;
+  for (let i = 2; names.has(name); i++) name = `${row.name}-副本${i}`;
+  form.value = {
+    name,
     variables: (row.variables || []).map(v => ({ ...v })),
     trigger_variables: (row.trigger_variables || []).map(v => ({ ...v })),
     config_xml: row.config_xml,
@@ -180,7 +200,6 @@ async function save() {
     const data: Partial<JenkinsJobTemplate> = {
       instance: props.instanceId,
       name: form.value.name.trim(),
-      job_name: form.value.job_name.trim(),
       variables: form.value.variables
         .filter(v => v.name.trim())
         .map(v => ({
@@ -249,12 +268,13 @@ onMounted(load);
               {{ row.name }}
             </span>
             <span class="row-sub">
-              Job: {{ row.job_name || row.name }} ·
-              {{ (row.variables || []).length }} 个变量
+              {{ (row.variables || []).length }} 个变量 ·
+              {{ (row.trigger_variables || []).length }} 个触发参数
             </span>
           </div>
           <div class="row-actions">
             <n-button text size="small" @click="openEdit(row)">编辑</n-button>
+            <n-button text size="small" @click="openCopy(row)">复制</n-button>
             <n-popconfirm @positive-click="remove(row)">
               <template #trigger>
                 <n-button text size="small" type="error">删除</n-button>
@@ -270,7 +290,8 @@ onMounted(load);
     <n-modal
       v-model:show="dialog"
       preset="card"
-      :title="editing ? '编辑 Job 模板' : '添加 Job 模板'"
+      class="job-template-dialog"
+      :title="editing ? '编辑 Job 模板' : copying ? '复制 Job 模板' : '添加 Job 模板'"
       style="width: 720px"
     >
       <n-form
@@ -279,28 +300,17 @@ onMounted(load);
         :rules="rules"
         size="small"
         label-placement="left"
-        label-width="100px"
+        label-width="72px"
       >
-        <n-grid :cols="2" :x-gap="20">
-          <n-form-item-gi label="名称" path="name">
+        <n-grid :cols="6" :x-gap="16">
+          <n-form-item-gi label="名称" path="name" :span="5">
             <n-input v-model:value="form.name" placeholder="模板名称" />
           </n-form-item-gi>
-          <n-form-item-gi label="Job 名称">
-            <n-input
-              v-model:value="form.job_name"
-              placeholder="Jenkins 上实际 job 名，留空用模板名"
-            />
-          </n-form-item-gi>
-          <n-form-item-gi label="启用">
+          <n-form-item-gi label="启用" :span="1" label-width="44px">
             <n-switch v-model:value="form.is_active" size="small" />
           </n-form-item-gi>
-          <n-form-item-gi label="描述" :span="2">
-            <n-input
-              v-model:value="form.description"
-              type="textarea"
-              :rows="2"
-              placeholder="选填"
-            />
+          <n-form-item-gi label="描述" :span="6">
+            <n-input v-model:value="form.description" placeholder="选填" />
           </n-form-item-gi>
         </n-grid>
 
@@ -313,30 +323,27 @@ onMounted(load);
           </n-button>
         </div>
         <div v-if="form.variables.length" class="var-row var-head">
-          <span class="var-name">变量名</span>
-          <span class="var-label">说明</span>
-          <span class="var-default">默认值</span>
+          <span>变量名</span>
+          <span>说明</span>
+          <span>默认值</span>
           <span class="var-required">必填</span>
-          <span class="var-action" />
+          <span />
         </div>
         <div v-for="(v, i) in form.variables" :key="i" class="var-row">
           <n-input
             v-model:value="v.name"
             size="small"
             placeholder="git_url"
-            class="var-name"
           />
           <n-input
             v-model:value="v.label"
             size="small"
             placeholder="变量用途说明"
-            class="var-label"
           />
           <n-input
             v-model:value="v.default"
             size="small"
             placeholder="创建时未提供则用此值"
-            class="var-default"
           />
           <n-switch
             v-model:value="v.required"
@@ -348,13 +355,15 @@ onMounted(load);
             circle
             size="tiny"
             type="error"
-            class="var-action"
             @click="removeVariable(i)"
           >
             <template #icon>
               <IconifyIconOnline icon="ri:delete-bin-6-line" />
             </template>
           </n-button>
+        </div>
+        <div v-if="!form.variables.length" class="vars-empty">
+          暂无变量，点击右上角「添加变量」
         </div>
         <div v-if="undeclaredVars.length" class="var-warn">
           config.xml 中引用了未声明的变量：{{ undeclaredVars.join(", ") }}
@@ -367,30 +376,27 @@ onMounted(load);
           </n-button>
         </div>
         <div v-if="form.trigger_variables.length" class="var-row var-head">
-          <span class="var-name">参数名</span>
-          <span class="var-label">说明</span>
-          <span class="var-default">默认值</span>
+          <span>参数名</span>
+          <span>说明</span>
+          <span>默认值</span>
           <span class="var-required">必填</span>
-          <span class="var-action" />
+          <span />
         </div>
         <div v-for="(v, i) in form.trigger_variables" :key="i" class="var-row">
           <n-input
             v-model:value="v.name"
             size="small"
             placeholder="BUILD_VERSION"
-            class="var-name"
           />
           <n-input
             v-model:value="v.label"
             size="small"
             placeholder="参数用途说明"
-            class="var-label"
           />
           <n-input
             v-model:value="v.default"
             size="small"
             placeholder="发布时未填写则用此值"
-            class="var-default"
           />
           <n-switch
             v-model:value="v.required"
@@ -402,13 +408,15 @@ onMounted(load);
             circle
             size="tiny"
             type="error"
-            class="var-action"
             @click="removeTriggerVariable(i)"
           >
             <template #icon>
               <IconifyIconOnline icon="ri:delete-bin-6-line" />
             </template>
           </n-button>
+        </div>
+        <div v-if="!form.trigger_variables.length" class="vars-empty">
+          暂无触发参数，点击右上角「添加触发参数」
         </div>
 
         <n-form-item
@@ -517,47 +525,44 @@ onMounted(load);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 0 4px;
+  padding: 16px 0 8px;
+  margin-top: 4px;
   border-top: 1px dashed var(--border-color, #e5e7eb);
 }
 
 .vars-title {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
+/* 变量/触发参数行：grid 定列，表头与输入框严格对齐 */
 .var-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr) 180px 52px 28px;
   gap: 8px;
   align-items: center;
   margin-top: 8px;
 }
 
 .var-row.var-head {
-  margin-top: 4px;
+  margin-top: 0;
   font-size: 12px;
   color: var(--text-muted);
 }
 
-.var-name {
-  width: 140px;
-}
-
-.var-label {
-  flex: 1;
-}
-
-.var-default {
-  width: 160px;
-}
-
 .var-required {
-  flex-shrink: 0;
+  justify-self: center;
 }
 
-.var-action {
-  width: 24px;
+.vars-empty {
+  margin-top: 8px;
+  padding: 12px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+  background: var(--fill-color, #fafafa);
+  border-radius: 4px;
 }
 
 .var-warn {
@@ -574,5 +579,16 @@ onMounted(load);
   font-family: "JetBrains Mono", Consolas, Menlo, monospace;
   font-size: 12px;
   line-height: 1.6;
+}
+</style>
+
+<style>
+.job-template-dialog .n-card-header__main {
+  font-size: 15px;
+}
+
+/* 窄列里的短标签（启用）不允许折行 */
+.job-template-dialog .n-form-item-label__text {
+  white-space: nowrap;
 }
 </style>

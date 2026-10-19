@@ -727,8 +727,6 @@ export interface JenkinsJobTemplate
   instance: number;
   instance_name: string;
   name: string;
-  /** Jenkins 上实际 job 名，留空用模板名 */
-  job_name: string;
   variables: JenkinsJobTemplateVariable[];
   /** 触发构建时传给 Jenkins 的参数定义，发布时取值 */
   trigger_variables: JenkinsJobTemplateVariable[];
@@ -1216,6 +1214,14 @@ export interface ReleaseRecord {
   id: number;
   plan: number;
   plan_name: string;
+  /** 项目标识值（计划关联应用） */
+  project: string;
+  /** 系统标识值（计划关联应用） */
+  system: string;
+  /** 部署区域（计划快照） */
+  origin: string;
+  /** 环境（计划快照） */
+  env: string;
   /** 动作：build=打包 / release=发布 / back=回退 */
   action: ReleaseRecordAction;
   action_label: string;
@@ -1236,7 +1242,50 @@ export interface ReleaseRecord {
   triggered_by_name: string | null;
   triggered_at: string;
   finished_at: string | null;
+  /** 耗时秒数（finished_at - triggered_at），未结束为 null */
+  duration: number | null;
 }
+
+/** 部署记录全局列表查询参数（均可选） */
+export interface ReleaseRecordQuery {
+  plan?: number;
+  plan__app?: number;
+  /** 项目标识值精确过滤 */
+  plan__app__project?: string;
+  /** 系统标识值精确过滤 */
+  plan__app__system?: string;
+  plan__origin?: string;
+  plan__env?: string;
+  action?: ReleaseRecordAction;
+  status?: ReleaseRecordStatus;
+  triggered_by?: number;
+  /** 版本标签/分支模糊搜索 */
+  tag_branch?: string;
+  triggered_at_after?: string;
+  triggered_at_before?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export const getReleaseRecords = (params: ReleaseRecordQuery) =>
+  http.get<R<{ total: number; list: ReleaseRecord[] }>, any>(
+    `${base}/release-records/`,
+    { params }
+  );
+
+/** 历史版本时间线：同 应用+区域+环境 下当前记录前后各 10 条 */
+export interface ReleaseRecordHistory {
+  current_id: number;
+  /** 早于当前记录（新的在前） */
+  before: ReleaseRecord[];
+  /** 晚于当前记录（新的在后） */
+  after: ReleaseRecord[];
+}
+
+export const getReleaseRecordHistory = (id: number) =>
+  http.get<R<ReleaseRecordHistory>, any>(
+    `${base}/release-records/${id}/history/`
+  );
 
 export const getReleasePlans = (params?: {
   page?: number;
@@ -1281,9 +1330,6 @@ export const executeReleasePlan = (
   http.post<R<ReleaseRecord>, any>(`${base}/release-plans/${id}/execute/`, {
     data
   });
-
-export const getReleaseRecords = (params: { plan: number; status?: string }) =>
-  http.get<R<ReleaseRecord[]>, any>(`${base}/release-records/`, { params });
 
 /** 回查 Jenkins，更新记录的构建状态 */
 export const refreshReleaseRecord = (id: number) =>

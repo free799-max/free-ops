@@ -20,6 +20,8 @@ import {
   updateGitConfig,
   type GitConfig
 } from "@/api/cicd";
+import SecretPicker from "@/components/SecretPicker/index.vue";
+import type { SecretType } from "@/api/secret";
 
 interface GitForm {
   name: string;
@@ -48,6 +50,17 @@ const AUTH_LABELS: Record<string, string> = {
   password: "用户名密码",
   ssh_key: "SSH 私钥"
 };
+
+/** 认证方式 → 密钥类型，用于「选择密钥」只列出匹配的密钥 */
+const AUTH_SECRET_TYPE: Record<GitConfig["auth_type"], SecretType> = {
+  token: "api_token",
+  password: "password",
+  ssh_key: "ssh_key"
+};
+
+function onPickSecret(id: number) {
+  form.value.credential = `secret://${id}`;
+}
 
 const EVENT_OPTIONS = [
   { label: "Push", value: "push" },
@@ -471,17 +484,23 @@ onMounted(load);
             />
           </n-form-item-gi>
           <n-form-item-gi label="凭证" :span="2">
-            <n-input
-              v-model:value="form.credential"
-              :type="form.auth_type === 'ssh_key' ? 'textarea' : 'password'"
-              :rows="form.auth_type === 'ssh_key' ? 3 : undefined"
-              show-password-on="click"
-              :placeholder="
-                editing
-                  ? '留空则不修改'
-                  : AUTH_LABELS[form.auth_type] + '（选填）'
-              "
-            />
+            <div class="credential-cell">
+              <n-input
+                v-model:value="form.credential"
+                :type="form.auth_type === 'ssh_key' ? 'textarea' : 'password'"
+                :rows="form.auth_type === 'ssh_key' ? 3 : undefined"
+                show-password-on="click"
+                :placeholder="
+                  editing
+                    ? '留空则不修改，也可选择密钥引用'
+                    : AUTH_LABELS[form.auth_type] + '（选填），也可选择密钥引用'
+                "
+              />
+              <SecretPicker
+                :secret-type="AUTH_SECRET_TYPE[form.auth_type]"
+                @select="onPickSecret"
+              />
+            </div>
           </n-form-item-gi>
           <n-form-item-gi label="默认配置">
             <n-switch v-model:value="form.is_default" size="small" />
@@ -552,6 +571,17 @@ onMounted(load);
   gap: 12px;
   align-items: center;
   margin-bottom: 16px;
+}
+
+.credential-cell {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  width: 100%;
+}
+
+.credential-cell .n-input {
+  flex: 1;
 }
 
 .toolbar-right {

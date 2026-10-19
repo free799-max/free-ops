@@ -356,7 +356,7 @@ const tagBranchOptions = computed<SelectGroupOption[]>(() => {
       label: "分支",
       key: "branches",
       children: gitBranches.value.map(b => ({
-        label: b,
+        label: `origin/${b}`,
         value: `origin/${b}`
       }))
     });
@@ -386,8 +386,8 @@ const formRules = computed<FormRules>(() => {
     },
     hosts: {
       validator: (_rule, value: string[]) => {
-        // 无可选机器（部署配置未解析到主机）时不拦截，按部署配置全部机器发布
-        if (!isServerApp.value || !hostGroupOptions.value.length) return true;
+        // server 型必须显式选定机器：空 = 一台都不部署，不允许空着提交
+        if (!isServerApp.value) return true;
         return Array.isArray(value) && value.length
           ? true
           : new Error("请选择要发布的机器");
@@ -590,7 +590,7 @@ const actionVersionOptions = computed<(SelectOption | SelectGroupOption)[]>(
         label: "分支",
         key: "branches",
         children: actionGitBranches.value.map(b => ({
-          label: b,
+          label: `origin/${b}`,
           value: `origin/${b}`
         }))
       });
@@ -632,26 +632,22 @@ const actionHostGroupOptions = computed<SelectGroupOption[]>(() => {
   }));
 });
 
-/** 打开动作弹窗：版本与机器的默认值按动作与环境规则初始化；
- *  传入 preset（重试场景）时用该记录的版本与机器作为默认值 */
-function openAction(action: ReleaseRecordAction, preset?: ReleaseRecord) {
+/** 打开动作弹窗：版本与机器的默认值按动作与环境规则初始化 */
+function openAction(action: ReleaseRecordAction) {
   const plan = recordPlan.value;
   if (!plan) return;
   actionType.value = action;
   actionDialog.value = true;
-  // 机器默认勾选发布计划选定的机器（重试时沿用该次记录的机器）
-  const hostSource = preset?.deploy_hosts?.length
-    ? preset.deploy_hosts
-    : plan.deploy_hosts || [];
-  actionHosts.value = hostSource.map(hostKey);
+  // 机器默认勾选发布计划选定的机器
+  actionHosts.value = (plan.deploy_hosts || []).map(hostKey);
   backVersionOptions.value = [];
   actionGitBranches.value = [];
   actionGitTags.value = [];
   if (action === "back") {
-    actionVersion.value = preset?.tag_branch || null;
+    actionVersion.value = null;
     loadBackVersions(plan);
   } else {
-    actionVersion.value = preset?.tag_branch || plan.tag_branch || null;
+    actionVersion.value = plan.tag_branch || null;
     // 非生产环境可任选版本，需要分支 / 标签列表；生产固定版本不必加载
     if (!isProdPlan.value) loadActionGitRefs(plan.app);
   }
@@ -703,11 +699,7 @@ async function confirmAction() {
     message("请选择部署版本", { type: "warning" });
     return;
   }
-  if (
-    actionNeedHosts.value &&
-    actionHostGroupOptions.value.length &&
-    !actionHosts.value.length
-  ) {
+  if (actionNeedHosts.value && !actionHosts.value.length) {
     message("请选择要部署的服务器", { type: "warning" });
     return;
   }
@@ -762,7 +754,7 @@ async function loadRecords(silent = false) {
   if (!silent) recordsLoading.value = true;
   try {
     const r = await getReleaseRecords({ plan: recordPlan.value.id });
-    records.value = r.data || [];
+    records.value = r.data?.list || [];
   } catch (e: any) {
     if (!silent) message(e?.message || "加载发布记录失败", { type: "error" });
   } finally {
@@ -874,11 +866,15 @@ const sortedRecords = computed(() =>
 const recordGroups = computed(() => {
   const sorted = sortedRecords.value;
   return RECORD_GROUPS.filter(g => headerActions.value.includes(g.action))
-    .map(g => ({
-      ...g,
-      buttons: g.actions.filter(a => headerActions.value.includes(a)),
-      list: sorted.filter(r => r.action === g.action)
-    }))
+    .map(g => {
+      const list = sorted.filter(r => r.action === g.action);
+      return {
+        ...g,
+        buttons: g.actions.filter(a => headerActions.value.includes(a)),
+        list,
+        avgDuration: groupAvgDuration(list)
+      };
+    })
     .filter(g => g.list.length);
 });
 
@@ -887,15 +883,36 @@ const headerActions = computed((): ReleaseRecordAction[] =>
   isProdPlan.value ? ["build", "release", "back"] : ["release"]
 );
 
-/** 动作按钮禁用规则：生产发布需先打包成功，回退需先发布成功 */
-function actionDisabled(action: ReleaseRecordAction) {
+/** 每组默认展示的记录条数，超出折叠；达到上限后该组动作按钮禁止再触发 */
+const RECORD_VISIBLE_COUNT = 10;
+const RECORD_MAX_COUNT = 20;
+
+/** 各分组的「展开更早记录」状态（key = 动作） */
+const expandedGroups = ref<Record<string, boolean>>({});
+
+/** 分组内可见记录：未展开只显示最新 RECORD_VISIBLE_COUNT 条 */
+function visibleGroupRecords(group: {
+  action: ReleaseRecordAction;
+  list: ReleaseRecord[];
+}) {
+  return expandedGroups.value[group.action]
+    ? group.list
+    : group.list.slice(0, RECORD_VISIBLE_COUNT);
+}
+
+/** 动作按钮禁用规则：生产发布需先打包成功，回退需先发布成功；
+ *  该组记录达上限（20 条）后禁止再触发新动作 */
+function actionDisabled(action: ReleaseRecordAction, count = 0) {
+  if (count >= RECORD_MAX_COUNT) return true;
   if (action === "release") return isProdPlan.value && !hasSuccessBuild.value;
   if (action === "back") return !hasSuccessRelease.value;
   return false;
 }
 
-function actionDisabledTip(action: ReleaseRecordAction) {
-  if (!actionDisabled(action)) return "";
+function actionDisabledTip(action: ReleaseRecordAction, count = 0) {
+  if (count >= RECORD_MAX_COUNT)
+    return `该分组记录已达 ${RECORD_MAX_COUNT} 条上限，不能再触发，请先清理历史记录`;
+  if (!actionDisabled(action, count)) return "";
   return action === "release"
     ? "生产发布前需要先完成一次成功的打包"
     : "回退前需要先完成一次成功的发布";
@@ -944,11 +961,6 @@ function cancelRecord(rec: ReleaseRecord) {
   });
 }
 
-/** 失败重试：按该记录的版本与机器重新打开动作弹窗 */
-function retryRecord(rec: ReleaseRecord) {
-  openAction(rec.action, rec);
-}
-
 /** 相对时间（悬浮 title 展示绝对时间），超过 7 天直接给日期 */
 function relativeTime(t: string | null) {
   if (!t) return "";
@@ -960,22 +972,65 @@ function relativeTime(t: string | null) {
   return dayjs(t).format("MM-DD HH:mm");
 }
 
-/** 部署时长：触发 → 完成；执行中则算到当前时间（记录 5s 轮询会带动刷新） */
-function recordDuration(rec: ReleaseRecord) {
-  if (!rec.triggered_at) return "";
+/** 记录耗时（秒）：触发 → 完成；执行中算到当前时间（记录 5s 轮询会带动刷新） */
+function durationSeconds(rec: ReleaseRecord) {
+  if (!rec.triggered_at) return 0;
   const end = rec.finished_at
     ? dayjs(rec.finished_at)
     : rec.status === "running"
       ? dayjs()
       : null;
-  if (!end) return "";
-  const diff = Math.max(0, end.diff(dayjs(rec.triggered_at), "second"));
-  if (diff < 60) return `${diff} 秒`;
-  if (diff < 3600)
-    return `${Math.floor(diff / 60)} 分 ${String(diff % 60).padStart(2, "0")} 秒`;
-  const h = Math.floor(diff / 3600);
-  const m = Math.floor((diff % 3600) / 60);
+  if (!end) return 0;
+  return Math.max(0, end.diff(dayjs(rec.triggered_at), "second"));
+}
+
+/** 耗时格式化：秒 / 分秒 / 小时分 */
+function formatDurationSec(sec: number) {
+  if (sec < 60) return `${sec} 秒`;
+  if (sec < 3600)
+    return `${Math.floor(sec / 60)} 分 ${String(sec % 60).padStart(2, "0")} 秒`;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
   return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
+}
+
+/** 部署时长文案 */
+function recordDuration(rec: ReleaseRecord) {
+  const sec = durationSeconds(rec);
+  return sec ? formatDurationSec(sec) : "";
+}
+
+/** 组内已完成记录的平均耗时（秒），作执行中记录的进度估算基准 */
+function groupAvgDuration(list: ReleaseRecord[]): number {
+  const ds = list
+    .filter(r => r.finished_at)
+    .map(durationSeconds)
+    .filter(d => d > 0);
+  return ds.length ? ds.reduce((a, b) => a + b, 0) / ds.length : 0;
+}
+
+/** 进度条百分比：完成 = 100%；执行中 = 已运行 ÷ 本组历史平均耗时，
+ *  封顶 95%（无历史时满格示意）；排队中 = 0 */
+function progressPercent(rec: ReleaseRecord, avgDuration: number) {
+  if (rec.status === "pending") return 0;
+  if (rec.status !== "running") return 100;
+  if (!avgDuration) return 100;
+  return Math.min(
+    95,
+    Math.max(8, Math.round((durationSeconds(rec) / avgDuration) * 100))
+  );
+}
+
+/** 进度条悬浮说明 */
+function progressTip(rec: ReleaseRecord, avgDuration: number) {
+  if (rec.status === "pending") return "排队中，尚未开始执行";
+  if (rec.status === "running") {
+    return avgDuration
+      ? `已运行 ${recordDuration(rec)}，历史平均约 ${formatDurationSec(Math.round(avgDuration))}，进度为估算`
+      : "执行中，暂无历史耗时可参考";
+  }
+  const d = durationSeconds(rec);
+  return d ? `已完成，耗时 ${formatDurationSec(d)}` : "";
 }
 
 /** 排队超过 30 分钟视为长等待：时间字段加警示样式并给出提示文案 */
@@ -994,6 +1049,8 @@ function formatTime(t: string | null) {
 }
 
 const DetailIcon = useRenderIcon("ri:history-line");
+const CancelApprovalIcon = useRenderIcon("ri:arrow-go-back-line");
+const CloseReleaseIcon = useRenderIcon("ri:close-circle-line");
 
 const columns: DataTableColumns<ReleasePlan> = [
   {
@@ -1068,7 +1125,7 @@ const columns: DataTableColumns<ReleasePlan> = [
   {
     title: "操作",
     key: "actions",
-    width: 90,
+    width: 112,
     align: "center",
     fixed: "right",
     render: row =>
@@ -1089,6 +1146,44 @@ const columns: DataTableColumns<ReleasePlan> = [
                   onClick: () => openRecords(row)
                 },
                 { icon: () => h(DetailIcon) }
+              )
+          }
+        ),
+        h(
+          NTooltip,
+          { trigger: "hover" },
+          {
+            default: () => "取消审批",
+            trigger: () =>
+              h(
+                NButton,
+                {
+                  quaternary: true,
+                  circle: true,
+                  size: "small",
+                  type: "warning",
+                  onClick: () => message("取消审批功能开发中")
+                },
+                { icon: () => h(CancelApprovalIcon) }
+              )
+          }
+        ),
+        h(
+          NTooltip,
+          { trigger: "hover" },
+          {
+            default: () => "关闭发布",
+            trigger: () =>
+              h(
+                NButton,
+                {
+                  quaternary: true,
+                  circle: true,
+                  size: "small",
+                  type: "error",
+                  onClick: () => message("关闭发布功能开发中")
+                },
+                { icon: () => h(CloseReleaseIcon) }
               )
           }
         )
@@ -1131,7 +1226,7 @@ onMounted(() => {
       :loading="loading"
       :pagination="pagination"
       :bordered="false"
-      :scroll-x="1250"
+      :scroll-x="1272"
       striped
     />
 
@@ -1225,7 +1320,7 @@ onMounted(() => {
               v-if="form.envKey && !hostGroupOptions.length"
               class="hosts-empty-hint"
             >
-              该环境未解析到部署机器，将按部署配置发布
+              该环境未解析到部署机器，请先在应用配置中维护部署目标
             </div>
           </div>
         </n-form-item>
@@ -1290,7 +1385,7 @@ onMounted(() => {
               placeholder="选择本次要部署的服务器"
             />
             <div v-if="!actionHostGroupOptions.length" class="hosts-empty-hint">
-              该环境未解析到部署机器，将按部署配置发布
+              该环境未解析到部署机器，请先在应用配置中维护部署目标
             </div>
           </div>
         </n-form-item>
@@ -1486,8 +1581,8 @@ onMounted(() => {
                       round
                       :type="actionButtonType(act)"
                       :secondary="act !== 'release'"
-                      :disabled="actionDisabled(act)"
-                      :title="actionDisabledTip(act)"
+                      :disabled="actionDisabled(act, group.list.length)"
+                      :title="actionDisabledTip(act, group.list.length)"
                       @click="openAction(act)"
                     >
                       <template #icon>
@@ -1499,117 +1594,121 @@ onMounted(() => {
                 </div>
                 <div class="record-list">
                   <div
-                    v-for="rec in group.list"
+                    v-for="rec in visibleGroupRecords(group)"
                     :key="rec.id"
-                    class="record-card"
+                    class="record-row"
+                    :class="`is-${rec.status}`"
                   >
-                    <!-- 单条记录：左（状态+版本）/ 中（触发元信息）/ 右（操作）三区 -->
-                    <div class="record-main">
-                      <div class="record-core">
-                        <!-- 排队超阈值：徽章带警示图标，悬浮展示处理建议 -->
-                        <n-tooltip
-                          :disabled="!pendingTooLong(rec)"
+                    <!-- 时间轴：状态节点 + 连接线；失败原因/排队建议悬浮在节点上查看 -->
+                    <div class="rail">
+                      <n-tooltip
+                        :disabled="!rec.message && !pendingTooLong(rec)"
+                        trigger="hover"
+                        style="max-width: 360px"
+                      >
+                        <template #trigger>
+                          <span
+                            class="rail-node"
+                            :class="{
+                              'has-tip': rec.message || pendingTooLong(rec)
+                            }"
+                          >
+                            <IconifyIconOnline
+                              :icon="
+                                (RECORD_STATUS_MAP[rec.status] || { icon: '' })
+                                  .icon
+                              "
+                              :class="{
+                                'is-spinning': rec.status === 'running'
+                              }"
+                            />
+                          </span>
+                        </template>
+                        {{
+                          rec.message ||
+                          "排队已超过 30 分钟，可检查机器资源或取消后重试"
+                        }}
+                      </n-tooltip>
+                      <span class="rail-line" />
+                    </div>
+                    <!-- 状态文字：节点颜色不单独表意，文字按状态着色 -->
+                    <span class="status-text">
+                      {{
+                        (RECORD_STATUS_MAP[rec.status] || { label: rec.status })
+                          .label
+                      }}
+                      <IconifyIconOnline
+                        v-if="pendingTooLong(rec)"
+                        icon="ri:error-warning-line"
+                        class="status-warn"
+                      />
+                    </span>
+                    <!-- 构建编号：有 Jenkins 地址时整号即链接 -->
+                    <n-a
+                      v-if="rec.jenkins_build_url && rec.jenkins_build_number"
+                      :href="rec.jenkins_build_url"
+                      target="_blank"
+                      class="record-build-no is-link"
+                      :title="`查看 Jenkins 构建 #${rec.jenkins_build_number}`"
+                    >
+                      #{{ rec.jenkins_build_number }}
+                    </n-a>
+                    <span
+                      v-else-if="rec.jenkins_build_number"
+                      class="record-build-no"
+                    >
+                      #{{ rec.jenkins_build_number }}
+                    </span>
+                    <!-- 未产生构建号（排队/失败前置）也占位，保证版本列上下对齐 -->
+                    <span v-else class="record-build-no" />
+                    <!-- 版本列：弹性槽位吸收行内剩余空间，chip 适度最小宽、超长省略 -->
+                    <span class="version-cell">
+                      <span class="record-version" :title="rec.tag_branch">
+                        <IconifyIconOnline
+                          icon="ri:git-branch-line"
+                          class="version-icon"
+                        />
+                        {{ rec.tag_branch || "-" }}
+                      </span>
+                    </span>
+                    <!-- 部署机器：仅 server 型有机器概念；
+                         容器（kube）发布不展示 -->
+                    <span
+                      v-if="planAppDetail?.release_type === 'server'"
+                      class="record-hosts"
+                      title="部署机器"
+                    >
+                      <IconifyIconOnline
+                        icon="ri:server-line"
+                        class="meta-icon"
+                      />
+                      <template v-if="recordHosts(rec).length">
+                        <n-tag
+                          v-for="h in recordHosts(rec).slice(0, 2)"
+                          :key="h"
+                          size="tiny"
+                          :bordered="false"
+                          class="host-tag"
+                        >
+                          {{ h }}
+                        </n-tag>
+                        <n-popover
+                          v-if="recordHosts(rec).length > 2"
                           trigger="hover"
+                          :style="{ maxWidth: '360px' }"
                         >
                           <template #trigger>
-                            <span
-                              class="status-badge"
-                              :class="`is-${rec.status}`"
-                            >
-                              <IconifyIconOnline
-                                :icon="
-                                  (
-                                    RECORD_STATUS_MAP[rec.status] || {
-                                      icon: ''
-                                    }
-                                  ).icon
-                                "
-                                :class="{
-                                  'is-spinning': rec.status === 'running'
-                                }"
-                              />
-                              {{
-                                (
-                                  RECORD_STATUS_MAP[rec.status] || {
-                                    label: rec.status
-                                  }
-                                ).label
-                              }}
-                              <IconifyIconOnline
-                                v-if="pendingTooLong(rec)"
-                                icon="ri:error-warning-line"
-                              />
-                            </span>
-                          </template>
-                          排队已超过 30 分钟，可检查机器资源或取消后重试
-                        </n-tooltip>
-                        <span class="record-version" :title="rec.tag_branch">
-                          {{ rec.tag_branch || "-" }}
-                        </span>
-                        <span
-                          v-if="rec.jenkins_build_number"
-                          class="record-build-no"
-                        >
-                          #{{ rec.jenkins_build_number }}
-                        </span>
-                        <n-a
-                          v-if="rec.jenkins_build_url"
-                          :href="rec.jenkins_build_url"
-                          target="_blank"
-                          class="record-link"
-                        >
-                          构建
-                        </n-a>
-                      </div>
-                      <!-- 辅助信息：图标 + 文字压缩，排队超阈值时时间项高亮 -->
-                      <div class="record-meta">
-                        <span class="meta-item" title="触发人">
-                          <IconifyIconOnline
-                            icon="ri:user-3-line"
-                            class="meta-icon"
-                          />
-                          <span class="meta-text">
-                            {{ rec.triggered_by_name || "-" }}
-                          </span>
-                        </span>
-                        <span
-                          class="meta-item"
-                          :class="{ 'is-warning': pendingTooLong(rec) }"
-                          :title="formatTime(rec.triggered_at)"
-                        >
-                          <IconifyIconOnline
-                            icon="ri:time-line"
-                            class="meta-icon"
-                          />
-                          <span class="meta-text">
-                            {{ relativeTime(rec.triggered_at) }}触发
-                          </span>
-                        </span>
-                        <span
-                          v-if="recordDuration(rec)"
-                          class="meta-item"
-                          :title="
-                            rec.finished_at
-                              ? formatTime(rec.finished_at)
-                              : '进行中'
-                          "
-                        >
-                          <IconifyIconOnline
-                            icon="ri:timer-line"
-                            class="meta-icon"
-                          />
-                          <span class="meta-text">{{
-                            recordDuration(rec)
-                          }}</span>
-                        </span>
-                        <span class="meta-item meta-hosts" title="部署机器">
-                          <IconifyIconOnline
-                            icon="ri:server-line"
-                            class="meta-icon"
-                          />
-                          <template v-if="recordHosts(rec).length">
                             <n-tag
-                              v-for="h in recordHosts(rec).slice(0, 2)"
+                              size="tiny"
+                              :bordered="false"
+                              class="host-tag host-tag-more"
+                            >
+                              +{{ recordHosts(rec).length - 2 }}
+                            </n-tag>
+                          </template>
+                          <div class="host-popover">
+                            <n-tag
+                              v-for="h in recordHosts(rec)"
                               :key="h"
                               size="tiny"
                               :bordered="false"
@@ -1617,93 +1716,114 @@ onMounted(() => {
                             >
                               {{ h }}
                             </n-tag>
-                            <n-popover
-                              v-if="recordHosts(rec).length > 2"
-                              trigger="hover"
-                              :style="{ maxWidth: '360px' }"
-                            >
-                              <template #trigger>
-                                <n-tag
-                                  size="tiny"
-                                  :bordered="false"
-                                  class="host-tag host-tag-more"
-                                >
-                                  +{{ recordHosts(rec).length - 2 }}
-                                </n-tag>
-                              </template>
-                              <div class="host-popover">
-                                <n-tag
-                                  v-for="h in recordHosts(rec)"
-                                  :key="h"
-                                  size="tiny"
-                                  :bordered="false"
-                                  class="host-tag"
-                                >
-                                  {{ h }}
-                                </n-tag>
-                              </div>
-                            </n-popover>
-                          </template>
-                          <span v-else class="meta-text">全部机器</span>
-                        </span>
-                      </div>
-                      <!-- 操作区：日志为主按钮，取消次级带二次确认，刷新弱化为图标 -->
-                      <div class="record-ops">
-                        <n-button
-                          v-if="canViewLog(rec)"
-                          size="tiny"
-                          type="primary"
-                          @click="openLog(rec)"
-                        >
-                          日志
-                        </n-button>
-                        <n-button
-                          v-if="rec.status === 'failed'"
-                          size="tiny"
-                          secondary
-                          @click="retryRecord(rec)"
-                        >
-                          重试
-                        </n-button>
-                        <n-button
-                          v-if="canCancel(rec)"
-                          size="tiny"
-                          secondary
-                          type="error"
-                          :loading="cancelingId === rec.id"
-                          @click="cancelRecord(rec)"
-                        >
-                          取消
-                        </n-button>
+                          </div>
+                        </n-popover>
+                      </template>
+                      <!-- 老数据兜底：历史上空 = 全部机器 -->
+                      <template v-else>全部机器</template>
+                    </span>
+                    <!-- 操作人：弱化标签 + 名字，固定列宽对齐，悬浮看全名 -->
+                    <span
+                      class="meta-user"
+                      :title="rec.triggered_by_name || ''"
+                    >
+                      <span class="meta-label">操作人</span>
+                      <span class="meta-sep">·</span>
+                      <span class="meta-user-name">
+                        {{ rec.triggered_by_name || "-" }}
+                      </span>
+                    </span>
+                    <!-- 进度条（Jenkins 不回报真实百分比）：完成 = 满格；
+                         执行中按本组历史平均耗时估算（条纹动画）；排队中为空 -->
+                    <div
+                      class="progress-cell"
+                      :title="progressTip(rec, group.avgDuration)"
+                    >
+                      <span class="meta-label">进度</span>
+                      <div class="progress-track">
+                        <div
+                          class="progress-fill"
+                          :class="{ 'is-estimated': rec.status === 'running' }"
+                          :style="{
+                            width: `${progressPercent(rec, group.avgDuration)}%`
+                          }"
+                        />
                       </div>
                     </div>
-                    <!-- 执行中：不确定进度条（Jenkins 不回报真实百分比，
-                         流动动画 + 元信息里的耗时配合表达进度感） -->
-                    <div
-                      v-if="rec.status === 'running'"
-                      class="record-progress"
+                    <span
+                      class="meta-time"
+                      :class="{ 'is-warning': pendingTooLong(rec) }"
+                      :title="formatTime(rec.triggered_at)"
                     >
-                      <n-progress
-                        type="line"
-                        status="info"
-                        :percentage="100"
-                        :height="4"
-                        :show-indicator="false"
-                        processing
-                      />
-                    </div>
-                    <div
-                      v-if="rec.message"
-                      class="record-message"
-                      :class="{ 'is-failed': rec.status === 'failed' }"
+                      {{ relativeTime(rec.triggered_at) }}触发
+                    </span>
+                    <span
+                      class="meta-duration"
+                      :title="
+                        rec.finished_at ? formatTime(rec.finished_at) : '进行中'
+                      "
                     >
-                      <IconifyIconOnline
-                        v-if="rec.status === 'failed'"
-                        icon="ri:error-warning-line"
-                      />
-                      {{ rec.message }}
+                      <template v-if="recordDuration(rec)">
+                        耗时 {{ recordDuration(rec) }}
+                      </template>
+                    </span>
+                    <!-- 操作列：纯图标按钮，悬浮显示含义 -->
+                    <div class="record-ops">
+                      <n-tooltip v-if="canViewLog(rec)" trigger="hover">
+                        <template #trigger>
+                          <n-button
+                            quaternary
+                            circle
+                            size="small"
+                            type="primary"
+                            aria-label="查看日志"
+                            @click="openLog(rec)"
+                          >
+                            <template #icon>
+                              <IconifyIconOnline icon="ri:file-text-line" />
+                            </template>
+                          </n-button>
+                        </template>
+                        查看日志
+                      </n-tooltip>
+                      <n-tooltip v-if="canCancel(rec)" trigger="hover">
+                        <template #trigger>
+                          <n-button
+                            quaternary
+                            circle
+                            size="small"
+                            type="error"
+                            aria-label="取消"
+                            :loading="cancelingId === rec.id"
+                            @click="cancelRecord(rec)"
+                          >
+                            <template #icon>
+                              <IconifyIconOnline icon="ri:close-circle-line" />
+                            </template>
+                          </n-button>
+                        </template>
+                        取消
+                      </n-tooltip>
                     </div>
                   </div>
+                </div>
+                <!-- 超过 10 条折叠：点击展开更早的记录 -->
+                <div
+                  v-if="group.list.length > RECORD_VISIBLE_COUNT"
+                  class="record-fold"
+                >
+                  <n-a
+                    @click="
+                      expandedGroups[group.action] =
+                        !expandedGroups[group.action]
+                    "
+                  >
+                    {{
+                      expandedGroups[group.action]
+                        ? "收起"
+                        : `展开更早的 ${group.list.length - RECORD_VISIBLE_COUNT} 条`
+                    }}
+                  </n-a>
                 </div>
               </div>
             </div>
@@ -1724,6 +1844,27 @@ onMounted(() => {
 @keyframes record-spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+/* 执行中节点：呼吸脉冲光环 */
+@keyframes node-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgb(22 119 255 / 35%);
+  }
+
+  70% {
+    box-shadow: 0 0 0 7px transparent;
+  }
+
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@keyframes progress-stripes {
+  to {
+    background-position: 12px 0;
   }
 }
 
@@ -1782,10 +1923,12 @@ onMounted(() => {
   color: var(--text-muted);
 }
 
+/* 记录列表：时间轴容器，节点竖线串联整条发布历史 */
 .record-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  padding: 8px 14px 8px 10px;
+  background: var(--bg-card, #fff);
+  border: 1px solid var(--border-color, #ebedf0);
+  border-radius: 8px;
 }
 
 /* 记录分组：构建打包 / 应用发布 / 版本回退 */
@@ -1826,6 +1969,13 @@ onMounted(() => {
 
 .empty-actions {
   justify-content: center;
+}
+
+/* 折叠开关：居中弱化的链接样式 */
+.record-fold {
+  margin-top: 10px;
+  font-size: 12px;
+  text-align: center;
 }
 
 .section-title {
@@ -1871,61 +2021,175 @@ onMounted(() => {
   margin-top: -1px;
 }
 
-/* 记录卡片：12px 内边距 + 12px 圆角，左侧 3px 状态色条便于扫读 */
-.record-card {
-  padding: 12px;
-  background: var(--bg-card, #fff);
-  border: 1px solid var(--border-color, #e5e7eb);
-  border-left: 3px solid #d9d9d9;
-  border-radius: 12px;
-}
-
-.record-card.is-pending {
-  border-left-color: #fa8c16;
-}
-
-.record-card.is-running {
-  border-left-color: #1677ff;
-}
-
-.record-card.is-success {
-  border-left-color: #18a058;
-}
-
-.record-card.is-failed {
-  border-left-color: #d03050;
-}
-
-/* 三区布局：左核心信息 / 中元信息（自适应换行）/ 右固定操作区 */
-.record-main {
+/* 记录行：时间轴节点 + 单行内容，各段固定列宽对齐，hover 浅底 */
+.record-row {
+  position: relative;
   display: flex;
-  gap: 16px;
+  gap: 12px;
   align-items: center;
-  min-width: 0;
+  min-height: 46px;
+  border-radius: 6px;
+  transition: background 0.2s ease;
 }
 
-.record-core {
+.record-row:hover {
+  background: rgb(0 0 0 / 2%);
+}
+
+/* 时间轴轨道：节点垂直居中，连接线贯穿到行底，最后一行不画线 */
+.rail {
   display: flex;
   flex-shrink: 0;
-  gap: 8px;
+  flex-direction: column;
   align-items: center;
-  min-width: 0;
+  align-self: stretch;
+  width: 26px;
+  padding-top: 11px;
 }
 
-.record-meta {
-  display: flex;
+.rail-line {
   flex: 1;
-  flex-wrap: wrap;
-  gap: 6px 16px;
-  align-items: center;
-  min-width: 0;
+  width: 2px;
+  margin-top: 3px;
+  background: var(--border-color, #ebedf0);
+  border-radius: 1px;
 }
 
-.meta-item {
+.record-row:last-child .rail-line {
+  display: none;
+}
+
+/* 状态节点：24px 软底圆 + 状态色图标 */
+.rail-node {
   display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  font-size: 13px;
+  color: var(--text-muted);
+  background: rgb(0 0 0 / 6%);
+  border-radius: 50%;
+}
+
+/* 节点带悬浮提示（失败原因/排队建议）时给出可交互光标 */
+.rail-node.has-tip {
+  cursor: help;
+}
+
+.record-row.is-pending .rail-node {
+  color: #d48806;
+  background: rgb(250 140 22 / 12%);
+}
+
+.record-row.is-running .rail-node {
+  color: #1677ff;
+  background: rgb(22 119 255 / 10%);
+  animation: node-pulse 1.6s ease-out infinite;
+}
+
+.record-row.is-success .rail-node {
+  color: #18a058;
+  background: rgb(24 160 88 / 10%);
+}
+
+.record-row.is-failed .rail-node {
+  color: #d03050;
+  background: rgb(208 48 80 / 10%);
+}
+
+/* 状态文字：节点颜色不单独表意，文字按状态着色，固定列宽 */
+.status-text {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+  align-items: center;
+  width: 56px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.record-row.is-pending .status-text {
+  color: #d48806;
+}
+
+.record-row.is-running .status-text {
+  color: #1677ff;
+}
+
+.record-row.is-success .status-text {
+  color: #18a058;
+}
+
+.record-row.is-failed .status-text {
+  color: #d03050;
+}
+
+.status-warn {
+  color: #fa8c16;
+}
+
+/* 操作人：弱化标签 + 名字，固定列宽对齐 */
+.meta-user {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 4px;
+  align-items: baseline;
+  width: 160px;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.meta-label {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.meta-sep {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.meta-user-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 触发时间：固定列宽，行间对齐 */
+.meta-time {
+  flex-shrink: 0;
+  width: 116px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* 排队超阈值：时间警示高亮 */
+.meta-time.is-warning {
+  font-weight: 500;
+  color: #d48806;
+}
+
+/* 耗时：固定列宽 + 等宽数字，行间对齐 */
+.meta-duration {
+  flex-shrink: 0;
+  width: 92px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* 部署机器：图标 + 标签，固定收缩 */
+.record-hosts {
+  display: inline-flex;
+  flex-shrink: 0;
   gap: 4px;
   align-items: center;
-  min-width: 0;
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -1936,88 +2200,122 @@ onMounted(() => {
   color: var(--text-muted);
 }
 
-.meta-text {
-  white-space: nowrap;
-}
-
-/* 排队超阈值：时间项警示高亮 */
-.meta-item.is-warning,
-.meta-item.is-warning .meta-icon {
-  font-weight: 500;
-  color: #d48806;
-}
-
-/* 执行中进度条：贴卡片内容底部，4px 细条不抢视觉 */
-.record-progress {
-  margin-top: 10px;
-}
-
-.status-badge {
-  display: inline-flex;
+/* 进度：弱化标签 + 轨道；完成 = 满格，
+   执行中按历史平均估算（条纹动画），排队中为空轨道 */
+.progress-cell {
+  display: flex;
   flex-shrink: 0;
-  gap: 4px;
+  gap: 6px;
   align-items: center;
-  padding: 2px 8px;
+  width: 200px;
+  padding: 0 4px;
   font-size: 12px;
-  line-height: 18px;
-  border-radius: 10px;
 }
 
-.status-badge.is-pending {
-  color: #d48806;
-  background: rgb(250 140 22 / 12%);
+.progress-track {
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  background: rgb(0 0 0 / 5%);
+  border-radius: 3px;
 }
 
-.status-badge.is-running {
-  color: #1677ff;
-  background: rgb(22 119 255 / 10%);
+.progress-fill {
+  height: 100%;
+  background-color: var(--text-muted);
+  border-radius: 3px;
+  transition: width 0.5s ease;
 }
 
-.status-badge.is-success {
-  color: #18a058;
-  background: rgb(24 160 88 / 10%);
+.record-row.is-success .progress-fill {
+  background-color: #18a058;
 }
 
-.status-badge.is-failed {
-  color: #d03050;
-  background: rgb(208 48 80 / 10%);
+.record-row.is-failed .progress-fill {
+  background-color: #d03050;
 }
 
-.status-badge.is-unknown {
-  color: var(--text-muted);
-  background: rgb(0 0 0 / 6%);
+.record-row.is-running .progress-fill {
+  background-color: #1677ff;
+}
+
+.record-row.is-pending .progress-fill {
+  background-color: #fa8c16;
+}
+
+/* 执行中的估算进度：斜条纹流动动画，与真实占比区分 */
+.progress-fill.is-estimated {
+  background-image: linear-gradient(
+    45deg,
+    rgb(255 255 255 / 25%) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgb(255 255 255 / 25%) 50%,
+    rgb(255 255 255 / 25%) 75%,
+    transparent 75%
+  );
+  background-size: 12px 12px;
+  animation: progress-stripes 0.8s linear infinite;
 }
 
 .is-spinning {
   animation: record-spin 1s linear infinite;
 }
 
+/* 版本列：弹性槽位吸收行内剩余空间，把右侧信息组顶到右边 */
+.version-cell {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+}
+
+/* 版本：分支 tag——主题色描边浅底 + 等宽文字，
+   随内容宽度，在弹性槽位内左对齐，超长省略、悬浮看全名 */
 .record-version {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 8px;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--primary-color, #4f46e5);
   white-space: nowrap;
+  background: rgb(79 70 229 / 6%);
+  border: 1px solid rgb(79 70 229 / 22%);
+  border-radius: 10px;
 }
 
+.version-icon {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--primary-color, #4f46e5);
+  opacity: 0.7;
+}
+
+/* 构建编号：加粗等宽数字作为记录主标识；有 Jenkins 地址时整号即链接。
+   固定槽位：无构建号的行也占位，保证版本列上下对齐 */
 .record-build-no {
   flex-shrink: 0;
-  font-size: 12px;
-  color: var(--text-muted);
+  width: 52px;
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
 }
 
-.record-link {
-  flex-shrink: 0;
-  font-size: 12px;
-}
-
+/* 操作列：纯图标按钮，固定宽度 + 右对齐贴行尾，各行「日志」位置一致。
+   宽度按两个图标按钮（28+8+28）刚好容纳 */
 .record-ops {
   display: flex;
   flex-shrink: 0;
-  gap: 6px;
+  gap: 8px;
   align-items: center;
-  margin-left: auto;
+  justify-content: flex-end;
+  width: 64px;
 }
 
 .host-tag {
@@ -2041,25 +2339,6 @@ onMounted(() => {
   gap: 8px;
   align-items: center;
   margin-top: 24px;
-}
-
-.record-message {
-  display: flex;
-  gap: 6px;
-  align-items: flex-start;
-  padding: 6px 10px;
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--text-muted);
-  word-break: break-all;
-  background: var(--bg-page, #f7f8fa);
-  border-radius: 6px;
-}
-
-/* 失败原因摘要：红色语义 */
-.record-message.is-failed {
-  color: #d03050;
-  background: rgb(208 48 80 / 8%);
 }
 
 /* 表格与 CMDB 模型数据页一致：small 尺寸 + 12px 字号，撑满卡片到底部 */

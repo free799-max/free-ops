@@ -44,7 +44,7 @@ export default {
     {
       path: "/cicd/deployments",
       name: "CicdDeployments",
-      component: () => import("@/views/common/under-construction/index.vue"),
+      component: () => import("@/views/cicd/deployments/index.vue"),
       meta: { icon: "ri:history-line", title: "部署记录", menuGroup: "应用" }
     },
     {

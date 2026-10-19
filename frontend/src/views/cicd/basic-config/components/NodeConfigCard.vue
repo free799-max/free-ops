@@ -187,29 +187,4 @@ async function save() {
   justify-content: flex-end;
   padding-top: 4px;
 }
-
-.config-card :deep(.n-radio-button.n-radio-button--checked) {
-  background: var(--primary);
-  border-color: var(--primary);
-  box-shadow: none;
-}
-
-.config-card
-  :deep(.n-radio-button.n-radio-button--checked .n-radio-button__state-border),
-.config-card
-  :deep(
-    .n-radio-button.n-radio-button--focus:not(:active)
-      .n-radio-button__state-border
-  ) {
-  box-shadow: none;
-}
-
-.config-card :deep(.n-radio-button.n-radio-button--checked .n-radio__label) {
-  font-weight: 500;
-  color: #fff;
-}
-
-.config-card :deep(.n-radio-button:not(.n-radio-button--checked):hover) {
-  color: var(--primary);
-}
 </style>

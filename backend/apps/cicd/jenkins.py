@@ -251,6 +251,22 @@ def render_pod_template(pod_template, runtime) -> dict:
             value = str(item.get(cfg_key) or "").strip()
             if value:
                 container[payload_key] = value
+        env_vars = []
+        for ev in item.get("env_vars") or []:
+            ev_name = str(ev.get("name") or "").strip()
+            if not ev_name:
+                continue
+            entry = {"name": ev_name}
+            secret_name = str(ev.get("secret_name") or "").strip()
+            secret_key = str(ev.get("secret_key") or "").strip()
+            if secret_name and secret_key:
+                entry["secret_name"] = secret_name
+                entry["secret_key"] = secret_key
+            else:
+                entry["value"] = str(ev.get("value") or "")
+            env_vars.append(entry)
+        if env_vars:
+            container["envVars"] = env_vars
         containers.append(container)
     if containers:
         payload["containers"] = containers
@@ -284,6 +300,8 @@ import org.csanchez.jenkins.plugins.kubernetes.ContainerTemplate
 import org.csanchez.jenkins.plugins.kubernetes.KubernetesCloud
 import org.csanchez.jenkins.plugins.kubernetes.PodImagePullSecret
 import org.csanchez.jenkins.plugins.kubernetes.PodTemplate
+import org.csanchez.jenkins.plugins.kubernetes.model.KeyValueEnvVar
+import org.csanchez.jenkins.plugins.kubernetes.model.SecretEnvVar
 import org.csanchez.jenkins.plugins.kubernetes.pod.retention.Always
 import org.csanchez.jenkins.plugins.kubernetes.pod.retention.Never
 import org.csanchez.jenkins.plugins.kubernetes.pod.retention.OnFailure
@@ -390,6 +408,15 @@ if (payload.containers != null) {
         if (item.workingDir != null) container.setWorkingDir(String.valueOf(item.workingDir))
         if (item.command != null && container.metaClass.respondsTo(container, 'setCommand', String)) container.setCommand(String.valueOf(item.command))
         if (item.args != null && container.metaClass.respondsTo(container, 'setArgs', String)) container.setArgs(String.valueOf(item.args))
+        if (item.envVars != null) {
+            def envVars = item.envVars.collect { ev ->
+                if (ev.secret_name != null && ev.secret_key != null) {
+                    return new SecretEnvVar(String.valueOf(ev.name), String.valueOf(ev.secret_name), String.valueOf(ev.secret_key), Boolean.FALSE)
+                }
+                return new KeyValueEnvVar(String.valueOf(ev.name), String.valueOf(ev.value ?: ''))
+            }
+            container.setEnvVars(envVars)
+        }
         return container
     }
     template.setContainers(containers)
@@ -468,7 +495,15 @@ class JenkinsClient:
         self.timeout = timeout
         self.session = requests.Session()
         if instance.username:
-            self.session.auth = (instance.username, instance.api_token)
+            from apps.secret.services import resolve_value
+
+            try:
+                token = resolve_value(
+                    instance.api_token,
+                    source=f"cicd:jenkins:{instance.id}")
+            except ValueError as e:
+                raise JenkinsError(str(e)) from None
+            self.session.auth = (instance.username, token)
         self._crumb = None
 
     # ---------- 基础 ----------
@@ -639,9 +674,8 @@ class JenkinsClient:
             self._request("POST", f"{path}/doDelete")
 
     def sync_job(self, template) -> str:
-        job_name = template.job_name or template.name
         xml = render_job_xml(template)
-        return self.create_or_update_job(job_name, xml)
+        return self.create_or_update_job(template.name, xml)
 
     # ---------- 构建触发 ----------
 

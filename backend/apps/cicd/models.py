@@ -565,9 +565,6 @@ class JenkinsJobTemplate(JenkinsSyncMixin):
         verbose_name="Jenkins 实例",
     )
     name = models.CharField("模板名称", max_length=128)
-    job_name = models.CharField("Job 名称", max_length=255, blank=True,
-                                default="",
-                                help_text="Jenkins 上实际的 job 名，留空用模板名称")
     variables = models.JSONField("变量", default=dict,
                                  help_text="config_xml 中 {{key}} 占位符的取值")
     trigger_variables = models.JSONField(
@@ -896,7 +893,7 @@ class ReleasePlan(models.Model):
         help_text="本次发布的目标机器快照 "
                   '[{"resource": "vm"|"physical_machine"|"cloud_vm", '
                   '"value": "CMDB 实例标识值", "label": "展示名"}]；'
-                  "空 = 按部署配置的全部机器")
+                  "server 型发布必选（空 = 一台都不部署），容器型不使用")
     description = models.CharField("描述", max_length=255, blank=True,
                                    default="")
     status = models.CharField("状态", max_length=16,
@@ -936,7 +933,7 @@ class ReleaseRecord(models.Model):
     deploy_hosts = models.JSONField(
         "部署机器快照", default=list, blank=True,
         help_text="本次动作实际部署的机器 [{resource, value, label}]；"
-                  "空 = 部署配置的全部机器")
+                  "server 型发布必选（空 = 一台都不部署），容器型不使用")
     status = models.CharField("状态", max_length=16,
                               choices=STATUS_CHOICES, default="pending")
     jenkins_queue_url = models.CharField("Jenkins 队列地址", max_length=512,

@@ -46,12 +46,6 @@ export function manageConfigExample(manageType: string) {
     : SYSTEMD_CONFIG_EXAMPLE;
 }
 
-export function manageConfigHint(manageType: string) {
-  return manageType === "supervisor"
-    ? "supervisor 配置，发布时写入 /etc/supervisor/conf.d/，支持 ${VAR} 占位符"
-    : "systemd unit 配置，发布时写入 /etc/systemd/system/，支持 ${VAR} 占位符";
-}
-
 export function manageConfigPlaceholder(manageType: string) {
   return manageType === "supervisor"
     ? "请输入 supervisor 配置，可点右上角「填入示例」生成模板"

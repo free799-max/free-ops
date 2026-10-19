@@ -11,7 +11,6 @@ import CmdbResourceSelect from "../../components/CmdbResourceSelect.vue";
 import ShellEditor from "@/components/ShellEditor/index.vue";
 import {
   manageConfigExample,
-  manageConfigHint,
   manageConfigLangLabel,
   manageConfigPlaceholder as manageConfigPlaceholderText
 } from "../../manageConfigExamples";
@@ -109,10 +108,6 @@ const manageConfigExampleText = computed(() =>
 
 const manageConfigPlaceholder = computed(() =>
   manageConfigPlaceholderText(form.value.manage_type)
-);
-
-const manageConfigHintText = computed(() =>
-  manageConfigHint(form.value.manage_type)
 );
 
 const manageConfigLang = computed(() =>
@@ -316,11 +311,7 @@ async function save() {
               />
             </n-form-item-gi>
           </n-grid>
-          <n-form-item>
-            <template #label>
-              配置文件
-              <span class="field-hint">{{ manageConfigHintText }}</span>
-            </template>
+          <n-form-item label="配置文件">
             <ShellEditor
               v-model="form.manage_config"
               lang="ini"
@@ -345,13 +336,6 @@ async function save() {
 </template>
 
 <style scoped>
-.field-hint {
-  margin-left: 6px;
-  font-size: 12px;
-  font-weight: normal;
-  opacity: 0.55;
-}
-
 .form-section {
   margin-bottom: 4px;
 }
@@ -382,41 +366,12 @@ async function save() {
 }
 </style>
 
-<!-- 单选按钮选中态填充样式：弹窗 teleport 到 body 且需穿透子组件内部，必须非 scoped -->
+<!-- 弹窗 teleport 到 body 且需穿透子组件内部，必须非 scoped -->
 <style>
 .deploy-config-modal .n-radio-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   line-height: normal;
-  transition:
-    color 0.2s ease,
-    background-color 0.2s ease,
-    border-color 0.2s ease;
-}
-
-.deploy-config-modal .n-radio-button.n-radio-button--checked {
-  background: var(--primary);
-  border-color: var(--primary);
-  box-shadow: none;
-}
-
-/* 去掉选中态外圈的光晕层（naive 的 focus 环画在 state-border 上，需压过其 :not(:active) 规则的优先级） */
-.deploy-config-modal
-  .n-radio-button.n-radio-button--checked
-  .n-radio-button__state-border,
-.deploy-config-modal
-  .n-radio-button.n-radio-button--focus:not(:active)
-  .n-radio-button__state-border {
-  box-shadow: none;
-}
-
-.deploy-config-modal .n-radio-button.n-radio-button--checked .n-radio__label {
-  font-weight: 500;
-  color: #fff;
-}
-
-.deploy-config-modal .n-radio-button:not(.n-radio-button--checked):hover {
-  color: var(--primary);
 }
 </style>

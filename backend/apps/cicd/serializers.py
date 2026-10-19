@@ -577,6 +577,10 @@ class JenkinsPodTemplateSerializer(serializers.ModelSerializer):
                     or not str(item.get("name") or "").strip() \
                     or not str(item.get("image") or "").strip():
                 raise serializers.ValidationError("容器需填写名称和镜像")
+            env_vars = item.get("env_vars") or []
+            if not isinstance(env_vars, list) \
+                    or any(not isinstance(e, dict) for e in env_vars):
+                raise serializers.ValidationError("容器环境变量应为对象列表")
         volumes = value.get("volumes") or []
         if not isinstance(volumes, list) \
                 or any(not isinstance(v, dict) for v in volumes):
@@ -607,7 +611,7 @@ class JenkinsJobTemplateSerializer(JenkinsSyncSerializerMixin):
     class Meta:
         model = JenkinsJobTemplate
         fields = [
-            "id", "instance", "instance_name", "name", "job_name",
+            "id", "instance", "instance_name", "name",
             "variables", "trigger_variables", "config_xml", "description",
             "is_active",
             *JenkinsSyncSerializerMixin.sync_fields,
@@ -826,6 +830,10 @@ class ReleasePlanSerializer(serializers.ModelSerializer):
 
 class ReleaseRecordSerializer(serializers.ModelSerializer):
     plan_name = serializers.CharField(source="plan.name", read_only=True)
+    project = serializers.CharField(source="plan.app.project", read_only=True)
+    system = serializers.CharField(source="plan.app.system", read_only=True)
+    origin = serializers.CharField(source="plan.origin", read_only=True)
+    env = serializers.CharField(source="plan.env", read_only=True)
     status_label = serializers.CharField(source="get_status_display",
                                          read_only=True)
     action_label = serializers.CharField(source="get_action_display",
@@ -833,17 +841,25 @@ class ReleaseRecordSerializer(serializers.ModelSerializer):
     triggered_by_name = serializers.CharField(
         source="triggered_by.username", read_only=True, default=None
     )
+    duration = serializers.SerializerMethodField()
 
     class Meta:
         model = ReleaseRecord
         fields = [
-            "id", "plan", "plan_name", "action", "action_label",
+            "id", "plan", "plan_name", "project", "system", "origin", "env",
+            "action", "action_label",
             "tag_branch", "deploy_hosts", "status", "status_label",
             "jenkins_queue_url", "jenkins_build_url", "jenkins_build_number",
             "params", "message", "triggered_by", "triggered_by_name",
-            "triggered_at", "finished_at",
+            "triggered_at", "finished_at", "duration",
         ]
         read_only_fields = ["triggered_by"]
+
+    def get_duration(self, obj):
+        """耗时秒数（finished_at - triggered_at），缺任一时间返回 None。"""
+        if obj.triggered_at and obj.finished_at:
+            return int((obj.finished_at - obj.triggered_at).total_seconds())
+        return None
 
 
 class ObjectStorageSerializer(serializers.ModelSerializer):

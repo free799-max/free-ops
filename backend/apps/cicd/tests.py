@@ -1250,6 +1250,8 @@ class ReleasePlanExecuteTests(APITestCase):
         cls.plan = ReleasePlan.objects.create(
             name="p1", app=cls.app, origin="cn-north-4", env="test",
             tag_branch="v1.0.0", pipeline=cls.pipeline,
+            deploy_hosts=[{"resource": "vm", "value": "10.0.0.1",
+                           "label": "app-01"}],
             created_by=cls.admin)
 
     def setUp(self):
@@ -1353,6 +1355,46 @@ class ReleasePlanExecuteTests(APITestCase):
         resp = self.execute(action="release", deploy_hosts=[{"value": ""}])
         self.assertEqual(resp.status_code, 400)
         self.assertIn("部署机器", resp.data["message"])
+
+    def test_execute_server_release_requires_deploy_hosts(self):
+        """server 型发布/回退必须显式选定机器，空 = 一台都不部署，拒绝。"""
+        self.plan.deploy_hosts = []
+        self.plan.save(update_fields=["deploy_hosts"])
+        resp = self.execute(action="release")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("机器", resp.data["message"])
+        # 显式传空数组同样拒绝（不等同于「全部机器」）
+        resp = self.execute(action="release", deploy_hosts=[])
+        self.assertEqual(resp.status_code, 400)
+        # build（打包）不部署到机器，不受机器必选约束
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/1/"
+            resp = self.execute(action="build")
+        self.assertEqual(resp.status_code, 201, resp.data)
+
+    def test_execute_kube_release_without_deploy_hosts(self):
+        """容器（kube）型发布不涉及机器，deploy_hosts 为空可正常触发。"""
+        kube_app = AppConfig.objects.create(
+            name="shop/order/kube", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="kube", dev_language="java",
+            pipeline=self.pipeline)
+        kube_plan = ReleasePlan.objects.create(
+            name="p-kube", app=kube_app, origin="cn-north-4", env="test",
+            tag_branch="v1.0.0", pipeline=self.pipeline,
+            created_by=self.admin)
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/2/"
+            resp = self.client.post(
+                f"/api/cicd/release-plans/{kube_plan.id}/execute/",
+                {"action": "release"}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        record = ReleaseRecord.objects.get(id=resp.data["data"]["id"])
+        self.assertEqual(record.deploy_hosts, [])
 
     def test_execute_passes_pipeline_nodes_filtered_by_action(self):
         """编排图非空时按动作筛选节点，拓扑排序后以 PIPELINE_NODES 传入。"""
@@ -1897,3 +1939,166 @@ class PipelineNotifyApiTests(APITestCase):
         resp = self.client.get(f"/api/cicd/pipelines/{pid}/")
         self.assertCountEqual(resp.data["notify_channels"],
                               [channel.id, channel2.id])
+
+
+class RenderPodTemplateEnvVarsTests(TestCase):
+    """Pod 模板容器环境变量渲染：普通值与 Secret 引用两种形态。"""
+
+    def _render(self, containers):
+        from .jenkins import render_pod_template
+
+        pod_template = SimpleNamespace(
+            variables={},
+            cloud=SimpleNamespace(build_region=None),
+            config={"containers": containers},
+        )
+        runtime = SimpleNamespace(
+            name="maven-3.9.4-jdk-17", version="3.9.4", category="java",
+            image="harbor.cacty.top/baseimg/maven-3.9.4-jdk-17-cicd",
+            cache_host_path="", cache_mount_path="")
+        return render_pod_template(pod_template, runtime)
+
+    def test_plain_and_secret_env_vars(self):
+        payload = self._render([{
+            "name": "release", "image": "{{image}}",
+            "env_vars": [
+                {"name": "FREEOPS_BASE_URL", "value": "http://x:8010"},
+                {"name": "FREEOPS_API_KEY",
+                 "secret_name": "free-cicd-platform", "secret_key": "api-key"},
+            ],
+        }])
+        env = payload["containers"][0]["envVars"]
+        self.assertEqual(env[0], {"name": "FREEOPS_BASE_URL",
+                                  "value": "http://x:8010"})
+        self.assertEqual(env[1], {"name": "FREEOPS_API_KEY",
+                                  "secret_name": "free-cicd-platform",
+                                  "secret_key": "api-key"})
+
+    def test_env_vars_omitted_when_empty(self):
+        payload = self._render([{"name": "release", "image": "{{image}}"}])
+        self.assertNotIn("envVars", payload["containers"][0])
+
+    def test_env_var_without_name_skipped(self):
+        payload = self._render([{
+            "name": "release", "image": "{{image}}",
+            "env_vars": [{"value": "x"}, {"name": "A", "value": "1"}],
+        }])
+        env = payload["containers"][0]["envVars"]
+        self.assertEqual(env, [{"name": "A", "value": "1"}])
+
+
+class ReleaseRecordListSyncTests(APITestCase):
+    """发布记录列表自动同步：list 返回前回查非终态记录的 Jenkins 状态。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_superuser(
+            username="admin", password="admin123", nickname="管理员")
+        cls.instance = JenkinsInstance.objects.create(
+            name="jenkins-a", base_url="http://jenkins.local",
+            username="u", api_token="t")
+        cls.pipeline = Pipeline.objects.create(
+            name="流水线A", jenkins_instance=cls.instance)
+        cls.app = AppConfig.objects.create(
+            name="shop/order/server", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="server", dev_language="java",
+            pipeline=cls.pipeline)
+        cls.plan = ReleasePlan.objects.create(
+            name="p1", app=cls.app, origin="cn-north-4", env="test",
+            tag_branch="v1.0.0", pipeline=cls.pipeline,
+            created_by=cls.admin)
+
+    def setUp(self):
+        resp = self.client.post(
+            "/api/auth/login/",
+            {"username": "admin", "password": "admin123"})
+        token = resp.data["data"]["accessToken"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def make_record(self, **kwargs):
+        return ReleaseRecord.objects.create(
+            plan=self.plan, action="release", tag_branch="v1.0.0",
+            triggered_by=self.admin, **kwargs)
+
+    def list_records(self):
+        return self.client.get(
+            f"/api/cicd/release-records/?plan={self.plan.id}")
+
+    def test_list_syncs_queued_record_to_running(self):
+        """排队中的记录拿到 executable 后自动推进为执行中。"""
+        record = self.make_record(
+            status="pending",
+            jenkins_queue_url="http://jenkins.local/queue/item/9/")
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.get_queue_item.return_value = {
+                "cancelled": False,
+                "build_url": "http://jenkins.local/job/shop/order/server/7/"}
+            resp = self.list_records()
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data[0]["status"], "running")
+        record.refresh_from_db()
+        self.assertEqual(record.status, "running")
+        self.assertEqual(record.jenkins_build_number, 7)
+
+    def test_list_syncs_build_failure(self):
+        """Jenkins 构建失败后列表轮询即可看到失败终态。"""
+        record = self.make_record(
+            status="running",
+            jenkins_build_url="http://jenkins.local/job/a/3/")
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.get_build_status.return_value = {
+                "building": False, "result": "FAILURE", "number": 3,
+                "duration": 1000, "timestamp": 1}
+            resp = self.list_records()
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data[0]["status"], "failed")
+        record.refresh_from_db()
+        self.assertEqual(record.status, "failed")
+        self.assertIsNotNone(record.finished_at)
+
+    def test_list_skips_terminal_records(self):
+        """终态记录不再回查 Jenkins。"""
+        self.make_record(status="success",
+                         jenkins_build_url="http://jenkins.local/job/a/1/")
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            resp = self.list_records()
+        self.assertEqual(resp.status_code, 200, resp.data)
+        client_cls.assert_not_called()
+
+    def test_list_tolerates_jenkins_unreachable(self):
+        """Jenkins 不可达时静默跳过，列表正常返回且状态不变。"""
+        record = self.make_record(
+            status="pending",
+            jenkins_queue_url="http://jenkins.local/queue/item/9/")
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client_cls.return_value.get_queue_item.side_effect = \
+                JenkinsError("无法连接 Jenkins：boom")
+            resp = self.list_records()
+        self.assertEqual(resp.status_code, 200, resp.data)
+        record.refresh_from_db()
+        self.assertEqual(record.status, "pending")
+
+    def test_list_marks_missing_queue_item_unknown(self):
+        """队列项已在 Jenkins 侧清理（404）时置为 unknown 并记录原因。"""
+        record = self.make_record(
+            status="pending",
+            jenkins_queue_url="http://jenkins.local/queue/item/9/")
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client_cls.return_value.get_queue_item.side_effect = \
+                JenkinsError("Jenkins 返回 HTTP 404")
+            resp = self.list_records()
+        self.assertEqual(resp.status_code, 200, resp.data)
+        record.refresh_from_db()
+        self.assertEqual(record.status, "unknown")
+        self.assertIsNotNone(record.finished_at)
+
+    def test_list_ignores_records_without_jenkins_url(self):
+        """缺少队列/构建地址的记录不回查。"""
+        self.make_record(status="pending")
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            resp = self.list_records()
+        self.assertEqual(resp.status_code, 200, resp.data)
+        client_cls.assert_not_called()

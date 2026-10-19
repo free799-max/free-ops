@@ -11,6 +11,7 @@ import {
 import CloudSection from "./jenkins/CloudSection.vue";
 import AgentSection from "./jenkins/AgentSection.vue";
 import JobTemplateSection from "./jenkins/JobTemplateSection.vue";
+import SecretPicker from "@/components/SecretPicker/index.vue";
 
 const props = defineProps<{ instance: JenkinsInstance | null }>();
 const emit = defineEmits<{
@@ -60,6 +61,10 @@ const rules: FormRules = {
   name: { required: true, message: "请填写实例名称", trigger: "blur" },
   base_url: { required: true, message: "请填写服务地址", trigger: "blur" }
 };
+
+function onPickSecret(id: number) {
+  form.value.api_token = `secret://${id}`;
+}
 
 async function save() {
   try {
@@ -117,12 +122,19 @@ async function save() {
           <n-input v-model:value="form.username" placeholder="选填" />
         </n-form-item-gi>
         <n-form-item-gi label="API Token">
-          <n-input
-            v-model:value="form.api_token"
-            type="password"
-            show-password-on="click"
-            :placeholder="instance ? '留空则不修改' : '选填'"
-          />
+          <div class="token-cell">
+            <n-input
+              v-model:value="form.api_token"
+              type="password"
+              show-password-on="click"
+              :placeholder="
+                instance
+                  ? '留空则不修改，也可选择密钥引用'
+                  : '选填，也可选择密钥引用'
+              "
+            />
+            <SecretPicker secret-type="api_token" @select="onPickSecret" />
+          </div>
         </n-form-item-gi>
         <n-form-item-gi label="默认实例">
           <n-switch v-model:value="form.is_default" size="small" />
@@ -196,6 +208,17 @@ async function save() {
   gap: 10px;
   justify-content: flex-end;
   padding-top: 4px;
+}
+
+.token-cell {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  width: 100%;
+}
+
+.token-cell .n-input {
+  flex: 1;
 }
 
 .config-collapse {
