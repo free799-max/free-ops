@@ -492,8 +492,8 @@ onMounted(load);
                 show-password-on="click"
                 :placeholder="
                   editing
-                    ? '留空则不修改，也可选择密钥引用'
-                    : AUTH_LABELS[form.auth_type] + '（选填），也可选择密钥引用'
+                    ? '留空则不修改，也可选择凭证引用'
+                    : AUTH_LABELS[form.auth_type] + '（选填），也可选择凭证引用'
                 "
               />
               <SecretPicker

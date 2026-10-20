@@ -201,7 +201,7 @@ async function save() {
         class="cell-display"
         :title="
           field.field_type === 'password'
-            ? '认证密钥请在「密钥管理 - 资源关联」中维护'
+            ? '认证凭证请在「凭证管理 - 资源关联」中维护'
             : undefined
         "
       >

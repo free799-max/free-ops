@@ -129,8 +129,8 @@ async function save() {
               show-password-on="click"
               :placeholder="
                 instance
-                  ? '留空则不修改，也可选择密钥引用'
-                  : '选填，也可选择密钥引用'
+                  ? '留空则不修改，也可选择凭证引用'
+                  : '选填，也可选择凭证引用'
               "
             />
             <SecretPicker secret-type="api_token" @select="onPickSecret" />

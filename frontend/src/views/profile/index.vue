@@ -301,7 +301,7 @@ onMounted(load);
       <div class="keys-header">
         <h3>API Key</h3>
         <n-button type="primary" size="small" @click="openCreate">
-          新建密钥
+          新建 API Key
         </n-button>
       </div>
       <n-data-table
@@ -320,7 +320,7 @@ onMounted(load);
     <n-modal
       v-model:show="dialog"
       preset="card"
-      title="新建密钥"
+      title="新建 API Key"
       style="width: 480px"
     >
       <n-form label-placement="left" label-width="90px">
