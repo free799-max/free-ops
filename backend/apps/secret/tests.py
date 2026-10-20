@@ -9,7 +9,12 @@ from django.db import IntegrityError
 from django.test import TestCase
 from rest_framework.test import APITestCase
 
-from apps.cmdb.models import AssetInstance, AssetModel, InstanceValue
+from apps.cmdb.models import (
+    AssetInstance,
+    AssetModel,
+    InstanceValue,
+    ModelSubscription,
+)
 from apps.cmdb.serializers import (
     read_instance_values,
     record_change,
@@ -94,7 +99,7 @@ class SecretApiTests(APITestCase):
         item = resp.data["data"]["list"][0]
         self.assertNotIn("value", item)
         self.assertTrue(item["has_value"])
-        self.assertEqual(item["secret_type_label"], "密码")
+        self.assertEqual(item["secret_type_label"], "通用密码")
         self.assertEqual(item["created_by_name"], "属主")
 
     def test_list_scope_owner_vs_admin_all(self):
@@ -111,9 +116,14 @@ class SecretApiTests(APITestCase):
         self.login("owner", "owner123")
         resp = self.client.get("/api/secret/secrets/options/")
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.data["data"],
-                         [{"id": self.secret.id, "name": "db-pass",
-                           "secret_type": "password"}])
+        item = resp.data["data"][0]
+        self.assertEqual(item["id"], self.secret.id)
+        self.assertEqual(item["name"], "db-pass")
+        self.assertEqual(item["secret_type"], "password")
+        self.assertEqual(item["secret_type_label"], "通用密码")
+        self.assertTrue(item["has_value"])
+        self.assertEqual(item["username"], "")
+        self.assertEqual(item["metadata"], {})
 
     def test_create_encrypts_and_audits(self):
         self.login("owner", "owner123")
@@ -135,6 +145,62 @@ class SecretApiTests(APITestCase):
         resp = self.client.post("/api/secret/secrets/",
                                 {"name": "empty"}, format="json")
         self.assertEqual(resp.status_code, 400)
+
+    def test_create_structured_host_account(self):
+        """主机账号：账号/端口是元数据，密码才加密；列表/选项可见账号。"""
+        self.login("owner", "owner123")
+        resp = self.client.post("/api/secret/secrets/", {
+            "name": "vm-root", "secret_type": "account_password",
+            "username": "root", "fields": {"password": "s3cret"},
+            "metadata": {"port": 2222, "become": "sudo"},
+            "description": "生产主机 root",
+        }, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        data = resp.data["data"]
+        self.assertNotIn("value", data)
+        self.assertEqual(data["username"], "root")
+        self.assertEqual(data["metadata"], {"port": 2222, "become": "sudo"})
+        secret = Secret.objects.get(name="vm-root")
+        self.assertEqual(decrypt_str(secret.value), "s3cret")
+        reveal = self.client.post(
+            f"/api/secret/secrets/{secret.id}/reveal/")
+        self.assertEqual(reveal.data["data"]["value"], "s3cret")
+        self.assertEqual(reveal.data["data"]["fields"], {"password": "s3cret"})
+
+    def test_create_host_account_requires_username(self):
+        self.login("owner", "owner123")
+        resp = self.client.post("/api/secret/secrets/", {
+            "name": "vm-no-user", "secret_type": "account_password",
+            "fields": {"password": "x"},
+        }, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("账号", str(resp.data))
+
+    def test_create_composite_requires_all_fields(self):
+        self.login("owner", "owner123")
+        resp = self.client.post("/api/secret/secrets/", {
+            "name": "tls", "secret_type": "tls_cert",
+            "fields": {"cert": "CERT"},
+        }, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("私钥", str(resp.data))
+
+    def test_create_access_key_requires_ak_id(self):
+        self.login("owner", "owner123")
+        resp = self.client.post("/api/secret/secrets/", {
+            "name": "ak", "secret_type": "access_key",
+            "fields": {"secret_access_key": "sk"},
+        }, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("AccessKey ID", str(resp.data))
+
+    def test_type_cannot_change_after_create(self):
+        self.login("owner", "owner123")
+        resp = self.client.patch(
+            f"/api/secret/secrets/{self.secret.id}/",
+            {"secret_type": "api_token"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("不可修改", str(resp.data))
 
     def test_duplicate_name_same_user_rejected(self):
         self.login("owner", "owner123")
@@ -352,6 +418,8 @@ class TaskCredentialBindingTests(TestCase):
                               unique_in_model=True)
         self.vm.fields.create(code="ssh_user", name="用户",
                               field_type="char")
+        self.vm.fields.create(code="ssh_port", name="端口",
+                              field_type="int")
         self.cluster = AssetModel.objects.create(code="k8s_cluster",
                                                  name="K8s 集群")
         self.cluster.fields.create(code="name", name="名称",
@@ -361,7 +429,8 @@ class TaskCredentialBindingTests(TestCase):
 
     def _make_vm(self):
         inst = AssetInstance.objects.create(model=self.vm)
-        write_instance_values(inst, {"ip": "10.0.0.1", "ssh_user": "root"})
+        write_instance_values(inst, {"ip": "10.0.0.1", "ssh_user": "root",
+                                     "ssh_port": 22})
         return inst
 
     def _make_secret(self, name, plain, secret_type="password"):
@@ -406,6 +475,38 @@ class TaskCredentialBindingTests(TestCase):
         self.assertIsNone(error)
         self.assertEqual(target["auth_type"], "key")
         self.assertEqual(target["key"], "PRIVATE KEY")
+
+    def test_host_credential_account_and_port_override_cmdb(self):
+        """凭证内的账号/端口优先于 CMDB，支持同一台机器不同账号切换。"""
+        from apps.task.services import resolve_host_credential
+
+        secret = Secret.objects.create(
+            name="vm-deploy", secret_type="account_password",
+            value=encrypt_str("deploy-pass"), username="deploy",
+            metadata={"port": 2200, "become": "sudo",
+                      "become_user": "root"})
+        inst = self._make_vm()
+        SecretBinding.objects.create(secret=secret, model=self.vm,
+                                     instance=inst, usage="password")
+        target, error = resolve_host_credential("vm", "10.0.0.1")
+        self.assertIsNone(error)
+        self.assertEqual(target["user"], "deploy")
+        self.assertEqual(target["port"], 2200)
+        self.assertEqual(target["password"], "deploy-pass")
+        self.assertEqual(target["become"], "sudo")
+        self.assertEqual(target["become_user"], "root")
+
+    def test_host_credential_falls_back_to_cmdb_account(self):
+        from apps.task.services import resolve_host_credential
+
+        secret = self._make_secret("vm-pass", "real-pass")
+        inst = self._make_vm()
+        SecretBinding.objects.create(secret=secret, model=self.vm,
+                                     instance=inst, usage="password")
+        target, error = resolve_host_credential("vm", "10.0.0.1")
+        self.assertIsNone(error)
+        self.assertEqual(target["user"], "root")
+        self.assertEqual(target["port"], 22)
 
     def test_host_missing_binding_errors(self):
         from apps.task.services import resolve_host_credential
@@ -508,6 +609,7 @@ class SecretResourceApiTests(APITestCase):
 
     def test_list_counts(self):
         self.login("owner", "owner123")
+        ModelSubscription.objects.create(model=self.model, user=self.owner)
         SecretResource.objects.create(model=self.model, created_by=self.owner)
         SecretBinding.objects.create(secret=self.secret, model=self.model,
                                      usage="password")
@@ -621,6 +723,17 @@ class SecretBindingApiTests(APITestCase):
                                 self.bind_payload(usage="bogus"),
                                 format="json")
         self.assertEqual(resp.status_code, 400)
+
+    def test_create_rejects_incompatible_secret_type(self):
+        """密码类型不能绑到 SSH 私钥用途，避免执行时静默拿不到凭证。"""
+        self.login("owner", "owner123")
+        resp = self.client.post(
+            "/api/secret/bindings/",
+            self.bind_payload(usage="ssh_key", instance_id=self.inst1.id),
+            format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("只能绑定", resp.data["message"])
+        self.assertFalse(SecretBinding.objects.exists())
 
     def test_create_default_binding_when_instance_omitted(self):
         self.login("owner", "owner123")

@@ -8,10 +8,25 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 
 from apps.cmdb.models import AssetInstance, AssetModel
+from apps.cmdb.services import permissions as cmdb_perms
 
-from .crypto import decrypt_str, encrypt_str
-from .models import Secret, SecretAccessLog, SecretBinding, SecretResource
+from .constants import (
+    SECRET_TYPE_LABELS,
+    SECRET_TYPE_SPECS,
+    USAGE_LABELS,
+    USAGE_SECRET_TYPES,
+)
+from .models import (
+    CredentialTemplate,
+    CredentialTemplateModel,
+    Secret,
+    SecretAccessLog,
+    SecretBinding,
+    SecretResource,
+)
 from .serializers import (
+    CredentialTemplateSerializer,
+    CredentialTemplateWriteSerializer,
     SecretAccessLogSerializer,
     SecretBindingSerializer,
     SecretOptionSerializer,
@@ -19,6 +34,7 @@ from .serializers import (
     SecretSerializer,
     SecretWriteSerializer,
 )
+from .services import encode_secret_payload, secret_payload
 
 
 def ok(data, message="success", status_code=200):
@@ -54,7 +70,7 @@ class SecretViewSet(viewsets.GenericViewSet,
     """
 
     filterset_class = SecretFilter
-    search_fields = ["name", "description"]
+    search_fields = ["name", "description", "username"]
 
     def get_queryset(self):
         qs = Secret.objects.select_related("created_by") \
@@ -97,17 +113,23 @@ class SecretViewSet(viewsets.GenericViewSet,
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
-        if not data["value"]:
-            return fail("创建时 value 不能为空")
+        fields = data.get("fields") or {}
+        if not fields:
+            return fail("创建时密钥内容不能为空")
         try:
-            ciphertext = encrypt_str(data["value"])
+            ciphertext = encode_secret_payload(data["secret_type"], fields)
         except ImproperlyConfigured as e:
             return fail(str(e), 500)
+        except ValueError as e:
+            return fail(str(e))
         try:
             with transaction.atomic():
                 secret = Secret.objects.create(
                     name=data["name"], secret_type=data["secret_type"],
-                    value=ciphertext, description=data["description"],
+                    value=ciphertext,
+                    username=data.get("username", ""),
+                    metadata=data.get("metadata", {}),
+                    description=data["description"],
                     created_by=request.user)
                 log_access(secret, "create", request.user, source="ui")
         except IntegrityError:
@@ -124,15 +146,21 @@ class SecretViewSet(viewsets.GenericViewSet,
         data = serializer.validated_data
 
         changed = []
-        for field in ("name", "secret_type", "description"):
+        for field in ("name", "description", "username"):
             if field in data and getattr(secret, field) != data[field]:
                 setattr(secret, field, data[field])
                 changed.append(field)
-        if data.get("value"):
+        if "metadata" in data and secret.metadata != data["metadata"]:
+            secret.metadata = data["metadata"]
+            changed.append("metadata")
+        if "fields" in data:
             try:
-                secret.value = encrypt_str(data["value"])
+                secret.value = encode_secret_payload(
+                    secret.secret_type, data["fields"])
             except ImproperlyConfigured as e:
                 return fail(str(e), 500)
+            except ValueError as e:
+                return fail(str(e))
             changed.append("value")
         try:
             with transaction.atomic():
@@ -152,8 +180,10 @@ class SecretViewSet(viewsets.GenericViewSet,
         secret = self.get_object()
         binding_count = secret.bindings.count()
         if binding_count and request.query_params.get("force") != "1":
-            return fail(f"密钥被 {binding_count} 个资源关联，请先解绑或加 force=1",
-                        409, data={"binding_count": binding_count})
+            return fail(
+                f"凭证被 {binding_count} 个资源关联，请点击列表中的「关联数」"
+                "查看并解绑后再删除",
+                409, data={"binding_count": binding_count})
         with transaction.atomic():
             log_access(None, "delete", request.user, source="ui",
                        detail=f"已删除密钥「{secret.name}」",
@@ -163,16 +193,22 @@ class SecretViewSet(viewsets.GenericViewSet,
 
     @action(detail=True, methods=["post"])
     def reveal(self, request, pk=None):
-        """查看明文：返回 {value} 并写 view 审计（POST 语义，防缓存/预取）。"""
+        """查看明文：返回 {value, fields} 并写 view 审计（防缓存用 POST）。"""
         secret = self.get_object()
         try:
-            plain = decrypt_str(secret.value)
+            fields = secret_payload(secret)
         except ImproperlyConfigured as e:
             return fail(str(e), 500)
         except ValueError as e:
             return fail(str(e), 500)
+        spec = SECRET_TYPE_SPECS.get(secret.secret_type) or {}
+        primary = spec.get("primary") or "value"
         log_access(secret, "view", request.user, source="ui")
-        return ok({"value": plain})
+        return ok({
+            "value": fields.get(primary, next(iter(fields.values()), "")),
+            "fields": fields,
+            "secret_type": secret.secret_type,
+        })
 
 
 class SecretAccessLogFilter(django_filters.FilterSet):
@@ -188,10 +224,14 @@ class SecretAccessLogFilter(django_filters.FilterSet):
 
 class SecretAccessLogViewSet(viewsets.GenericViewSet,
                              viewsets.mixins.ListModelMixin):
-    """访问审计：普通用户只见自己密钥的日志，管理员可见全部。"""
+    """访问审计：普通用户只见自己密钥的日志，管理员可见全部。
+
+    支持 ?search= 模糊匹配凭证名称、?action= 精确匹配动作。
+    """
 
     serializer_class = SecretAccessLogSerializer
     filterset_class = SecretAccessLogFilter
+    search_fields = ["secret__name"]
 
     def get_queryset(self):
         qs = SecretAccessLog.objects.select_related("secret", "operator")
@@ -211,16 +251,24 @@ class SecretResourceViewSet(viewsets.GenericViewSet,
                             viewsets.mixins.ListModelMixin):
     """资源接入：哪些 CMDB 模型接入密钥管理（接入后才能配置凭证绑定）。
 
-    列表所有登录用户可见；接入/移出要求 is_staff 或接入人本人。
+    列表仅展示当前用户已订阅的模型（超管可见全部）；
+    接入/移出要求 is_staff 或接入人本人。
     """
 
     serializer_class = SecretResourceSerializer
 
     def get_queryset(self):
-        return SecretResource.objects.select_related("model", "created_by") \
+        qs = SecretResource.objects \
+            .select_related("model", "model__group", "created_by") \
             .annotate(
                 instance_count=Count("model__instances", distinct=True),
                 binding_count=Count("model__secret_bindings", distinct=True))
+        # 未订阅的模型不展示（超管可见全部）；空分组自然消失
+        subscribed = cmdb_perms.subscribed_model_ids(self.request.user)
+        if subscribed is not None:
+            qs = qs.filter(model_id__in=subscribed)
+        return qs.order_by("model__group__order", "model__group__id",
+                           "model__order", "model_id")
 
     def get_object(self):
         resource = SecretResource.objects.select_related("model") \
@@ -339,10 +387,19 @@ class SecretBindingViewSet(viewsets.GenericViewSet,
         if model is None:
             return None, None, fail("模型不存在", 404)
         usage = request.data.get("usage")
-        if usage not in dict(SecretBinding.USAGE_CHOICES):
+        if usage not in USAGE_LABELS:
             return None, None, fail("usage 非法，须为 password/ssh_key/"
                                     "api_token/kubeconfig 之一")
         return model, usage, None
+
+    def _check_usage_type(self, secret, usage):
+        """用途与密钥类型匹配校验，避免「密码」被绑到 SSH 私钥槽位。"""
+        accepted = USAGE_SECRET_TYPES.get(usage, ())
+        if secret.secret_type in accepted:
+            return None
+        labels = "、".join(SECRET_TYPE_LABELS.get(t, t) for t in accepted)
+        return fail(f"「{USAGE_LABELS.get(usage, usage)}」用途只能绑定"
+                    f"{labels}类型的密钥，请重新选择")
 
     def _check_onboard(self, model):
         if not SecretResource.objects.filter(model=model).exists():
@@ -382,6 +439,8 @@ class SecretBindingViewSet(viewsets.GenericViewSet,
         model, usage, err = self._get_model_usage(request)
         if err:
             return err
+        if (err := self._check_usage_type(secret, usage)) is not None:
+            return err
         instance = None
         instance_id = request.data.get("instance_id")
         if instance_id:
@@ -409,6 +468,8 @@ class SecretBindingViewSet(viewsets.GenericViewSet,
             return err
         model, usage, err = self._get_model_usage(request)
         if err:
+            return err
+        if (err := self._check_usage_type(secret, usage)) is not None:
             return err
         instance_ids = request.data.get("instance_ids")
         if not isinstance(instance_ids, list) or not instance_ids:
@@ -446,6 +507,8 @@ class SecretBindingViewSet(viewsets.GenericViewSet,
             secret, err = self._get_secret(request)
             if err:
                 return err
+            if (err := self._check_usage_type(secret, binding.usage)) is not None:
+                return err
             if secret.id != binding.secret_id:
                 old_name = binding.secret.name
                 binding.secret = secret
@@ -465,3 +528,173 @@ class SecretBindingViewSet(viewsets.GenericViewSet,
                        detail=_binding_detail(binding))
             binding.delete()
         return ok(None, "已解绑")
+
+
+class CredentialTemplateViewSet(viewsets.GenericViewSet,
+                                viewsets.mixins.ListModelMixin,
+                                viewsets.mixins.RetrieveModelMixin):
+    """凭证模板：自带加密内容，关联一到多个 CMDB 模型。
+
+    模板只服务于模型级缺省（实例未单独绑定时生效），不进入凭证库选择器。
+    一个模型同一用途只能关联一个模板，保证执行链路解析结果唯一。
+    """
+
+    serializer_class = CredentialTemplateSerializer
+
+    def get_queryset(self):
+        qs = CredentialTemplate.objects.select_related("created_by") \
+            .prefetch_related("asset_models")
+        params = self.request.query_params
+        model_id = params.get("model_id")
+        if model_id:
+            qs = qs.filter(asset_models__id=model_id)
+        for key in ("usage", "secret_type"):
+            if params.get(key):
+                qs = qs.filter(**{key: params[key]})
+        if params.get("search"):
+            qs = qs.filter(name__icontains=params["search"].strip())
+        return qs.distinct()
+
+    def _ensure_admin(self, request):
+        if not request.user.is_staff:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied("仅管理员可管理凭证模板")
+
+    def get_object(self):
+        self._ensure_admin(self.request)
+        template = CredentialTemplate.objects.select_related("created_by") \
+            .filter(pk=self.kwargs["pk"]).first()
+        if template is None:
+            from rest_framework.exceptions import NotFound
+            raise NotFound("凭证模板不存在")
+        return template
+
+    def list(self, request, *args, **kwargs):
+        self._ensure_admin(request)
+        return super().list(request, *args, **kwargs)
+
+    def _sync_models(self, template, model_ids, user):
+        current = set(template.model_links.values_list("model_id", flat=True))
+        CredentialTemplateModel.objects.filter(template=template) \
+            .exclude(model_id__in=model_ids).delete()
+        for model_id in model_ids:
+            if model_id in current:
+                continue
+            CredentialTemplateModel.objects.create(
+                template=template, model_id=model_id, usage=template.usage,
+                created_by=user)
+
+    def create(self, request, *args, **kwargs):
+        self._ensure_admin(request)
+        serializer = CredentialTemplateWriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            ciphertext = encode_secret_payload(data["secret_type"],
+                                               data.get("fields") or {})
+        except ImproperlyConfigured as e:
+            return fail(str(e), 500)
+        except ValueError as e:
+            return fail(str(e))
+        try:
+            with transaction.atomic():
+                template = CredentialTemplate.objects.create(
+                    name=data["name"],
+                    secret_type=data["secret_type"],
+                    usage=data["usage"],
+                    value=ciphertext,
+                    username=data.get("username", ""),
+                    metadata=data.get("metadata", {}),
+                    description=data["description"],
+                    created_by=request.user)
+                self._sync_models(template, data["model_ids"], request.user)
+                log_access(None, "create", request.user, source="ui",
+                           secret_name=template.name,
+                           detail=f"凭证模板，关联 {len(data['model_ids'])} 个模型")
+        except IntegrityError:
+            return fail(f"已存在同名凭证模板「{data['name']}」")
+        return ok(CredentialTemplateSerializer(template).data,
+                  "凭证模板已创建", status.HTTP_201_CREATED)
+
+    def partial_update(self, request, *args, **kwargs):
+        kwargs["partial"] = True
+        return self.update(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        template = self.get_object()
+        serializer = CredentialTemplateWriteSerializer(
+            template, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        changed = []
+        for field in ("name", "description", "username"):
+            if field in data and getattr(template, field) != data[field]:
+                setattr(template, field, data[field])
+                changed.append(field)
+        if "metadata" in data and template.metadata != data["metadata"]:
+            template.metadata = data["metadata"]
+            changed.append("metadata")
+        if "fields" in data:
+            try:
+                template.value = encode_secret_payload(
+                    template.secret_type, data["fields"])
+            except ImproperlyConfigured as e:
+                return fail(str(e), 500)
+            except ValueError as e:
+                return fail(str(e))
+            changed.append("value")
+        try:
+            with transaction.atomic():
+                template.save()
+                if "model_ids" in data:
+                    before = set(template.model_links.values_list(
+                        "model_id", flat=True))
+                    self._sync_models(template, data["model_ids"],
+                                      request.user)
+                    after = set(data["model_ids"])
+                    if before != after:
+                        changed.append("models")
+                if changed:
+                    log_access(None, "update", request.user, source="ui",
+                               secret_name=template.name,
+                               detail="改动字段: " + ",".join(changed))
+        except IntegrityError:
+            return fail(f"已存在同名凭证模板「{template.name}」")
+        return ok(CredentialTemplateSerializer(template).data,
+                  "凭证模板已更新")
+
+    def destroy(self, request, *args, **kwargs):
+        template = self.get_object()
+        with transaction.atomic():
+            log_access(None, "delete", request.user, source="ui",
+                       secret_name=template.name,
+                       detail=f"删除凭证模板，关联 "
+                              f"{template.model_links.count()} 个模型")
+            template.delete()
+        return ok(None, "凭证模板已删除")
+
+    @action(detail=True, methods=["post"])
+    def reveal(self, request, pk=None):
+        self._ensure_admin(request)
+        template = CredentialTemplate.objects.filter(pk=pk).first()
+        if template is None:
+            from rest_framework.exceptions import NotFound
+            raise NotFound("凭证模板不存在")
+        try:
+            fields = secret_payload(template)
+        except ImproperlyConfigured as e:
+            return fail(str(e), 500)
+        except ValueError as e:
+            return fail(str(e), 500)
+        spec = SECRET_TYPE_SPECS.get(template.secret_type) or {}
+        primary = spec.get("primary") or "value"
+        log_access(None, "view", request.user, source="ui",
+                   secret_name=template.name)
+        return ok({
+            "value": fields.get(primary,
+                                next(iter(fields.values()), "")),
+            "fields": fields,
+            "secret_type": template.secret_type,
+        })
