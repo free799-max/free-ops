@@ -407,6 +407,24 @@ body {
   font-size: 13px;
 }
 
+/* 按钮内图标（#icon 插槽 / render-icon）：naive-ui 的 small/medium 按钮默认按
+   18px 渲染，比 13px 的按钮文字和控件内 14px 图标都大一圈，工具栏里显得突兀。
+   这里统一收敛到 14px，并用 flex 居中消除 svg 基线下沉导致的上下错位 */
+.toolbar .n-button .n-button__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.toolbar .n-button .n-button__icon svg {
+  width: 14px;
+  height: 14px;
+}
+
 /* 下拉选项面板（teleport 到 body，全站统一 13px）
    naive-ui 运行时注入的规则为 .n-base-select-menu .n-base-select-option，
    这里需提高优先级才能覆盖其 14px 的选项字号 */
@@ -414,3 +432,28 @@ body .n-base-select-menu .n-base-select-option {
   font-size: 13px;
 }
 
+/* ====== 全局二次确认（useConfirm）======
+   统一尺寸：宽 380、标题 15px、正文 13px、按钮 small；
+   各页面不要再单独写 n-popconfirm 或自定义 dialog 尺寸 */
+.n-dialog.app-confirm {
+  width: 380px;
+  padding: 16px 20px;
+}
+
+.app-confirm .n-dialog__title {
+  font-size: 15px;
+}
+
+.app-confirm .n-dialog__icon {
+  font-size: 20px;
+}
+
+.app-confirm .n-dialog__content {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.app-confirm .n-dialog__action {
+  margin-top: 16px;
+}
