@@ -40,9 +40,12 @@
 
 ### 🔐 密钥管理
 
-- **加密密钥库**：密钥（密码/SSH 私钥/API Token/kubeconfig 等）经 Fernet 对称加密落库，主密钥由环境变量 `SECRET_ENCRYPTION_KEY` 注入
-- **资源关联**：密钥通过「资源关联」绑定到 CMDB 资源（模型 × 实例 × 凭证字段，如服务器的 `ssh_password`/`ssh_key`、集群的 `kubeconfig`/`api_token`），支持批量绑定；CMDB 实例不再保存密码字段值
-- **分组默认 + 单机覆盖**：可为某类资源（模型级）的凭证用途设默认密钥，实例未单独绑定时自动回落，实例级绑定优先（借鉴 Rundeck/Spug 的分层覆盖模式）
+- **加密密钥库**：敏感值经 Fernet 对称加密落库，主密钥由环境变量 `SECRET_ENCRYPTION_KEY` 注入
+- **八类结构化凭证**：主机账号、通用密码、SSH 私钥、API 令牌、云访问密钥、Kubeconfig、TLS 证书、自定义。账号、端口、AccessKey ID、请求头等非敏感信息单独展示，敏感字段加密保存；多字段类型（如证书 + 私钥）使用带版本标记的 JSON 信封，兼容历史单值数据
+- **服务器账号规划**：主机账号凭证自带 `username` / `port` / 提权方式，绑定后优先于 CMDB 的 `ssh_user` / `ssh_port`，同一台机器可切换 root / ops / deploy 等不同账号；密码与密钥两种登录方式按 CMDB `ssh_auth_type` 生效，界面会明确提示当前生效槽位
+- **资源槽位**：配置凭证弹窗按资源类型只展示相关槽位——主机为「密码登录 / 密钥登录」，K8s 为「Kubeconfig / API 令牌」，数据库/中间件为「账号密码 / API 令牌」；实例绑定优先于凭证模板，未覆盖时显示「继承模板」
+- **凭证模板**：按凭证类型新建模板（与凭证库同样的八类与字段），关联一个或多个 CMDB 模型；实例未单独绑定时自动回落到模板，同一模型同一用途只允许一个模板，保证执行解析唯一
+- **类型强校验**：用途与凭证类型在前后端同时校验（如 SSH 私钥槽位不能绑定密码类型），避免「选了但执行时拿不到凭证」；选择器展示账号、端口、AK、集群等摘要并支持搜索、按兼容类型过滤、就地新建
 - **引用解耦**：Git / Jenkins 等 CICD 凭证支持 `secret://<id>` 引用密钥库条目，执行时才解密，明文不落库
 - **访问审计**：查看明文、绑定/解绑/换绑、被任务/流水线引用使用均记录审计日志
 - **权限两级**：普通用户管理自己的密钥及其关联，管理员可管理全部
@@ -145,7 +148,7 @@ cd frontend && pnpm typecheck
 - **订阅**：`ModelSubscription`（用户或角色订阅模型）是查看实例数据的前置条件；超管豁免
 - **权限**：`ModelPermission`（角色×模型：增/改/删）+ `FieldPermission`（角色×字段：读/写，多角色取并集，无配置默认放开）
 - **关系**：`ModelRelation`（关系类型）+ `ModelRelationBinding`（模型间绑定，含基数约束）+ `InstanceRelation`（实例间关系）
-- **任务中心连接字段约定**：主机模型（vm/physical_machine/cloud_vm）用 `ssh_port`(缺省22)/`ssh_user`/`ssh_auth_type`(password|key)，cloud_vm 另可用 `ssh_addr` 指定登录地址（缺省取 `private_ip` 回退 `public_ip`）；k8s_cluster 用 `api_server`、`tls_skip_verify` 跳过证书校验。凭证字段（`ssh_password`/`ssh_key`/`kubeconfig`/`api_token`）**不在 CMDB 存值**，统一在密钥管理的「资源关联 / 默认密钥」中绑定到实例或模型（实例绑定优先于模型默认），执行时解析解密并记审计；password 类型字段在 API 输出恒为空、不可写入、变更记录跳过
+- **任务中心连接字段约定**：主机模型（vm/physical_machine/cloud_vm）用 `ssh_port`(缺省22)/`ssh_user`/`ssh_auth_type`(password|key)，cloud_vm 另可用 `ssh_addr` 指定登录地址（缺省取 `private_ip` 回退 `public_ip`）；k8s_cluster 用 `api_server`、`tls_skip_verify` 跳过证书校验。凭证字段（`ssh_password`/`ssh_key`/`kubeconfig`/`api_token`）**不在 CMDB 存值**，统一在密钥管理的「资源关联 / 凭证模板」中绑定到实例或模型（实例绑定优先于凭证模板），执行时解析解密并记审计；主机账号凭证内的 `username`/`port` 优先于 CMDB 的 `ssh_user`/`ssh_port`，未填写时才回落；password 类型字段在 API 输出恒为空、不可写入、变更记录跳过
 
 ## 📡 API 概览
 
@@ -166,7 +169,8 @@ cd frontend && pnpm typecheck
 | `/api/cicd/...` | 流水线 / 应用配置 / 发布 / 构建环境 |
 | `/api/secret/secrets/` | 密钥库 CRUD（加密存储，列表/详情不回传明文） |
 | `POST /api/secret/secrets/{id}/reveal/` | 查看密钥明文（记录审计） |
-| `/api/secret/bindings/`（含 `/batch/`） | 密钥-资源关联（实例绑定与模型默认，批量绑定/换绑/解绑） |
+| `/api/secret/bindings/`（含 `/batch/`） | 密钥-资源关联（实例绑定，批量绑定/换绑/解绑） |
+| `/api/secret/templates/`（含 `/reveal/`） | 凭证模板 CRUD，模板关联多个 CMDB 模型，可按模型/用途筛选 |
 | `/api/secret/access-logs/` | 密钥访问审计日志 |
 | `/api/notify/...` | 通知渠道与记录 |
 
