@@ -24,7 +24,12 @@ from apps.cicd.services import (
     resolve_instance,
     resolve_resource_model,
 )
-from apps.secret.services import find_binding, resolve_bound_secret
+from apps.secret.services import (
+    find_binding,
+    find_template,
+    resolve_bound_credential,
+    resolve_bound_secret,
+)
 
 MASK = "******"
 
@@ -41,8 +46,13 @@ def resolve_host_credential(resource, value, *, source=""):
     """解析一台主机的连接信息。
 
     返回 (target, error)：target 为 {value, label, addr, port, user,
-    auth_type, password, key}；实例不存在或凭证缺失时 error 说明原因。
-    ssh_password / ssh_key 经密钥管理资源关联解析（source 写入 use 审计）。
+    auth_type, password, key, passphrase}；实例不存在或凭证缺失时 error
+    说明原因。ssh_password / ssh_key 经密钥管理资源关联解析（source 写入
+    use 审计）。
+
+    账号与端口优先取凭证自身的 username / metadata.port，未填写时才回落到
+    CMDB 的 ssh_user / ssh_port。这样同一台机器可绑定不同账号的凭证，
+    也避免「密码改了但 CMDB 里的用户名还是旧的」这类错配。
     """
     model, value_field, name_field = resolve_resource_model(resource)
     if model is None or value_field is None:
@@ -64,27 +74,48 @@ def resolve_host_credential(resource, value, *, source=""):
     if not addr:
         fields = "/".join(HOST_ADDR_FIELDS.get(resource, ("ip",)))
         return None, f"缺少登录地址（{fields} 均为空），请先在 CMDB 补充"
-    user = row.get("ssh_user")
-    if not user:
-        return None, "缺少字段 ssh_user，请先在 CMDB 补充"
     auth_type = row.get("ssh_auth_type") or (
-        "key" if find_binding(model_id=model.id, instance_id=row["id"],
-                              usage="ssh_key") else "password")
-    target = {
-        "value": str(value), "label": label, "addr": addr,
-        "port": int(row.get("ssh_port") or 22), "user": str(user),
-        "auth_type": auth_type, "password": "", "key": "",
-    }
+        "key" if (find_binding(model_id=model.id, instance_id=row["id"],
+                               usage="ssh_key")
+                  or find_template(model.id, "ssh_key")) else "password")
     usage = "ssh_key" if auth_type == "key" else "password"
     try:
-        credential = resolve_bound_secret(model.id, row["id"], usage,
-                                          source=source)
+        credential = resolve_bound_credential(
+            model.id, row["id"], usage, source=source)
     except ValueError as e:
         return None, f"{usage} {e}"
     if not credential:
         return None, (f"未配置 {usage} 的资源关联密钥，"
                       "请在密钥管理-资源关联中配置")
-    target["key" if auth_type == "key" else "password"] = credential
+    metadata = credential.get("metadata") or {}
+    fields = credential.get("fields") or {}
+    user = str(credential.get("username") or row.get("ssh_user") or "").strip()
+    if not user:
+        return None, "缺少登录账号：请在绑定凭证中填写账号，或先在 CMDB 补充 ssh_user"
+    try:
+        port = int(metadata.get("port") or row.get("ssh_port") or 22)
+    except (TypeError, ValueError):
+        return None, "登录端口格式非法，请检查凭证或 CMDB 的 ssh_port"
+    if not 1 <= port <= 65535:
+        return None, "登录端口须为 1-65535"
+    target = {
+        "value": str(value), "label": label, "addr": addr,
+        "port": port, "user": user,
+        "auth_type": auth_type, "password": "", "key": "", "passphrase": "",
+        "become": str(metadata.get("become") or ""),
+        "become_user": str(metadata.get("become_user") or ""),
+    }
+    if auth_type == "key":
+        key = fields.get("private_key") or credential.get("primary") or ""
+        if not key:
+            return None, "绑定的密钥没有可用的 SSH 私钥内容"
+        target["key"] = key
+        target["passphrase"] = fields.get("passphrase") or ""
+    else:
+        password = fields.get("password") or credential.get("primary") or ""
+        if not password:
+            return None, "绑定的密钥没有可用的登录密码"
+        target["password"] = password
     return target, None
 
 

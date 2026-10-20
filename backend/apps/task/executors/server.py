@@ -43,8 +43,19 @@ def write_inventory(workdir, hosts):
                     content += "\n"
                 f.write(content)
             vars_.append(f"ansible_ssh_private_key_file={key_path}")
+            # 私钥口令：ansible 经 sshpass 读取该变量解锁 key（无口令时不写）
+            if host.get("passphrase"):
+                vars_.append(f"ansible_ssh_pass={host['passphrase']}")
         else:
             vars_.append(f"ansible_ssh_pass={host['password']}")
+        become = host.get("become") or ""
+        if become in ("sudo", "sudo_nopasswd"):
+            vars_.append("ansible_become=true")
+            vars_.append("ansible_become_method=sudo")
+            vars_.append(f"ansible_become_user={host.get('become_user') or 'root'}")
+            # sudo 需要密码时复用登录密码；免密提权不写该变量
+            if become == "sudo" and host.get("password"):
+                vars_.append(f"ansible_become_password={host['password']}")
         lines.append(f"{host['value']} " + " ".join(vars_))
     path = os.path.join(workdir, "inventory.ini")
     with open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
