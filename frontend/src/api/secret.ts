@@ -8,9 +8,12 @@ type R<T = any> = { code: number; message: string; data: T };
 /** 密钥类型 */
 export type SecretType =
   | "password"
+  | "account_password"
   | "ssh_key"
   | "api_token"
+  | "access_key"
   | "kubeconfig"
+  | "tls_cert"
   | "custom";
 
 /** 访问日志动作 */
@@ -24,22 +27,32 @@ export type SecretAction =
   | "unbind"
   | "rebind";
 
+export type SecretTagType =
+  | "default"
+  | "info"
+  | "success"
+  | "warning"
+  | "error";
+
 export const SECRET_TYPE_LABELS: Record<SecretType, string> = {
-  password: "密码",
-  ssh_key: "SSH私钥",
-  api_token: "API令牌",
+  password: "通用密码",
+  account_password: "主机账号",
+  ssh_key: "SSH 私钥",
+  api_token: "API 令牌",
+  access_key: "云访问密钥",
   kubeconfig: "Kubeconfig",
+  tls_cert: "TLS 证书",
   custom: "自定义"
 };
 
-export const SECRET_TYPE_TAG_TYPE: Record<
-  SecretType,
-  "default" | "info" | "success" | "warning" | "error"
-> = {
+export const SECRET_TYPE_TAG_TYPE: Record<SecretType, SecretTagType> = {
   password: "info",
+  account_password: "info",
   ssh_key: "warning",
   api_token: "success",
+  access_key: "success",
   kubeconfig: "error",
+  tls_cert: "success",
   custom: "default"
 };
 
@@ -88,9 +101,17 @@ export const USAGE_TAG_TYPE: Record<
   kubeconfig: "error"
 };
 
-/** 用途 → 建议的密钥类型（同名映射，用于密钥下拉的建议过滤） */
+/** 用途 → 可绑定密钥类型（与后端 USAGE_SECRET_TYPES 保持一致） */
+export const USAGE_ACCEPTED_TYPES: Record<SecretUsage, SecretType[]> = {
+  password: ["account_password", "password"],
+  ssh_key: ["ssh_key"],
+  api_token: ["api_token"],
+  kubeconfig: ["kubeconfig"]
+};
+
+/** @deprecated 使用 USAGE_ACCEPTED_TYPES；保留给旧调用方取首选类型 */
 export const USAGE_TYPE_SUGGEST: Record<SecretUsage, SecretType> = {
-  password: "password",
+  password: "account_password",
   ssh_key: "ssh_key",
   api_token: "api_token",
   kubeconfig: "kubeconfig"
@@ -104,14 +125,28 @@ export const ALL_USAGES: SecretUsage[] = [
   "kubeconfig"
 ];
 
+/** 非敏感元数据：账号、端口、AccessKey ID 等，列表可直接展示 */
+export interface SecretMetadata {
+  port?: number;
+  access_key_id?: string;
+  cluster?: string;
+  become?: string;
+  become_user?: string;
+  format?: string;
+  [key: string]: string | number | undefined;
+}
+
 export interface Secret {
   id: number;
   name: string;
   secret_type: SecretType;
   secret_type_label: string;
+  username: string;
+  metadata: SecretMetadata;
   description: string;
-  created_by: number;
-  created_by_name: string;
+  has_value: boolean;
+  created_by: number | null;
+  created_by_name: string | null;
   created_at: string;
   updated_at: string;
   /** 关联该密钥的绑定记录数 */
@@ -122,6 +157,19 @@ export interface Secret {
 export interface SecretOption {
   id: number;
   name: string;
+  secret_type: SecretType;
+  secret_type_label: string;
+  username: string;
+  metadata: SecretMetadata;
+  description: string;
+  has_value: boolean;
+  updated_at: string;
+}
+
+/** 密钥明文的结构化字段（reveal 返回） */
+export interface SecretReveal {
+  value: string;
+  fields: Record<string, string>;
   secret_type: SecretType;
 }
 
@@ -150,20 +198,31 @@ export interface SecretQuery {
 export interface CreateSecretPayload {
   name: string;
   secret_type: SecretType;
-  value: string;
+  /** 兼容入口：单字段密钥可直接传主值 */
+  value?: string;
+  /** 结构化加密字段，按密钥类型提交 */
+  fields?: Record<string, string>;
+  username?: string;
+  metadata?: SecretMetadata;
   description?: string;
 }
 
 export interface UpdateSecretPayload {
   name?: string;
+  /** 类型创建后不可修改，仅用于类型兼容的旧接口 */
   secret_type?: SecretType;
   description?: string;
+  username?: string;
+  metadata?: SecretMetadata;
   /** 不传则不修改 */
   value?: string;
+  /** 轮换密钥内容时提交；不传则保留原密文 */
+  fields?: Record<string, string>;
 }
 
 export interface AccessLogQuery {
-  secret?: number;
+  /** 凭证名称模糊搜索 */
+  search?: string;
   action?: SecretAction;
   page?: number;
   page_size?: number;
@@ -177,6 +236,11 @@ export interface SecretResource {
   model: number;
   model_code: string;
   model_name: string;
+  /** 模型图标（iconify），空则用默认图标 */
+  model_icon: string;
+  /** 模型分组，null 表示未分组 */
+  group_id: number | null;
+  group_name: string;
   /** 模型下 CMDB 实例数 */
   instance_count: number;
   /** 该模型的凭证配置数 */
@@ -198,6 +262,8 @@ export interface SecretBinding {
   secret: number;
   secret_name: string;
   secret_type: SecretType;
+  secret_username: string;
+  secret_metadata: SecretMetadata;
   model: number;
   model_code: string;
   model_name: string;
@@ -220,6 +286,8 @@ export interface BindingQuery {
   usage?: SecretUsage;
   /** instance=实例级绑定（默认），default=模型级默认绑定 */
   scope?: "instance" | "default";
+  /** 管理员传 1 查看全部用户的绑定 */
+  all?: number;
   page?: number;
   page_size?: number;
 }
@@ -246,6 +314,66 @@ export interface BatchCreateBindingsResult {
   skipped: Array<{ instance_id: number; reason: string }>;
 }
 
+// ---------------- 凭证模板 ----------------
+
+export interface CredentialTemplateModelRef {
+  id: number;
+  code: string;
+  name: string;
+  icon: string;
+}
+
+/** 模型级凭证模板：自带凭证内容，关联一到多个 CMDB 模型 */
+export interface CredentialTemplate {
+  id: number;
+  name: string;
+  secret_type: SecretType;
+  secret_type_label: string;
+  usage: SecretUsage;
+  usage_label: string;
+  username: string;
+  metadata: SecretMetadata;
+  description: string;
+  has_value: boolean;
+  models: CredentialTemplateModelRef[];
+  model_count: number;
+  created_by: number | null;
+  created_by_name: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TemplateQuery {
+  model_id?: number;
+  usage?: SecretUsage;
+  secret_type?: SecretType;
+  search?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export interface CreateTemplatePayload {
+  name: string;
+  secret_type: SecretType;
+  usage: SecretUsage;
+  fields?: Record<string, string>;
+  username?: string;
+  metadata?: SecretMetadata;
+  description?: string;
+  model_ids: number[];
+}
+
+export interface UpdateTemplatePayload {
+  name?: string;
+  usage?: SecretUsage;
+  secret_type?: SecretType;
+  fields?: Record<string, string>;
+  username?: string;
+  metadata?: SecretMetadata;
+  description?: string;
+  model_ids?: number[];
+}
+
 // ---------------- API ----------------
 
 const base = "/api/secret";
@@ -269,7 +397,7 @@ export const deleteSecret = (id: number) =>
 
 /** 查看明文（后端记录审计日志） */
 export const revealSecret = (id: number) =>
-  http.post<R<{ value: string }>, any>(`${base}/secrets/${id}/reveal/`);
+  http.post<R<SecretReveal>, any>(`${base}/secrets/${id}/reveal/`);
 
 export const getSecretAccessLogs = (params?: AccessLogQuery) =>
   http.get<R<{ total: number; list: SecretAccessLog[] }>, any>(
@@ -332,3 +460,29 @@ export const updateBinding = (id: number, data: { secret_id: number }) =>
 /** 解绑 */
 export const deleteBinding = (id: number) =>
   http.request<R>("delete", `${base}/bindings/${id}/`);
+
+// ---------------- 凭证模板 ----------------
+
+export const getCredentialTemplates = (params?: TemplateQuery) =>
+  http.get<R<{ total: number; list: CredentialTemplate[] }>, any>(
+    `${base}/templates/`,
+    { params }
+  );
+
+export const createCredentialTemplate = (data: CreateTemplatePayload) =>
+  http.post<R<CredentialTemplate>, any>(`${base}/templates/`, { data });
+
+export const updateCredentialTemplate = (
+  id: number,
+  data: UpdateTemplatePayload
+) =>
+  http.request<R<CredentialTemplate>>("patch", `${base}/templates/${id}/`, {
+    data
+  });
+
+export const deleteCredentialTemplate = (id: number) =>
+  http.request<R>("delete", `${base}/templates/${id}/`);
+
+/** 查看模板明文（后端记录审计日志） */
+export const revealCredentialTemplate = (id: number) =>
+  http.post<R<SecretReveal>, any>(`${base}/templates/${id}/reveal/`);

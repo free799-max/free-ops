@@ -98,7 +98,7 @@ async function onboard(m: AssetModel) {
   actingId.value = m.id;
   try {
     await createResource(m.id);
-    message(`已接入「${m.name}」，可到密钥列表配置凭证`, { type: "success" });
+    message(`已接入「${m.name}」，可到凭证列表配置凭证`, { type: "success" });
     loadResources();
   } catch (e: any) {
     message(e?.message || "接入失败", { type: "error" });
@@ -161,8 +161,9 @@ onMounted(() => {
       :show-icon="true"
       class="preset-tip"
     >
-      正在为密钥「{{ props.presetSecretName || `#${props.presetSecretId}`
-      }}」接入模型：在此接入模型后，到「密钥列表」对应模型页签配置凭证。
+      正在为凭证「{{
+        props.presetSecretName || `#${props.presetSecretId}`
+      }}」接入模型：在此接入模型后，到「凭证列表」对应模型页签配置凭证。
     </n-alert>
 
     <!-- 筛选工具条 -->
@@ -260,7 +261,7 @@ onMounted(() => {
                     </n-icon>
                   </n-button>
                 </template>
-                接入密钥管理
+                接入凭证管理
               </n-tooltip>
               <template v-else>
                 <n-tooltip>
@@ -293,7 +294,7 @@ onMounted(() => {
                       </n-icon>
                     </n-button>
                   </template>
-                  移出密钥管理
+                  移出凭证管理
                 </n-tooltip>
               </template>
             </div>

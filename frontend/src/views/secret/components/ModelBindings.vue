@@ -1,29 +1,35 @@
 <script setup lang="ts">
-import { h, onMounted, reactive, ref } from "vue";
-import {
-  NButton,
-  NPopconfirm,
-  NTag,
-  type DataTableColumns
-} from "naive-ui";
+import { computed, h, onMounted, reactive, ref } from "vue";
+import { NButton, NTag, type DataTableColumns } from "naive-ui";
 import dayjs from "dayjs";
 import { message } from "@/utils/message";
-import { getInstances, type InstanceRow } from "@/api/cmdb";
+import { useConfirm } from "@/utils/confirm";
+import { IconifyIconOnline } from "@/components/ReIcon";
 import {
-  ALL_USAGES,
+  getInstances,
+  getModels,
+  type AssetModel,
+  type InstanceRow
+} from "@/api/cmdb";
+import {
   createBinding,
   deleteBinding,
   getBindings,
-  getSecretOptions,
-  SECRET_TYPE_LABELS,
+  getCredentialTemplates,
+  SECRET_TYPE_TAG_TYPE,
   updateBinding,
-  USAGE_LABELS,
-  USAGE_TAG_TYPE,
-  USAGE_TYPE_SUGGEST,
+  type CredentialTemplate,
   type SecretBinding,
-  type SecretOption,
+  type SecretType,
   type SecretUsage
 } from "@/api/secret";
+import {
+  buildCredentialSlots,
+  detectResourceKind,
+  type CredentialSlot
+} from "../credentialMeta";
+import SecretEditorModal from "./SecretEditorModal.vue";
+import SecretPickerModal from "./SecretPickerModal.vue";
 
 defineOptions({ name: "SecretModelBindings" });
 
@@ -35,31 +41,39 @@ const props = defineProps<{
 }>();
 
 function formatTime(t: string | null) {
-  return t ? dayjs(t).format("YYYY-MM-DD HH:mm:ss") : "-";
+  return t ? dayjs(t).format("YYYY-MM-DD HH:mm") : "-";
 }
 
-// ---------------- 密钥选项 ----------------
+const confirm = useConfirm();
 
-const secretOptions = ref<SecretOption[]>([]);
+// ---------------- 模型信息与凭证槽位 ----------------
 
-async function loadSecretOptions() {
+const models = ref<AssetModel[]>([]);
+
+const modelInfo = computed(
+  () => models.value.find(m => m.id === props.modelId) || null
+);
+
+const resourceKind = computed(() =>
+  detectResourceKind(
+    props.modelCode,
+    (modelInfo.value?.fields || []).map(f => f.code)
+  )
+);
+
+const slots = computed(() => buildCredentialSlots(resourceKind.value));
+
+function slotLabel(usage: SecretUsage) {
+  return slots.value.find(s => s.usage === usage)?.label || usage;
+}
+
+async function loadModels() {
   try {
-    const r = await getSecretOptions();
-    secretOptions.value = r.data || [];
+    const r = await getModels();
+    models.value = r.data || [];
   } catch {
-    secretOptions.value = [];
+    models.value = [];
   }
-}
-
-/** 按用途建议的密钥类型过滤；无匹配时回退全部 */
-function secretOptionsFor(usage: SecretUsage) {
-  const suggest = USAGE_TYPE_SUGGEST[usage];
-  const matched = secretOptions.value.filter(o => o.secret_type === suggest);
-  const list = matched.length ? matched : secretOptions.value;
-  return list.map(o => ({
-    label: `${o.name}（${SECRET_TYPE_LABELS[o.secret_type] || o.secret_type}）`,
-    value: o.id
-  }));
 }
 
 // ---------------- 实例列表与绑定 ----------------
@@ -69,6 +83,33 @@ const loading = ref(false);
 const search = ref("");
 /** 实例 id → 该实例的凭证绑定 */
 const bindingsMap = ref<Record<number, SecretBinding[]>>({});
+/** 模型关联的凭证模板：usage → 适配后的绑定结构 */
+const defaults = ref<Partial<Record<SecretUsage, SecretBinding>>>({});
+
+/** 模板适配成绑定结构，复用表格/槽位的展示逻辑 */
+function templateAsBinding(t: CredentialTemplate): SecretBinding {
+  return {
+    id: -t.id,
+    scope: "default",
+    secret: -t.id,
+    secret_name: t.name,
+    secret_type: t.secret_type,
+    secret_username: t.username,
+    secret_metadata: t.metadata,
+    model: props.modelId,
+    model_code: props.modelCode,
+    model_name: props.modelName,
+    instance: null,
+    instance_display: null,
+    usage: t.usage,
+    usage_label: t.usage_label,
+    remark: "",
+    created_by: t.created_by,
+    created_by_name: t.created_by_name || "",
+    created_at: t.created_at,
+    updated_at: t.updated_at
+  };
+}
 
 const pagination = reactive({
   page: 1,
@@ -115,6 +156,7 @@ async function loadBindings() {
     const r = await getBindings({
       model_id: props.modelId,
       scope: "instance",
+      all: 1,
       page_size: 500
     });
     const map: Record<number, SecretBinding[]> = {};
@@ -128,21 +170,88 @@ async function loadBindings() {
   }
 }
 
+async function loadDefaults() {
+  try {
+    const r = await getCredentialTemplates({
+      model_id: props.modelId,
+      page_size: 200
+    });
+    const map: Partial<Record<SecretUsage, SecretBinding>> = {};
+    (r.data?.list || []).forEach(t => {
+      map[t.usage] = templateAsBinding(t);
+    });
+    defaults.value = map;
+  } catch {
+    defaults.value = {};
+  }
+}
+
+/** 主机登录方式：CMDB 未显式配置时，按是否已绑定密钥推断 */
+function hostAuthType(row: InstanceRow): "password" | "key" {
+  if (row.ssh_auth_type === "key" || row.ssh_auth_type === "password") {
+    return row.ssh_auth_type;
+  }
+  const instanceKey = (bindingsMap.value[row.id] || []).some(
+    b => b.usage === "ssh_key"
+  );
+  return instanceKey || defaults.value.ssh_key ? "key" : "password";
+}
+
+function authTypeText(row: InstanceRow) {
+  return hostAuthType(row) === "key" ? "SSH 私钥" : "账号密码";
+}
+
+/**
+ * 实例的已配置凭证：实例绑定在前，未覆盖的槽位展示凭证模板（灰色「继承」）。
+ * 表格里把两种来源都展示出来，避免用户以为「未配置」。
+ */
+function rowBindings(row: InstanceRow) {
+  const own = bindingsMap.value[row.id] || [];
+  const inherited = slots.value
+    .filter(
+      slot =>
+        !own.some(b => b.usage === slot.usage) && defaults.value[slot.usage]
+    )
+    .map(slot => ({ ...defaults.value[slot.usage]!, inherited: true }));
+  return [...own.map(b => ({ ...b, inherited: false })), ...inherited] as Array<
+    SecretBinding & { inherited: boolean }
+  >;
+}
+
 const columns: DataTableColumns<InstanceRow> = [
   {
     title: "实例",
     key: "display_name",
-    minWidth: 160,
+    minWidth: 170,
     ellipsis: { tooltip: true },
     render: row => row.display_name || `#${row.id}`
   },
   {
+    title: "登录方式",
+    key: "auth_type",
+    width: 96,
+    render: row =>
+      resourceKind.value === "host"
+        ? h(
+            NTag,
+            {
+              size: "small",
+              type: hostAuthType(row) === "key" ? "warning" : "info",
+              bordered: false
+            },
+            { default: () => authTypeText(row) }
+          )
+        : h("span", { class: "muted" }, "—")
+  },
+  {
     title: "已配置凭证",
     key: "bindings",
-    minWidth: 240,
+    minWidth: 280,
     render: row => {
-      const list = bindingsMap.value[row.id] || [];
-      if (!list.length) return h("span", { class: "no-binding" }, "未配置");
+      const list = rowBindings(row);
+      if (!list.length) {
+        return h("span", { class: "no-binding" }, "未配置");
+      }
       return h(
         "div",
         { class: "binding-tags" },
@@ -151,11 +260,16 @@ const columns: DataTableColumns<InstanceRow> = [
             NTag,
             {
               size: "small",
-              type: USAGE_TAG_TYPE[b.usage] || "default",
+              type: b.inherited
+                ? "default"
+                : SECRET_TYPE_TAG_TYPE[b.secret_type] || "default",
               bordered: false
             },
             {
-              default: () => `${b.usage_label || b.usage}：${b.secret_name}`
+              default: () =>
+                `${b.inherited ? "继承 " : ""}${slotLabel(b.usage)}：${
+                  b.secret_name
+                }`
             }
           )
         )
@@ -165,19 +279,24 @@ const columns: DataTableColumns<InstanceRow> = [
   {
     title: "更新时间",
     key: "updated_at",
-    width: 160,
+    width: 150,
     render: row => formatTime(row.updated_at)
   },
   {
     title: "操作",
     key: "actions",
-    width: 110,
+    width: 116,
     align: "center",
     fixed: "right",
     render: row =>
       h(
         NButton,
-        { size: "small", type: "primary", onClick: () => openConfig(row) },
+        {
+          size: "tiny",
+          type: "primary",
+          class: "config-btn",
+          onClick: () => openConfig(row)
+        },
         { default: () => "配置凭证" }
       )
   }
@@ -189,12 +308,19 @@ const configModal = ref(false);
 const configTarget = ref<InstanceRow | null>(null);
 const configBindings = ref<SecretBinding[]>([]);
 const configLoading = ref(false);
-const savingUsage = ref<SecretUsage | null>(null);
-/** 每个用途当前选中的密钥 id */
-const picked = reactive<Record<string, number | null>>({});
+const bindingUsage = ref<SecretUsage | null>(null);
+const unbindingUsage = ref<SecretUsage | null>(null);
 
-function bindingOf(usage: SecretUsage) {
+function instanceBindingOf(usage: SecretUsage) {
   return configBindings.value.find(b => b.usage === usage) || null;
+}
+
+function defaultBindingOf(usage: SecretUsage) {
+  return defaults.value[usage] || null;
+}
+
+function effectiveBindingOf(usage: SecretUsage) {
+  return instanceBindingOf(usage) || defaultBindingOf(usage);
 }
 
 async function loadConfigBindings() {
@@ -205,9 +331,11 @@ async function loadConfigBindings() {
       model_id: props.modelId,
       instance_id: configTarget.value.id,
       scope: "instance",
+      all: 1,
       page_size: 50
     });
     configBindings.value = r.data?.list || [];
+    await loadDefaults();
   } catch {
     configBindings.value = [];
   } finally {
@@ -215,23 +343,83 @@ async function loadConfigBindings() {
   }
 }
 
-function openConfig(row: InstanceRow) {
+async function openConfig(row: InstanceRow) {
   configTarget.value = row;
-  ALL_USAGES.forEach(u => (picked[u] = null));
+  configBindings.value = [];
+  bindingUsage.value = null;
+  unbindingUsage.value = null;
+  picker.show = false;
+  editor.show = false;
   configModal.value = true;
-  loadConfigBindings();
+  await loadConfigBindings();
 }
 
-/** 绑定（无现有绑定）或换绑（已有绑定） */
-async function submitUsage(usage: SecretUsage) {
-  const secretId = picked[usage];
-  if (!secretId) {
-    message("请选择密钥", { type: "warning" });
-    return;
+function closeConfig() {
+  configModal.value = false;
+  picker.show = false;
+  editor.show = false;
+}
+
+const configuredCount = computed(
+  () => slots.value.filter(slot => !!effectiveBindingOf(slot.usage)).length
+);
+
+function isSlotActive(slot: CredentialSlot) {
+  if (slot.authGroup === "host" && configTarget.value) {
+    const auth = hostAuthType(configTarget.value);
+    return slot.usage === (auth === "key" ? "ssh_key" : "password");
   }
-  const existing = bindingOf(usage);
-  savingUsage.value = usage;
+  if (slot.authGroup === "k8s") {
+    const hasKubeconfig = !!effectiveBindingOf("kubeconfig");
+    if (slot.usage === "kubeconfig") return hasKubeconfig;
+    return !hasKubeconfig && !!effectiveBindingOf("api_token");
+  }
+  return false;
+}
+
+/** 槽位存在绑定但当前不会生效时的解释文案 */
+function inactiveReason(slot: CredentialSlot) {
+  if (!effectiveBindingOf(slot.usage)) return "";
+  if (!configTarget.value) return "";
+  if (slot.authGroup === "host") {
+    if (isSlotActive(slot)) return "";
+    return `CMDB 登录方式为「${authTypeText(
+      configTarget.value
+    )}」，此凭证不会生效。如需切换，请先修改实例的 ssh_auth_type。`;
+  }
+  if (slot.authGroup === "k8s" && slot.usage === "api_token") {
+    if (effectiveBindingOf("kubeconfig")) {
+      return "已配置 Kubeconfig，令牌会作为备选保留，不会优先使用。";
+    }
+  }
+  return "";
+}
+
+function slotBadge(slot: CredentialSlot) {
+  if (!configTarget.value) return null;
+  // 没配凭证就谈不上生效
+  if (!effectiveBindingOf(slot.usage)) return null;
+  if (slot.authGroup === "host") {
+    return isSlotActive(slot)
+      ? { label: "生效中", type: "success" as const }
+      : null;
+  }
+  if (slot.authGroup === "k8s") {
+    return isSlotActive(slot)
+      ? {
+          label: slot.usage === "kubeconfig" ? "优先使用" : "生效中",
+          type: "success" as const
+        }
+      : null;
+  }
+  return null;
+}
+
+async function bindSecret(usage: SecretUsage, secretId: number) {
+  if (!configTarget.value) return false;
+  bindingUsage.value = usage;
   try {
+    const existing = instanceBindingOf(usage);
     if (existing) {
       await updateBinding(existing.id, { secret_id: secretId });
       message("已换绑", { type: "success" });
@@ -240,40 +428,115 @@ async function submitUsage(usage: SecretUsage) {
         secret_id: secretId,
         model_id: props.modelId,
         usage,
-        instance_id: configTarget.value!.id
+        instance_id: configTarget.value.id
       });
       message("已绑定", { type: "success" });
     }
-    picked[usage] = null;
-    loadConfigBindings();
-    loadBindings();
+    await loadConfigBindings();
+    await loadBindings();
+    return true;
   } catch (e: any) {
     message(e?.message || "保存失败", { type: "error" });
+    return false;
   } finally {
-    savingUsage.value = null;
+    bindingUsage.value = null;
   }
 }
 
-async function unbind(usage: SecretUsage) {
-  const existing = bindingOf(usage);
+function askUnbind(slot: CredentialSlot) {
+  const restore = !!defaultBindingOf(slot.usage);
+  confirm({
+    title: restore ? "恢复模板" : "解绑凭证",
+    content: restore
+      ? "解除实例绑定后将改用凭证模板，确认继续？"
+      : "确认解绑该凭证？",
+    positiveText: restore ? "恢复" : "解绑",
+    danger: !restore,
+    onConfirm: () => unbindUsage(slot.usage)
+  });
+}
+
+async function unbindUsage(usage: SecretUsage) {
+  const existing = instanceBindingOf(usage);
   if (!existing) return;
-  savingUsage.value = usage;
+  unbindingUsage.value = usage;
   try {
     await deleteBinding(existing.id);
-    message("已解绑", { type: "success" });
-    loadConfigBindings();
-    loadBindings();
+    message(defaultBindingOf(usage) ? "已恢复为凭证模板" : "已解绑", {
+      type: "success"
+    });
+    await loadConfigBindings();
+    await loadBindings();
   } catch (e: any) {
     message(e?.message || "解绑失败", { type: "error" });
   } finally {
-    savingUsage.value = null;
+    unbindingUsage.value = null;
   }
 }
 
-onMounted(() => {
+// ---------------- 选择器 / 新建弹窗 ----------------
+
+const picker = reactive({
+  show: false,
+  usage: null as SecretUsage | null,
+  slot: null as CredentialSlot | null
+});
+
+const editor = reactive({
+  show: false,
+  presetType: null as SecretType | null,
+  presetUsage: null as SecretUsage | null,
+  presetName: ""
+});
+
+function openPicker(slot: CredentialSlot) {
+  if (!configTarget.value) return;
+  picker.slot = slot;
+  picker.usage = slot.usage;
+  picker.show = true;
+}
+
+function onPickSecret(secret: { id: number }) {
+  if (!picker.usage) return;
+  const usage = picker.usage;
+  bindSecret(usage, secret.id).then(ok => {
+    if (ok) picker.show = false;
+  });
+}
+
+function openEditorForSlot(slot: CredentialSlot) {
+  editor.presetType = slot.primaryType;
+  editor.presetUsage = slot.usage;
+  editor.presetName = configTarget.value
+    ? `${configTarget.value.display_name} ${slot.label}`
+    : "";
+  picker.show = false;
+  editor.show = true;
+}
+
+function onPickerCreate(type: SecretType) {
+  if (!picker.slot) return;
+  openEditorForSlot({ ...picker.slot, primaryType: type });
+}
+
+async function onSecretSaved(secret: { id: number }) {
+  const usage = editor.presetUsage;
+  editor.show = false;
+  if (usage) {
+    await bindSecret(usage, secret.id);
+  }
+}
+
+function pickOrCreate(slot: CredentialSlot) {
+  if (effectiveBindingOf(slot.usage)) openPicker(slot);
+  else openEditorForSlot(slot);
+}
+
+onMounted(async () => {
+  await loadModels();
   load();
   loadBindings();
-  loadSecretOptions();
+  loadDefaults();
 });
 </script>
 
@@ -301,7 +564,7 @@ onMounted(() => {
       :loading="loading"
       :pagination="pagination"
       :bordered="false"
-      :scroll-x="800"
+      :scroll-x="860"
       striped
       flex-height
     />
@@ -310,54 +573,163 @@ onMounted(() => {
     <n-modal
       v-model:show="configModal"
       preset="card"
+      :bordered="false"
       :title="`配置凭证：${configTarget?.display_name || ''}`"
-      style="width: 640px"
+      class="config-modal"
+      :style="{ width: 'min(600px, calc(100vw - 32px))' }"
+      @update:show="value => !value && closeConfig()"
     >
       <n-spin :show="configLoading">
-        <div class="usage-list">
-          <div v-for="u in ALL_USAGES" :key="u" class="usage-row">
-            <n-tag
-              size="small"
-              :type="USAGE_TAG_TYPE[u]"
-              :bordered="false"
-              class="usage-tag"
-            >
-              {{ USAGE_LABELS[u] }}
-            </n-tag>
-            <span class="usage-current" :class="{ empty: !bindingOf(u) }">
-              {{ bindingOf(u)?.secret_name || "未配置" }}
-            </span>
-            <n-select
-              v-model:value="picked[u]"
-              filterable
-              clearable
-              size="small"
-              class="usage-select"
-              :options="secretOptionsFor(u)"
-              placeholder="选择密钥（已按建议类型过滤）"
-            />
-            <n-button
-              size="small"
-              type="primary"
-              :disabled="!picked[u]"
-              :loading="savingUsage === u"
-              @click="submitUsage(u)"
-            >
-              {{ bindingOf(u) ? "换绑" : "绑定" }}
-            </n-button>
-            <n-popconfirm v-if="bindingOf(u)" @positive-click="unbind(u)">
-              <template #trigger>
-                <n-button size="small" quaternary type="error">解绑</n-button>
-              </template>
-              确认解绑该用途的密钥？
-            </n-popconfirm>
+        <div v-if="configTarget" class="config-body">
+          <div class="config-summary">
+            <span>{{ props.modelName }}</span>
+            <span class="summary-dot">·</span>
+            <span>已配置 {{ configuredCount }}/{{ slots.length }}</span>
+          </div>
+
+          <div class="slot-list">
+            <div v-for="slot in slots" :key="slot.usage" class="slot-row">
+              <span
+                class="slot-icon"
+                :style="{ color: slot.color, background: `${slot.color}14` }"
+              >
+                <IconifyIconOnline :icon="slot.icon" width="18" />
+              </span>
+
+              <div class="slot-main">
+                <div class="slot-line">
+                  <span class="slot-label">{{ slot.label }}</span>
+                  <n-tag
+                    v-if="slotBadge(slot)"
+                    size="tiny"
+                    :bordered="false"
+                    :type="slotBadge(slot)!.type"
+                  >
+                    {{ slotBadge(slot)!.label }}
+                  </n-tag>
+                  <n-tooltip v-if="inactiveReason(slot)" trigger="hover">
+                    <template #trigger>
+                      <span class="slot-inactive">当前不生效</span>
+                    </template>
+                    {{ inactiveReason(slot) }}
+                  </n-tooltip>
+                </div>
+
+                <div class="slot-sub">
+                  <template v-if="effectiveBindingOf(slot.usage)">
+                    <span class="slot-secret">
+                      {{ effectiveBindingOf(slot.usage)!.secret_name }}
+                    </span>
+                    <span
+                      v-if="effectiveBindingOf(slot.usage)!.secret_username"
+                      class="slot-meta"
+                    >
+                      账号
+                      {{ effectiveBindingOf(slot.usage)!.secret_username }}
+                    </span>
+                    <span class="slot-meta">
+                      {{
+                        instanceBindingOf(slot.usage)
+                          ? "实例绑定"
+                          : "来自凭证模板"
+                      }}
+                    </span>
+                  </template>
+                  <span v-else class="slot-none">未配置</span>
+                </div>
+              </div>
+
+              <div class="slot-actions">
+                <n-tooltip trigger="hover" :delay="300">
+                  <template #trigger>
+                    <n-button
+                      size="small"
+                      type="primary"
+                      circle
+                      secondary
+                      :loading="bindingUsage === slot.usage"
+                      @click="pickOrCreate(slot)"
+                    >
+                      <template #icon>
+                        <IconifyIconOnline
+                          :icon="
+                            effectiveBindingOf(slot.usage)
+                              ? 'ri:swap-line'
+                              : 'ri:add-line'
+                          "
+                          width="16"
+                        />
+                      </template>
+                    </n-button>
+                  </template>
+                  {{ effectiveBindingOf(slot.usage) ? "更换凭证" : "创建凭证" }}
+                </n-tooltip>
+
+                <n-tooltip
+                  v-if="instanceBindingOf(slot.usage)"
+                  trigger="hover"
+                  :delay="300"
+                >
+                  <template #trigger>
+                    <n-button
+                      size="small"
+                      type="error"
+                      circle
+                      secondary
+                      :loading="unbindingUsage === slot.usage"
+                      @click="askUnbind(slot)"
+                    >
+                      <template #icon>
+                        <IconifyIconOnline
+                          :icon="
+                            defaultBindingOf(slot.usage)
+                              ? 'ri:arrow-go-back-line'
+                              : 'ri:link-unlink'
+                          "
+                          width="16"
+                        />
+                      </template>
+                    </n-button>
+                  </template>
+                  {{ defaultBindingOf(slot.usage) ? "恢复模板" : "解绑" }}
+                </n-tooltip>
+              </div>
+            </div>
           </div>
         </div>
       </n-spin>
-      <n-alert type="info" :show-icon="true" class="usage-tip">
-        实例未配置的用途将回落到「默认密钥」中的模型级默认绑定。
-      </n-alert>
+
+      <template #footer>
+        <div class="dialog-footer">
+          <n-button size="small" type="primary" @click="closeConfig">
+            完成
+          </n-button>
+        </div>
+      </template>
     </n-modal>
+
+    <!-- 凭证选择器 -->
+    <SecretPickerModal
+      v-model:show="picker.show"
+      :usage="picker.slot?.usage || 'password'"
+      :accepted-types="picker.slot?.acceptedTypes || []"
+      :selected-id="
+        picker.usage ? (instanceBindingOf(picker.usage)?.secret ?? null) : null
+      "
+      :target-label="configTarget?.display_name || ''"
+      :slot-label="picker.slot?.label || ''"
+      @select="onPickSecret"
+      @create="onPickerCreate"
+    />
+
+    <!-- 新建凭证 -->
+    <SecretEditorModal
+      v-model:show="editor.show"
+      :preset-type="editor.presetType"
+      :preset-usage="editor.presetUsage"
+      :preset-name="editor.presetName"
+      @saved="onSecretSaved"
+    />
   </div>
 </template>
 
@@ -383,13 +755,21 @@ onMounted(() => {
   width: 200px;
 }
 
-/* 表格占满页签剩余高度 */
 .instances-table {
   flex: 1;
   min-height: 0;
+  font-size: 12px;
+}
+
+.instances-table :deep(.config-btn) {
+  font-size: 12px;
 }
 
 .no-binding {
+  color: #a8abb2;
+}
+
+.muted {
   color: #a8abb2;
 }
 
@@ -399,43 +779,134 @@ onMounted(() => {
   gap: 4px;
 }
 
-.usage-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+/* ---------------- 配置弹窗 ---------------- */
+
+.config-modal :deep(.n-card-header) {
+  padding: 16px 20px 2px;
 }
 
-.usage-row {
+.config-modal :deep(.n-card-header__main) {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+  color: #1f2937;
+}
+
+.config-modal :deep(.n-card__content) {
+  max-height: 66vh;
+  padding: 4px 20px 14px;
+  overflow-y: auto;
+}
+
+.config-modal :deep(.n-card__footer) {
+  padding: 0 20px 16px;
+}
+
+.config-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.config-summary {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 0 2px 10px;
+  font-size: 12px;
+  color: #909399;
+}
+
+.summary-dot {
+  color: #c0c4cc;
+}
+
+.slot-list {
+  overflow: hidden;
+  border: 1px solid #f0f1f5;
+  border-radius: 8px;
+}
+
+.slot-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 12px 14px;
+}
+
+.slot-row + .slot-row {
+  border-top: 1px solid #f4f5f9;
+}
+
+.slot-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+}
+
+.slot-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.slot-line {
   display: flex;
   gap: 8px;
   align-items: center;
 }
 
-.usage-tag {
-  flex-shrink: 0;
-  width: 76px;
-  justify-content: center;
+.slot-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: #111827;
 }
 
-.usage-current {
-  flex-shrink: 0;
-  width: 140px;
-  overflow: hidden;
+.slot-inactive {
   font-size: 12px;
+  color: #b45309;
+  cursor: help;
+}
+
+.slot-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: center;
+  margin-top: 3px;
+  font-size: 12px;
+  color: #909399;
+}
+
+.slot-secret {
+  overflow: hidden;
   text-overflow: ellipsis;
+  color: #303133;
   white-space: nowrap;
 }
 
-.usage-current.empty {
-  color: #a8abb2;
+.slot-meta {
+  flex-shrink: 0;
 }
 
-.usage-select {
-  flex: 1;
-  min-width: 0;
+.slot-none {
+  color: #c0c4cc;
 }
 
-.usage-tip {
-  margin-top: 12px;
+.slot-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+  align-items: center;
+}
+
+.dialog-footer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
 }
 </style>

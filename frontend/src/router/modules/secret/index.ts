@@ -7,7 +7,7 @@ export default {
   redirect: "/secret/bindings",
   meta: {
     icon: "ri:key-2-line",
-    title: "密钥管理",
+    title: "凭证管理",
     rank: 16,
     // 仍归属「系统」应用模块，但作为独立根路由与「系统管理」在侧边栏平级
     module: "system",
@@ -24,13 +24,13 @@ export default {
       path: "/secret/list",
       name: "SecretList",
       component: () => import("@/views/secret/list/index.vue"),
-      meta: { title: "密钥列表", roles: ["admin"] }
+      meta: { title: "凭证列表", roles: ["admin"] }
     },
     {
-      path: "/secret/defaults",
-      name: "SecretDefaults",
-      component: () => import("@/views/secret/defaults/index.vue"),
-      meta: { title: "默认密钥", roles: ["admin"] }
+      path: "/secret/templates",
+      name: "SecretTemplates",
+      component: () => import("@/views/secret/templates/index.vue"),
+      meta: { title: "凭证模板", roles: ["admin"] }
     },
     {
       path: "/secret/logs",
