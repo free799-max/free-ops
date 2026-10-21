@@ -1028,6 +1028,32 @@ def find_instance_by_value(model, value_field, value):
             .values_list("instance_id", flat=True).first())
 
 
+def resolve_image_registry_url(value):
+    """把部署配置的镜像仓库标识解析为仓库地址。
+
+    image_registry 存的是 CMDB 镜像仓库实例的标识字段值（如
+    harbor-local），真实地址在实例的 url 字段（如
+    https://harbor.cacty.top）。值本身已是仓库地址（含域名/端口或
+    localhost）时原样返回；解析不到返回空串。
+    """
+    value = (value or "").strip()
+    if not value:
+        return ""
+    host = re.sub(r"^https?://", "", value, flags=re.I).rstrip("/")
+    if host == "localhost" or "." in host or ":" in host:
+        return value
+    model, value_field, _ = resolve_resource_model("image_registry")
+    if model is None or value_field is None:
+        return ""
+    instance_id = find_instance_by_value(model, value_field, value)
+    if instance_id is None:
+        return ""
+    row = resolve_instance(instance_id)
+    if not row:
+        return ""
+    return str(row.get("url") or "").strip()
+
+
 def apply_cloud_cluster_config(cloud):
     """同步 Jenkins Cloud 前，按 CMDB 集群与密钥管理解析连接配置。
 

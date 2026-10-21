@@ -74,6 +74,7 @@ from .services import (
     nodes_for_action,
     render_app_template,
     render_kube_manifest,
+    resolve_image_registry_url,
     resolve_resource_model,
 )
 from .services import RELEASE_ACTION_LABELS
@@ -1207,6 +1208,8 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
         app 为应用发布配置聚合（含 deploy_configs/env_vars/step_hooks
         钩子），pipeline 为流水线定义（graph/variables）；计划快照未存
         流水线时回退应用当前关联的流水线，均未关联则为 None。
+        deploy_configs 的 image_registry 已由 CMDB 标识解析为仓库地址
+        （如 harbor-local -> harbor.cacty.top）。
         object_storage 按计划的 (origin, env) 匹配启用的对象存储配置
         （取最新一条，含 secret_key），无匹配为 None。
         供运行在 Jenkins 节点的发布程序凭 DEPLOY_ID 单次回查。
@@ -1218,10 +1221,20 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
         storage = ObjectStorage.objects.filter(
             origin=plan.origin, env=plan.env, is_active=True,
         ).order_by("-id").first()
+        app_data = AppConfigDetailSerializer(app).data
+        for cfg in app_data.get("deploy_configs") or []:
+            slug = (cfg.get("image_registry") or "").strip()
+            if not slug:
+                continue
+            # 部署配置存的是 CMDB 资源标识，发布程序需要可直接拼镜像名的地址
+            url = resolve_image_registry_url(slug)
+            registry = re.sub(r"^https?://", "", url, flags=re.I).rstrip("/")
+            if registry:
+                cfg["image_registry"] = registry
         return ok({
             "record": ReleaseRecordSerializer(record).data,
             "plan": ReleasePlanSerializer(plan).data,
-            "app": AppConfigDetailSerializer(app).data,
+            "app": app_data,
             "pipeline": (
                 PipelineSerializer(pipeline).data if pipeline else None),
             "object_storage": (

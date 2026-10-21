@@ -1629,6 +1629,85 @@ class ReleaseRecordCancelTests(APITestCase):
         self.assertEqual(resp.data["code"], 400, resp.data)
 
 
+class DeployContextImageRegistryTests(APITestCase):
+    """deploy-context 下发镜像仓库真实地址：image_registry 存 CMDB 标识。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        from apps.cmdb.models import (
+            AssetInstance,
+            AssetModel,
+            InstanceValue,
+            ModelField,
+        )
+
+        from .models import CmdbResourceMapping
+
+        cls.user = User.objects.create_user(
+            username="kube", password="kube123456")
+        model = AssetModel.objects.create(
+            code="image_registry", name="镜像仓库")
+        name_field = ModelField.objects.create(
+            model=model, code="name", name="仓库名称", field_type="char")
+        slug_field = ModelField.objects.create(
+            model=model, code="registry_slug", name="仓库标识",
+            field_type="char", unique_in_model=True)
+        url_field = ModelField.objects.create(
+            model=model, code="url", name="仓库地址", field_type="url")
+        model.display_field = name_field
+        model.save(update_fields=["display_field"])
+        CmdbResourceMapping.objects.create(
+            key="image_registry", model=model, value_field=slug_field,
+            name_field=name_field)
+        instance = AssetInstance.objects.create(model=model)
+        InstanceValue.objects.create(
+            instance=instance, field=slug_field, value_char="harbor-local")
+        InstanceValue.objects.create(
+            instance=instance, field=url_field,
+            value_char="https://harbor.cacty.top")
+        InstanceValue.objects.create(
+            instance=instance, field=name_field, value_char="本地harbor")
+
+        cls.app = AppConfig.objects.create(
+            name="demo-project/demo-java/kube", project="demo-project",
+            system="demo-java",
+            git_url="https://git.example.com/demo-java.git",
+            release_type="kube", dev_language="java")
+        cls.plan = ReleasePlan.objects.create(
+            name="p1", app=cls.app, origin="private-cloud", env="test")
+        cls.record = ReleaseRecord.objects.create(
+            plan=cls.plan, action="build", tag_branch="origin/main")
+        cls.config = AppDeployConfig.objects.create(
+            app=cls.app, origin="private-cloud", env="test",
+            image_registry="harbor-local")
+
+    def setUp(self):
+        self.client.force_authenticate(self.user)
+
+    def deploy_context_config(self):
+        resp = self.client.get(
+            f"/api/cicd/release-records/{self.record.id}/deploy-context/")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        return resp.data["data"]["app"]["deploy_configs"][0]
+
+    def test_resolves_cmdb_slug_to_registry_address(self):
+        config = self.deploy_context_config()
+        # 原始 CMDB 标识下发前已替换为可直接拼镜像名的仓库地址
+        self.assertEqual(config["image_registry"], "harbor.cacty.top")
+
+    def test_legacy_address_kept(self):
+        AppDeployConfig.objects.filter(pk=self.config.pk).update(
+            image_registry="https://harbor.cacty.top")
+        config = self.deploy_context_config()
+        self.assertEqual(config["image_registry"], "harbor.cacty.top")
+
+    def test_unknown_slug_left_untouched(self):
+        AppDeployConfig.objects.filter(pk=self.config.pk).update(
+            image_registry="missing-registry")
+        config = self.deploy_context_config()
+        self.assertEqual(config["image_registry"], "missing-registry")
+
+
 class DeployContextObjectStorageTests(APITestCase):
     """deploy-context 聚合：按发布计划 (origin, env) 下发对象存储配置。
 
