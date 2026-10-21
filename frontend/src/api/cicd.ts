@@ -545,7 +545,7 @@ export interface ProvisionDocTarget {
   namespace?: string;
 }
 
-/** 服务初始化可选的发布计划（触发打包用） */
+/** 同 应用+区域+环境 的正式发布计划（生产环境版本约束用） */
 export interface ProvisionPlan {
   id: number;
   name: string;
@@ -583,7 +583,7 @@ export interface ProvisionContext {
   targets: ProvisionHostTarget[];
   docs: ProvisionDocTarget[];
   kube_cluster: string;
-  /** 同 应用+区域+环境 的发布计划（服务初始化触发打包用） */
+  /** 同 应用+区域+环境 的正式发布计划（生产环境版本约束用） */
   plans: ProvisionPlan[];
   /** 已构建成功的发布版本（服务初始化必选） */
   versions: ProvisionVersion[];
@@ -657,6 +657,20 @@ export const runProvision = (
     `${base}/deploy-configs/${deployConfigId}/provision/`,
     { data },
     { timeout: 180000 }
+  );
+
+/**
+ * 服务初始化打包：按所选标签/分支触发构建，无需预先创建发布计划
+ * （同 应用+区域+环境 没有计划时后端自动创建内部计划）。
+ * 返回发布记录，前端据此拉取构建日志；失败时 400 带中文 message
+ */
+export const buildProvisionVersion = (
+  deployConfigId: number,
+  tag_branch: string
+) =>
+  http.post<R<ReleaseRecord>, any>(
+    `${base}/deploy-configs/${deployConfigId}/build/`,
+    { data: { tag_branch } }
   );
 
 // ---------------- 构建区域 ----------------

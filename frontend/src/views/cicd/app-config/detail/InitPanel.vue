@@ -5,7 +5,7 @@ import { message } from "@/utils/message";
 import { useConfirm } from "@/utils/confirm";
 import {
   PROVISION_ACTIONS,
-  executeReleasePlan,
+  buildProvisionVersion,
   getAppGitRefs,
   getProvisionContext,
   getReleaseRecordLog,
@@ -156,8 +156,9 @@ function toRow(ref: string): VersionRow {
     commit: commit8(ref),
     built: builtVersions.value.has(ref),
     note: "",
-    // 生产环境打包固定为发布单版本，其余版本不可选
-    disabled: isProd.value && !plans.some(p => p.tag_branch === ref)
+    // 生产环境已有发布计划时打包固定为发布单版本；没有计划时按所选版本构建
+    disabled:
+      isProd.value && plans.length > 0 && !plans.some(p => p.tag_branch === ref)
   };
 }
 
@@ -214,15 +215,6 @@ function pickVersion(row: VersionRow) {
   } else {
     triggerBuildAndInit();
   }
-}
-
-/** 为选中版本匹配发布计划：优先 tag_branch 一致，非生产可任选计划 */
-function findPlan(ref: string) {
-  const plans = context.value?.plans || [];
-  return (
-    plans.find(p => p.tag_branch === ref) ||
-    (isProd.value ? undefined : plans[0])
-  );
 }
 
 const canRun = computed(() => {
@@ -301,15 +293,17 @@ const logTitle = computed(() => {
 function appendInitLog(res: ProvisionResult) {
   const parts: string[] = [
     "",
-    `========== 服务初始化（版本 ${buildVersion.value || selectedVersion.value}） ==========`
+    `[STAGE] 服务初始化（版本 ${buildVersion.value || selectedVersion.value}）`
   ];
   for (const item of res.results) {
-    const state =
-      item.status !== "success" ? "失败" : item.changed ? "已变更" : "无变化";
-    parts.push(
-      "",
-      `----- ${item.target_label || item.target} · ${state} -----`
-    );
+    const label = item.target_label || item.target;
+    if (item.status !== "success") {
+      parts.push("", `[ERROR] ${label} · 失败`);
+    } else if (item.changed) {
+      parts.push("", `[CHANGED] ${label} · 已变更`);
+    } else {
+      parts.push("", `[OK] ${label} · 无变化`);
+    }
     if (item.message) parts.push(item.message);
     if (item.log) parts.push(item.log.replace(/\n+$/, ""));
   }
@@ -419,26 +413,19 @@ async function pollBuildLog(recordId: number) {
   }
 }
 
-/** 选中版本尚未构建：触发发布计划的「打包」，成功后直接初始化 */
+/** 选中版本尚未构建：触发打包（无需发布计划），成功后直接初始化 */
 async function triggerBuildAndInit() {
-  if (!context.value || building.value) return;
-  const plan = findPlan(selectedVersion.value);
-  if (!plan) {
-    message("该区域+环境没有可用的发布计划，请先在「应用发布」中创建", {
-      type: "warning"
-    });
-    return;
-  }
+  if (!dc.value || !context.value || building.value) return;
   building.value = true;
   logText.value = "";
   buildNumber.value = null;
   buildLogOffset = 0;
   stopBuildPolling();
   try {
-    const response = await executeReleasePlan(plan.id, {
-      action: "build",
-      tag_branch: selectedVersion.value
-    });
+    const response = await buildProvisionVersion(
+      dc.value.id,
+      selectedVersion.value
+    );
     const record = response.data;
     if (!record) {
       building.value = false;
@@ -645,13 +632,8 @@ async function execute() {
                   raw
                 >
                   <template #trigger>
-                    <n-button
-                      size="small"
-                      type="primary"
-                      :loading="building || running"
-                      :disabled="!context"
-                    >
-                      打包并初始化
+                    <n-button size="small" type="primary" :disabled="!context">
+                      初始化
                     </n-button>
                   </template>
                   <div class="ref-picker">
@@ -807,37 +789,33 @@ async function execute() {
               :tab="item.label"
             >
               <template v-if="item.key === 'service_init'">
-                <div v-if="!isKube" class="config-grid init-select-grid">
-                  <div class="config-field">
-                    <span class="config-label">目标主机</span>
-                    <n-checkbox-group v-model:value="selectedHosts">
-                      <n-checkbox
-                        v-for="target in context.targets"
-                        :key="hostKey(target)"
-                        :value="hostKey(target)"
-                        :label="target.label || target.value"
-                      />
-                    </n-checkbox-group>
-                    <span class="config-hint"> 默认全选，可勾选部分主机 </span>
+                <div class="init-pane">
+                  <div v-if="!isKube" class="config-grid init-select-grid">
+                    <div class="config-field">
+                      <span class="config-label">目标主机</span>
+                      <n-checkbox-group v-model:value="selectedHosts">
+                        <n-checkbox
+                          v-for="target in context.targets"
+                          :key="hostKey(target)"
+                          :value="hostKey(target)"
+                          :label="target.label || target.value"
+                        />
+                      </n-checkbox-group>
+                      <span class="config-hint">
+                        默认全选，可勾选部分主机
+                      </span>
+                    </div>
                   </div>
-                </div>
-                <n-alert
-                  v-if="!context.plans.length"
-                  type="warning"
-                  :bordered="false"
-                  class="hint-alert"
-                >
-                  该区域+环境还没有发布计划，请先在「应用发布」中创建后再打包。
-                </n-alert>
-                <div v-if="building || logText" class="build-log">
-                  <div class="build-log-title">{{ logTitle }}</div>
-                  <div ref="logRef" class="build-log-body">
-                    <LogView
-                      :text="logText"
-                      :empty-text="
-                        building ? '排队中，等待构建日志…' : '暂无日志'
-                      "
-                    />
+                  <div class="build-log">
+                    <div class="build-log-title">{{ logTitle }}</div>
+                    <div ref="logRef" class="build-log-body">
+                      <LogView
+                        :text="logText"
+                        :empty-text="
+                          building ? '排队中，等待构建日志…' : '暂无日志'
+                        "
+                      />
+                    </div>
                   </div>
                 </div>
               </template>
@@ -907,20 +885,36 @@ async function execute() {
 }
 
 .ops-tabs {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
   margin-top: 16px;
 }
 
 .init-body {
-  min-height: 560px;
+  display: flex;
+  flex-direction: column;
+  height: 72vh;
+}
+
+.ops-tabs :deep(.n-tabs-nav) {
+  flex-shrink: 0;
+}
+
+.ops-tabs :deep(.n-tabs-pane-wrapper) {
+  flex: 1;
+  min-height: 0;
 }
 
 .ops-tabs :deep(.n-tab-pane) {
-  min-height: 380px;
+  box-sizing: border-box;
+  height: 100%;
   padding-top: 12px;
 }
 
 .pane-result {
-  max-height: 56vh;
+  height: 100%;
   overflow: auto;
 }
 
@@ -930,17 +924,24 @@ async function execute() {
   gap: 10px;
   align-items: center;
   justify-content: center;
-  height: 56vh;
+  height: 100%;
   font-size: 13px;
   color: var(--text-muted, #9ca3af);
 }
 
-.init-select-grid {
-  margin-bottom: 4px;
+.init-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
 }
 
 .build-log {
-  margin-top: 12px;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
   overflow: hidden;
   border: 1px solid var(--n-border-color, #e5e7eb);
   border-radius: 6px;
@@ -958,7 +959,8 @@ async function execute() {
 }
 
 .build-log-body {
-  height: 56vh;
+  flex: 1;
+  min-height: 0;
   padding: 8px 0;
   overflow: auto;
   font-family: Consolas, "JetBrains Mono", "Courier New", Courier, monospace;
