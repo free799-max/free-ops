@@ -31,7 +31,6 @@ INSTALLED_APPS = [
     "apps.cicd",
     "apps.notify",
     "apps.ticket",
-    "apps.task",
     "apps.secret",
 ]
 

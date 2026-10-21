@@ -438,7 +438,7 @@ class TaskCredentialBindingTests(TestCase):
                                      value=encrypt_str(plain))
 
     def test_host_password_via_instance_binding(self):
-        from apps.task.services import resolve_host_credential
+        from apps.secret.services import resolve_host_credential
 
         secret = self._make_secret("vm-pass", "real-pass")
         inst = self._make_vm()
@@ -454,7 +454,7 @@ class TaskCredentialBindingTests(TestCase):
         self.assertEqual(log.source, "task:7")
 
     def test_host_password_via_model_default(self):
-        from apps.task.services import resolve_host_credential
+        from apps.secret.services import resolve_host_credential
 
         secret = self._make_secret("vm-pass", "default-pass")
         SecretBinding.objects.create(secret=secret, model=self.vm,
@@ -465,7 +465,7 @@ class TaskCredentialBindingTests(TestCase):
         self.assertEqual(target["password"], "default-pass")
 
     def test_host_key_binding_infers_auth_type(self):
-        from apps.task.services import resolve_host_credential
+        from apps.secret.services import resolve_host_credential
 
         secret = self._make_secret("vm-key", "PRIVATE KEY", "ssh_key")
         inst = self._make_vm()
@@ -478,7 +478,7 @@ class TaskCredentialBindingTests(TestCase):
 
     def test_host_credential_account_and_port_override_cmdb(self):
         """凭证内的账号/端口优先于 CMDB，支持同一台机器不同账号切换。"""
-        from apps.task.services import resolve_host_credential
+        from apps.secret.services import resolve_host_credential
 
         secret = Secret.objects.create(
             name="vm-deploy", secret_type="account_password",
@@ -497,7 +497,7 @@ class TaskCredentialBindingTests(TestCase):
         self.assertEqual(target["become_user"], "root")
 
     def test_host_credential_falls_back_to_cmdb_account(self):
-        from apps.task.services import resolve_host_credential
+        from apps.secret.services import resolve_host_credential
 
         secret = self._make_secret("vm-pass", "real-pass")
         inst = self._make_vm()
@@ -509,7 +509,7 @@ class TaskCredentialBindingTests(TestCase):
         self.assertEqual(target["port"], 22)
 
     def test_host_missing_binding_errors(self):
-        from apps.task.services import resolve_host_credential
+        from apps.secret.services import resolve_host_credential
 
         self._make_vm()
         target, error = resolve_host_credential("vm", "10.0.0.1")
@@ -518,7 +518,7 @@ class TaskCredentialBindingTests(TestCase):
         self.assertIn("密钥管理", error)
 
     def test_kube_token_via_binding(self):
-        from apps.task.services import resolve_kube_credential
+        from apps.secret.services import resolve_kube_credential
 
         secret = self._make_secret("k8s-token", "kube-token", "api_token")
         inst = AssetInstance.objects.create(model=self.cluster)
@@ -533,7 +533,7 @@ class TaskCredentialBindingTests(TestCase):
                          "task:9")
 
     def test_kube_kubeconfig_via_default_binding(self):
-        from apps.task.services import resolve_kube_credential
+        from apps.secret.services import resolve_kube_credential
 
         secret = self._make_secret("k8s-conf", "apiVersion: v1\n",
                                    "kubeconfig")
@@ -546,7 +546,7 @@ class TaskCredentialBindingTests(TestCase):
         self.assertEqual(conf["kubeconfig"], "apiVersion: v1\n")
 
     def test_kube_missing_credential_errors(self):
-        from apps.task.services import resolve_kube_credential
+        from apps.secret.services import resolve_kube_credential
 
         inst = AssetInstance.objects.create(model=self.cluster)
         write_instance_values(inst, {"name": "prod"})

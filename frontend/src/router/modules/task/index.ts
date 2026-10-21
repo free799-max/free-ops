@@ -15,14 +15,8 @@ export default {
     {
       path: "/task/list",
       name: "TaskList",
-      component: () => import("@/views/task/list/index.vue"),
-      meta: { title: "任务列表" }
-    },
-    {
-      path: "/task/cron",
-      name: "TaskCron",
       component: () => import("@/views/common/under-construction/index.vue"),
-      meta: { title: "定时任务" }
+      meta: { title: "任务列表" }
     }
   ]
 } satisfies RouteConfigsTable;

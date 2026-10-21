@@ -32,6 +32,10 @@
 - **配置中心**：基本配置、构建环境、资源映射，内置变量与管理配置示例
 - **Jenkins 集成**：后端对接 Jenkins 执行构建部署
 
+### ⏱️ 任务中心
+
+- **任务管理**：未开发
+
 ### ⚙️ 系统管理
 
 - **用户管理**：用户与角色（多对多），角色菜单权限
@@ -62,7 +66,6 @@
 | 模块 | 规划内容 |
 | --- | --- |
 | 📈 监控中心 | 监控大盘、指标接入、服务器监控、中间件监控、服务监控、告警管理、日志查看、日志监控 |
-| ⏱️ 任务中心 | 任务列表、定时任务、批量执行、脚本库、任务模板、任务编排、执行记录（全程留痕） |
 | ☸️ 容器管理 | K8s 集群管理、节点管理、命名空间、工作负载、应用管理、镜像仓库、配置与密钥、容器终端 |
 | 🎫 工单系统 | 我的工单、工单管理、工单分类、流程定义、审批中心、工单统计 |
 | 🧩 服务编排 | 在流水线之上按应用/环境维度编排多服务发布顺序与依赖 |
@@ -72,7 +75,7 @@
 对话式运维助手，打通平台已有数据与执行能力：
 
 - **CMDB 数据问答**：自然语言查询资产（"生产环境有哪些 MySQL 实例？"），自动翻译为 CMDB 组合查询并回表展示
-- **批量执行命令**：对话生成批量执行任务（"给所有 web 服务器清理磁盘"），对接任务中心的目标选择、脚本执行与执行记录，高危操作需人工确认
+- **批量执行命令**：对话生成批量执行任务（"给所有 web 服务器清理磁盘"），对接任务管理（待开发）的目标选择、脚本执行与执行记录，高危操作需人工确认
 - **告警排查**：联动监控中心告警，自动拉取关联资产、近期变更（CMDB 变更记录）与日志，给出排查路径与根因建议
 
 ## 🛠 技术栈
@@ -122,8 +125,6 @@ export SECRET_ENCRYPTION_KEY=<上面生成的值>
 python manage.py secret_check
 ```
 
-任务中心（配置比对/回写/服务初始化）的服务器型任务通过 ansible 直连目标主机：**密码方式 SSH 需要部署机安装 `sshpass`**（推荐改用密钥方式，无此依赖）；容器型任务通过 kubernetes SDK 直连集群，凭证从 CMDB 读取（约定字段见「CMDB 设计」）。
-
 ### 前端（端口 8848）
 
 ```bash
@@ -148,7 +149,7 @@ cd frontend && pnpm typecheck
 - **订阅**：`ModelSubscription`（用户或角色订阅模型）是查看实例数据的前置条件；超管豁免
 - **权限**：`ModelPermission`（角色×模型：增/改/删）+ `FieldPermission`（角色×字段：读/写，多角色取并集，无配置默认放开）
 - **关系**：`ModelRelation`（关系类型）+ `ModelRelationBinding`（模型间绑定，含基数约束）+ `InstanceRelation`（实例间关系）
-- **任务中心连接字段约定**：主机模型（vm/physical_machine/cloud_vm）用 `ssh_port`(缺省22)/`ssh_user`/`ssh_auth_type`(password|key)，cloud_vm 另可用 `ssh_addr` 指定登录地址（缺省取 `private_ip` 回退 `public_ip`）；k8s_cluster 用 `api_server`、`tls_skip_verify` 跳过证书校验。凭证字段（`ssh_password`/`ssh_key`/`kubeconfig`/`api_token`）**不在 CMDB 存值**，统一在密钥管理的「资源关联 / 凭证模板」中绑定到实例或模型（实例绑定优先于凭证模板），执行时解析解密并记审计；主机账号凭证内的 `username`/`port` 优先于 CMDB 的 `ssh_user`/`ssh_port`，未填写时才回落；password 类型字段在 API 输出恒为空、不可写入、变更记录跳过
+- **连接字段与凭证约定**：主机模型（vm/physical_machine/cloud_vm）用 `ssh_port`(缺省22)/`ssh_user`/`ssh_auth_type`(password|key)，cloud_vm 另可用 `ssh_addr` 指定登录地址（缺省取 `private_ip` 回退 `public_ip`）；k8s_cluster 用 `api_server`、`tls_skip_verify` 跳过证书校验。凭证字段（`ssh_password`/`ssh_key`/`kubeconfig`/`api_token`）**不在 CMDB 存值**，统一在密钥管理的「资源关联 / 凭证模板」中绑定到实例或模型（实例绑定优先于凭证模板），解析时解密并记审计；主机账号凭证内的 `username`/`port` 优先于 CMDB 的 `ssh_user`/`ssh_port`，未填写时才回落；password 类型字段在 API 输出恒为空、不可写入、变更记录跳过
 
 ## 📡 API 概览
 
