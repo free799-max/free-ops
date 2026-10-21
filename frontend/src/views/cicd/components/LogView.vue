@@ -46,10 +46,13 @@ function splitTimestamp(line: string): { ts: string; text: string } {
 
 /** 参考 veops 日志着色：阶段标题青、流水线步骤灰、命令蓝、INFO 绿、WARN 黄、ERROR 红 */
 function detect(line: string) {
-  if (/\[Pipeline\] (stage|\{ \()/.test(line)) return "stage";
+  if (/\[Pipeline\] (stage|\{ \()/.test(line) || line.startsWith("[STAGE]"))
+    return "stage";
   if (line.includes("[Pipeline]")) return "pipe";
   if (line.includes("ERROR") || line.startsWith("ERROR")) return "error";
   if (line.includes("WARN") || line.includes("Warning")) return "warning";
+  if (line.startsWith("[CHANGED]")) return "info";
+  if (line.startsWith("[OK]")) return "success";
   if (line.startsWith("+") || line.includes("> git") || line.includes("+ git"))
     return "info";
   if (line.includes("INFO") || line.includes("started")) return "success";
