@@ -1481,6 +1481,89 @@ class ReleasePlanExecuteTests(APITestCase):
         self.assertEqual(record.status, "failed")
 
 
+class ProvisionBuildTests(APITestCase):
+    """配置初始化打包：没有发布计划时自动创建内部计划并触发构建。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_superuser(
+            username="admin", password="admin123", nickname="管理员")
+        cls.instance = JenkinsInstance.objects.create(
+            name="jenkins-a", base_url="http://jenkins.local",
+            username="u", api_token="t")
+        cls.job_template = JenkinsJobTemplate.objects.create(
+            instance=cls.instance, name="发布模板",
+            trigger_variables=[
+                {"name": "branch_tag", "default": "{{TAG_BRANCH}}"},
+            ],
+            config_xml="<project/>")
+        cls.pipeline = Pipeline.objects.create(
+            name="流水线A", jenkins_instance=cls.instance,
+            job_template=cls.job_template)
+        cls.app = AppConfig.objects.create(
+            name="shop/order/server", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="server", dev_language="java",
+            pipeline=cls.pipeline)
+        cls.dc = AppDeployConfig.objects.create(
+            app=cls.app, origin="cn-north-4", env="test")
+
+    def setUp(self):
+        resp = self.client.post(
+            "/api/auth/login/",
+            {"username": "admin", "password": "admin123"})
+        token = resp.data["data"]["accessToken"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def build(self, **data):
+        return self.client.post(
+            f"/api/cicd/deploy-configs/{self.dc.id}/build/",
+            data, format="json")
+
+    def test_build_without_plan_creates_auto_plan(self):
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/1/"
+            resp = self.build(tag_branch="origin/dev")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        record = ReleaseRecord.objects.get()
+        self.assertEqual(record.action, "build")
+        self.assertEqual(record.tag_branch, "origin/dev")
+        self.assertTrue(record.plan.is_auto)
+        params = client.trigger_build.call_args[0][1]
+        self.assertEqual(params["TAG_BRANCH"], "origin/dev")
+        self.assertEqual(params["DEPLOY_ID"], str(record.id))
+
+    def test_build_reuses_existing_plan(self):
+        plan = ReleasePlan.objects.create(
+            name="p1", app=self.app, origin="cn-north-4", env="test",
+            tag_branch="v1.0.0", pipeline=self.pipeline)
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client_cls.return_value.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/2/"
+            resp = self.build(tag_branch="origin/dev")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(ReleaseRecord.objects.get().plan_id, plan.id)
+        self.assertFalse(ReleasePlan.objects.filter(is_auto=True).exists())
+
+    def test_build_prod_without_plan_uses_selected_version(self):
+        self.dc.env = "prod"
+        self.dc.save(update_fields=["env"])
+        with mock.patch("apps.cicd.jenkins.JenkinsClient") as client_cls:
+            client = client_cls.return_value
+            client.trigger_build.return_value = \
+                "http://jenkins.local/queue/item/3/"
+            resp = self.build(tag_branch="v2.0.0")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(ReleaseRecord.objects.get().tag_branch, "v2.0.0")
+
+    def test_build_requires_tag_branch(self):
+        resp = self.build()
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("版本", resp.data["message"])
+
+
 class ReleaseRecordLogTests(APITestCase):
     """发布日志：/log 增量拉取 Jenkins 控制台输出并顺带回查状态。"""
 
@@ -2375,6 +2458,19 @@ class ProvisionVersionTests(TestCase):
         self.assertEqual(version["tag_branch"], "v1.0.0")
         self.assertEqual(version["build_number"], 3)
         self.assertEqual(version["plan_name"], "p1")
+
+    def test_context_hides_auto_plan_but_keeps_built_version(self):
+        """初始化自动创建的内部计划不作为发布计划下发，但构建版本可用。"""
+        auto_plan = ReleasePlan.objects.create(
+            name="auto", app=self.app, origin="cn-north-4", env="test",
+            is_auto=True)
+        ReleaseRecord.objects.create(
+            plan=auto_plan, action="build", status="success",
+            tag_branch="origin/dev")
+        context = provisioning.provision_context(self.dc)
+        self.assertEqual(context["plans"], [])
+        self.assertEqual([v["tag_branch"] for v in context["versions"]],
+                         ["origin/dev"])
 
     def test_require_built_version(self):
         self.make_record()

@@ -909,6 +909,10 @@ class ReleasePlan(models.Model):
                   "server 型发布必选（空 = 一台都不部署），容器型不使用")
     description = models.CharField("描述", max_length=255, blank=True,
                                    default="")
+    is_auto = models.BooleanField(
+        "自动创建", default=False,
+        help_text="配置初始化打包时自动创建的内部计划："
+                  "按所选版本构建，不参与发布单版本约束")
     status = models.CharField("状态", max_length=16,
                               choices=STATUS_CHOICES, default="draft")
     created_by = models.ForeignKey(

@@ -274,7 +274,8 @@ def provision_context(deploy_config):
     """初始化弹窗的上下文：默认服务名/路径、目标主机或资源清单。
 
     plans / versions 供服务初始化选择发布版本：plans 为同 应用+区域+环境
-    的发布计划（触发打包用），versions 为已构建成功的版本列表。
+    的正式发布计划（生产环境版本约束用；配置初始化打包自动创建的内部
+    计划不计入），versions 为已构建成功的版本列表（含内部计划的构建）。
     """
     app = deploy_config.app
     plans = _release_plans(deploy_config)
@@ -298,7 +299,7 @@ def provision_context(deploy_config):
             "name": plan.name,
             "tag_branch": plan.tag_branch,
             "status": plan.status,
-        } for plan in plans],
+        } for plan in plans if not plan.is_auto],
         "versions": _built_versions(plans),
     }
     if app.release_type == "kube":

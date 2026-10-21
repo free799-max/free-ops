@@ -171,6 +171,7 @@ cd frontend && pnpm typecheck
 | `/api/cicd/...` | 流水线 / 应用配置 / 发布 / 构建环境 |
 | `GET /api/cicd/deploy-configs/{id}/provision-context/` | 初始化弹窗上下文（默认服务名/配置文件路径、目标主机或资源清单） |
 | `POST /api/cicd/deploy-configs/{id}/provision/` | 执行配置比对 / 配置回写 / 服务初始化（默认全部目标，管理员） |
+| `POST /api/cicd/deploy-configs/{id}/build/` | 服务初始化按所选标签/分支打包（无发布计划时自动创建内部计划，管理员） |
 | `/api/secret/secrets/` | 密钥库 CRUD（加密存储，列表/详情不回传明文） |
 | `POST /api/secret/secrets/{id}/reveal/` | 查看密钥明文（记录审计） |
 | `/api/secret/bindings/`（含 `/batch/`） | 密钥-资源关联（实例绑定，批量绑定/换绑/解绑） |

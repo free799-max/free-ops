@@ -123,6 +123,127 @@ def validate_graph(graph):
     return True
 
 
+def trigger_release_action(plan, act, user, *, tag_branch=None,
+                           deploy_hosts=None):
+    """按发布计划触发一次 Jenkins 构建并落发布记录。
+
+    act 为 build（打包）/ release（发布）/ back（回退）；tag_branch 为本
+    次动作选择的版本（缺省用发布计划的版本；生产环境固定用计划版本，
+    自动创建内部计划的打包按所选版本构建）；deploy_hosts 为本次动作选定
+    的机器，None 表示沿用计划选定的机器。返回 (record, error)：error 非空
+    表示未触发（记录可能已按失败落库）。
+    """
+    from .jenkins import JenkinsClient, JenkinsError
+    from .services import attach_step_hooks
+
+    if act not in ("build", "release", "back"):
+        return None, "action 仅支持 build（打包）/ release（发布）/ back（回退）"
+    is_prod = plan.env == "prod"
+    if act == "release" and is_prod and not plan.records.filter(
+            action="build", status="success").exists():
+        return None, "生产环境发布前需要先完成一次成功的打包"
+    version = plan.tag_branch
+    if act == "back":
+        if not plan.records.filter(action="release",
+                                   status="success").exists():
+            return None, "回退前需要先完成一次成功的发布"
+        version = (tag_branch or "").strip()
+        if not version:
+            return None, "回退必须选择要回退到的历史版本（tag_branch）"
+        if version == plan.tag_branch:
+            return None, "回退版本不能与当前版本相同"
+    elif not is_prod or (plan.is_auto and act == "build"):
+        # 非生产环境每次打包/发布可任选版本；内部计划的打包按所选版本构建
+        version = (tag_branch or "").strip() or plan.tag_branch
+    try:
+        hosts = (plan.deploy_hosts or []) if deploy_hosts is None \
+            else normalize_deploy_hosts(deploy_hosts)
+    except ValidationError as e:
+        detail = e.detail
+        return None, (str(detail[0]) if isinstance(detail, list) and detail
+                      else str(detail))
+    app = plan.app
+    # server 型发布/回退必须显式选定机器：空 = 一台都不部署，
+    # 不允许再按「全部机器」兜底，防止误发
+    if app.release_type == "server" and act in ("release", "back") \
+            and not hosts:
+        return None, "服务器发布必须选择要部署的机器"
+    pipeline = plan.pipeline if plan.pipeline_id else app.pipeline
+    if pipeline is None:
+        return None, "发布计划未关联流水线，且应用配置也未关联流水线"
+    instance = pipeline.jenkins_instance
+    if instance is None:
+        return None, f"流水线「{pipeline.name}」未选择 Jenkins 接入平台"
+    if not instance.is_active:
+        return None, f"Jenkins 接入平台「{instance.name}」未启用"
+    template = pipeline.job_template
+    if template is None:
+        return None, f"流水线「{pipeline.name}」未关联 Job 模板，请先在流水线中配置"
+    if not template.is_active:
+        return None, f"Job 模板「{template.name}」未启用"
+    # 按发布动作筛选本次应执行的节点（节点 actions 勾选的动作才执行，
+    # 空 = 全跳过；未设置过的老节点 = 全执行），按连线拓扑排序后以
+    # PIPELINE_NODES 参数传给 Jenkins，流水线脚本据此按序执行/跳过节点
+    graph_nodes = (pipeline.graph or {}).get("nodes") or []
+    exec_nodes = nodes_for_action(pipeline.graph, act) if graph_nodes else []
+    if graph_nodes and not exec_nodes:
+        return None, (f"流水线「{pipeline.name}」中没有"
+                      f"「{RELEASE_ACTION_LABELS[act]}」动作可执行的节点，"
+                      "请先在设计中检查节点的发布动作标记")
+    # 先落发布记录：DEPLOY_ID（记录 ID）要作为触发参数传给 Jenkins，
+    # 流水线脚本凭它回查本次发布的应用配置与发布计划
+    record = ReleaseRecord.objects.create(
+        plan=plan, action=act, tag_branch=version, deploy_hosts=hosts,
+        status="pending", triggered_by=user)
+    overrides = dict(plan.variables or {})
+    overrides["RELEASE_ACTION"] = act
+    overrides["DEPLOY_ID"] = str(record.id)
+    if version:
+        overrides["TAG_BRANCH"] = version
+    # 本次动作选定机器以逗号拼接传入
+    deploy_host_values = ",".join(
+        str(h["value"]) for h in hosts
+        if isinstance(h, dict) and str(h.get("value") or "").strip())
+    if deploy_host_values:
+        overrides["DEPLOY_HOSTS"] = deploy_host_values
+    exec_nodes = attach_step_hooks(exec_nodes, app.step_hooks or [], overrides)
+    try:
+        params = build_trigger_values(template, app, plan.origin,
+                                      plan.env, overrides)
+    except TriggerValueError as e:
+        record.status = "failed"
+        record.message = str(e)
+        record.save(update_fields=["status", "message"])
+        return None, str(e)
+    # RELEASE_ACTION / DEPLOY_ID / TAG_BRANCH 是发布语义的固定参数，
+    # 无论模板是否声明都传递（Jenkins 会忽略 Job 未定义的参数）；
+    # 同时保证 params 非空——参数化 Job 对空提交会报 400
+    # "Nothing is submitted"
+    params["RELEASE_ACTION"] = act
+    params["DEPLOY_ID"] = str(record.id)
+    if graph_nodes:
+        params["PIPELINE_NODES"] = json.dumps(exec_nodes, ensure_ascii=False)
+    if version:
+        params["TAG_BRANCH"] = version
+    if deploy_host_values:
+        params["DEPLOY_HOSTS"] = deploy_host_values
+    try:
+        queue_url = JenkinsClient(instance).trigger_build(app.name, params)
+    except JenkinsError as e:
+        record.status = "failed"
+        record.params = params
+        record.message = str(e)
+        record.save(update_fields=["status", "params", "message"])
+        return None, f"触发构建失败：{e}"
+    record.jenkins_queue_url = queue_url
+    record.params = params
+    record.save(update_fields=["jenkins_queue_url", "params"])
+    if act in ("release", "back"):
+        plan.status = "released"
+        plan.save(update_fields=["status", "updated_at"])
+    return record, None
+
+
 class GraphValidateMixin:
     def create(self, request, *args, **kwargs):
         if "graph" in request.data and not validate_graph(request.data["graph"]):
@@ -543,6 +664,43 @@ class AppDeployConfigViewSet(viewsets.ModelViewSet):
         except ProvisionError as exc:
             return fail(str(exc))
         return ok(data, data.get("message") or "执行完成")
+
+    @action(detail=True, methods=["post"])
+    def build(self, request, pk=None):
+        """服务初始化用：按所选版本触发打包，不要求预先创建发布计划。
+
+        发布记录必须挂在发布计划下：同 应用+区域+环境 已有计划时复用
+        （优先版本一致、正式计划），没有时自动创建一个内部计划（is_auto，
+        按本次所选版本构建，不受生产环境发布单版本约束）。返回发布记录，
+        前端据此拉取构建日志，成功后再执行服务初始化。
+        """
+        deploy_config = self.get_object()
+        tag_branch = (request.data.get("tag_branch") or "").strip()
+        if not tag_branch:
+            return fail("请先选择要打包的版本（标签/分支）")
+        plans = ReleasePlan.objects.filter(
+            app=deploy_config.app, origin=deploy_config.origin,
+            env=deploy_config.env)
+        plan = (plans.filter(tag_branch=tag_branch)
+                .order_by("is_auto", "-id").first()
+                or plans.order_by("is_auto", "-id").first())
+        if plan is None:
+            plan = ReleasePlan.objects.create(
+                name=(f"{deploy_config.app.name}-{deploy_config.env}"
+                      "-初始化")[:128],
+                app=deploy_config.app, origin=deploy_config.origin,
+                env=deploy_config.env, tag_branch=tag_branch,
+                pipeline=deploy_config.app.pipeline, is_auto=True,
+                description="配置初始化打包自动创建")
+        elif plan.is_auto and plan.tag_branch != tag_branch:
+            plan.tag_branch = tag_branch
+            plan.save(update_fields=["tag_branch", "updated_at"])
+        record, error = trigger_release_action(
+            plan, "build", request.user, tag_branch=tag_branch)
+        if error:
+            return fail(error)
+        return ok(ReleaseRecordSerializer(record).data, "已触发打包",
+                  status.HTTP_201_CREATED)
 
 
 class AppEnvVarViewSet(viewsets.ModelViewSet):
@@ -987,144 +1145,17 @@ class ReleasePlanViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"])
     def execute(self, request, pk=None):
-        """执行发布动作并生成发布记录。
+        """执行发布动作并生成发布记录（action: build/release/back）。
 
-        action: build=打包（生产创建发布单后的默认动作）/ release=发布 /
-        back=回退（需指定 tag_branch 为历史版本）。生产环境 release 前需有
-        成功的打包记录，back 前需有成功的发布记录。版本规则：生产环境
-        打包/发布固定为发布单的 tag_branch，测试等环境每次动作可用
-        tag_branch 任选版本。RELEASE_ACTION、DEPLOY_ID（发布记录 ID，
-        流水线脚本凭它回查应用配置与发布计划）、TAG_BRANCH 作为固定触发
-        参数传入；每次发布/回退可用 deploy_hosts 单独选定机器（未传时
-        沿用发布计划的选定机器；server 型发布/回退必须选定机器，空 =
-        一台都不部署，直接拒绝），逗号拼接为
-        DEPLOY_HOSTS 固定传入，并在发布记录上留存快照。流水线编排图
-        非空时，按 action 筛选节点（节点 actions 勾选的动作才执行，空 =
-        全跳过；未设置过 actions 的老节点 = 所有动作都执行）并拓扑排序，
-        以 PIPELINE_NODES（JSON）固定传入。
+        版本规则、前置校验与触发参数见 trigger_release_action。
         """
-        from .jenkins import JenkinsClient, JenkinsError
-
         act = request.data.get("action") or "release"
-        if act not in ("build", "release", "back"):
-            return fail("action 仅支持 build（打包）/ release（发布）/ "
-                        "back（回退）")
-        plan = self.get_object()
-        is_prod = plan.env == "prod"
-        if act == "release" and is_prod:
-            if not plan.records.filter(action="build",
-                                       status="success").exists():
-                return fail("生产环境发布前需要先完成一次成功的打包")
-        tag_branch = plan.tag_branch
-        if act == "back":
-            if not plan.records.filter(action="release",
-                                       status="success").exists():
-                return fail("回退前需要先完成一次成功的发布")
-            tag_branch = (request.data.get("tag_branch") or "").strip()
-            if not tag_branch:
-                return fail("回退必须选择要回退到的历史版本（tag_branch）")
-            if tag_branch == plan.tag_branch:
-                return fail("回退版本不能与当前版本相同")
-        elif not is_prod:
-            # 非生产环境每次打包/发布可任选版本，缺省用发布单的版本
-            tag_branch = ((request.data.get("tag_branch") or "").strip()
-                          or plan.tag_branch)
-        # 部署机器：每次动作可单独选择，未传时沿用发布计划选定的机器
-        req_hosts = request.data.get("deploy_hosts")
-        try:
-            hosts = (plan.deploy_hosts or []) if req_hosts is None \
-                else normalize_deploy_hosts(req_hosts)
-        except ValidationError as e:
-            detail = e.detail
-            msg = (str(detail[0]) if isinstance(detail, list) and detail
-                   else str(detail))
-            return fail(msg)
-        app = plan.app
-        # server 型发布/回退必须显式选定机器：空 = 一台都不部署，
-        # 不允许再按「全部机器」兜底，防止误发
-        if app.release_type == "server" and act in ("release", "back") \
-                and not hosts:
-            return fail("服务器发布必须选择要部署的机器")
-        pipeline = plan.pipeline if plan.pipeline_id else app.pipeline
-        if pipeline is None:
-            return fail("发布计划未关联流水线，且应用配置也未关联流水线")
-        instance = pipeline.jenkins_instance
-        if instance is None:
-            return fail(f"流水线「{pipeline.name}」未选择 Jenkins 接入平台")
-        if not instance.is_active:
-            return fail(f"Jenkins 接入平台「{instance.name}」未启用")
-        template = pipeline.job_template
-        if template is None:
-            return fail(f"流水线「{pipeline.name}」未关联 Job 模板，"
-                        "请先在流水线中配置")
-        if not template.is_active:
-            return fail(f"Job 模板「{template.name}」未启用")
-        # 按发布动作筛选本次应执行的节点（节点 actions 勾选的动作才执行，
-        # 空 = 全跳过；未设置过的老节点 = 全执行），按连线拓扑排序后以
-        # PIPELINE_NODES 参数传给 Jenkins，流水线脚本据此按序执行/跳过节点
-        graph_nodes = (pipeline.graph or {}).get("nodes") or []
-        exec_nodes = (nodes_for_action(pipeline.graph, act)
-                      if graph_nodes else [])
-        if graph_nodes and not exec_nodes:
-            return fail(f"流水线「{pipeline.name}」中没有"
-                        f"「{RELEASE_ACTION_LABELS[act]}」动作可执行的节点，"
-                        "请先在设计中检查节点的发布动作标记")
-        # 先落发布记录：DEPLOY_ID（记录 ID）要作为触发参数传给 Jenkins，
-        # 流水线脚本凭它回查本次发布的应用配置与发布计划
-        record = ReleaseRecord.objects.create(
-            plan=plan, action=act, tag_branch=tag_branch,
-            deploy_hosts=hosts, status="pending",
-            triggered_by=request.user)
-        overrides = dict(plan.variables or {})
-        overrides["RELEASE_ACTION"] = act
-        overrides["DEPLOY_ID"] = str(record.id)
-        if tag_branch:
-            overrides["TAG_BRANCH"] = tag_branch
-        # 本次动作选定机器以逗号拼接传入
-        deploy_hosts = ",".join(
-            str(h["value"]) for h in hosts
-            if isinstance(h, dict) and str(h.get("value") or "").strip())
-        if deploy_hosts:
-            overrides["DEPLOY_HOSTS"] = deploy_hosts
-        from .services import attach_step_hooks
-        exec_nodes = attach_step_hooks(exec_nodes, app.step_hooks or [],
-                                       overrides)
-        try:
-            params = build_trigger_values(template, app, plan.origin,
-                                          plan.env, overrides)
-        except TriggerValueError as e:
-            record.status = "failed"
-            record.message = str(e)
-            record.save(update_fields=["status", "message"])
-            return fail(str(e))
-        # RELEASE_ACTION / DEPLOY_ID / TAG_BRANCH 是发布语义的固定参数，
-        # 无论模板是否声明都传递（Jenkins 会忽略 Job 未定义的参数）；
-        # 同时保证 params 非空——参数化 Job 对空提交会报 400
-        # "Nothing is submitted"
-        params["RELEASE_ACTION"] = act
-        params["DEPLOY_ID"] = str(record.id)
-        if graph_nodes:
-            params["PIPELINE_NODES"] = json.dumps(exec_nodes,
-                                                  ensure_ascii=False)
-        if tag_branch:
-            params["TAG_BRANCH"] = tag_branch
-        if deploy_hosts:
-            params["DEPLOY_HOSTS"] = deploy_hosts
-        try:
-            queue_url = JenkinsClient(instance).trigger_build(app.name,
-                                                              params)
-        except JenkinsError as e:
-            record.status = "failed"
-            record.params = params
-            record.message = str(e)
-            record.save(update_fields=["status", "params", "message"])
-            return fail(f"触发构建失败：{e}")
-        record.jenkins_queue_url = queue_url
-        record.params = params
-        record.save(update_fields=["jenkins_queue_url", "params"])
-        if act in ("release", "back"):
-            plan.status = "released"
-            plan.save(update_fields=["status", "updated_at"])
+        record, error = trigger_release_action(
+            self.get_object(), act, request.user,
+            tag_branch=request.data.get("tag_branch"),
+            deploy_hosts=request.data.get("deploy_hosts"))
+        if error:
+            return fail(error)
         msg = {"build": "已触发打包", "release": "已触发发布",
                "back": "已触发回退"}[act]
         return ok(ReleaseRecordSerializer(record).data, msg,
