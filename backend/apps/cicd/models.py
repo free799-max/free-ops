@@ -476,6 +476,11 @@ class JenkinsCloud(JenkinsSyncMixin):
         related_name="jenkins_clouds", verbose_name="构建区域",
     )
     server_url = models.CharField("K8s API 地址", max_length=512)
+    cluster_value = models.CharField(
+        "CMDB 集群标识", max_length=128, blank=True, default="",
+        help_text="资源映射 k8s_cluster 对应的集群实例标识；设置后同步时"
+                  "自动解析 API 地址/TLS/凭证",
+    )
     namespace = models.CharField("命名空间", max_length=128,
                                  default="jenkins")
     jenkins_url = models.CharField("Jenkins 地址", max_length=512,

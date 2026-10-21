@@ -497,6 +497,7 @@ class JenkinsCloudSerializer(JenkinsSyncSerializerMixin):
     credential_content = serializers.CharField(
         write_only=True, required=False, allow_blank=True, default=""
     )
+    credential_secret_id = serializers.SerializerMethodField()
     build_region_name = serializers.CharField(
         source="build_region.name", read_only=True, default=None
     )
@@ -505,9 +506,10 @@ class JenkinsCloudSerializer(JenkinsSyncSerializerMixin):
         model = JenkinsCloud
         fields = [
             "id", "instance", "instance_name", "name", "build_region",
-            "build_region_name", "server_url",
+            "build_region_name", "server_url", "cluster_value",
             "namespace", "jenkins_url", "credentials_id", "credential_type",
-            "credential_content", "container_cap", "skip_tls_verify",
+            "credential_content", "credential_secret_id", "container_cap",
+            "skip_tls_verify",
             "pod_retention", "websocket", "direct_connection",
             "description", "is_active",
             *JenkinsSyncSerializerMixin.sync_fields,
@@ -516,7 +518,15 @@ class JenkinsCloudSerializer(JenkinsSyncSerializerMixin):
         read_only_fields = JenkinsSyncSerializerMixin.sync_read_only_fields
         extra_kwargs = {
             "build_region": {"required": True, "allow_null": False},
+            # 设置 cluster_value 时允许留空，同步时取 CMDB 的 api_server
+            "server_url": {"required": False, "allow_blank": True},
         }
+
+    def get_credential_secret_id(self, obj):
+        """credential_content 为 secret://<id> 引用时返回密钥 id（编辑回显用）。"""
+        from apps.secret.services import resolve_secret_ref
+
+        return resolve_secret_ref(obj.credential_content or "")
 
 
 class JenkinsPodTemplateSerializer(serializers.ModelSerializer):

@@ -578,6 +578,12 @@ class JenkinsClient:
     def sync_kubernetes_cloud(self, cloud) -> str:
         if not self.has_plugin("kubernetes"):
             raise JenkinsError("Jenkins 未安装 kubernetes 插件，无法同步 Cloud")
+        from .services import apply_cloud_cluster_config
+
+        try:
+            apply_cloud_cluster_config(cloud)
+        except ValueError as e:
+            raise JenkinsError(str(e))
         result = self._run_script(build_cloud_script(cloud))
         action = "更新" if result == "updated" else "创建"
         return f"Cloud「{cloud.name}」已{action}"

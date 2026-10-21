@@ -627,12 +627,16 @@ export interface JenkinsCloud extends JenkinsSyncFields, JenkinsAuditFields {
   build_region: number | null;
   build_region_name: string | null;
   server_url: string;
+  /** CMDB 集群标识（资源映射 k8s_cluster）；设置后同步时自动解析 API 地址/TLS/凭证 */
+  cluster_value?: string;
   namespace: string;
   jenkins_url: string;
   credentials_id: string;
   credential_type: "" | "kubeconfig" | "token";
-  /** 只写：kubeconfig 文件内容或 Token，接口不回显 */
+  /** 只写：kubeconfig 文件内容或 Token，接口不回显；支持 secret://<id> 引用 */
   credential_content?: string;
+  /** 只读：credential_content 为 secret:// 引用时返回密钥 id */
+  credential_secret_id?: number | null;
   container_cap: number;
   skip_tls_verify: boolean;
   pod_retention: "Default" | "Always" | "Never" | "OnFailure";

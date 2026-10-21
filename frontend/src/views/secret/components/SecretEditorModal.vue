@@ -39,6 +39,8 @@ const props = withDefaults(
     mode?: "secret" | "template";
     /** 编辑已有凭证/模板；传入后类型不可修改 */
     editing?: Secret | CredentialTemplate | null;
+    /** 编辑态打开时直接展开密钥内容（更新凭证场景） */
+    rotateSecret?: boolean;
     /** 从凭证槽位新建时预选类型 */
     presetType?: SecretType | null;
     presetUsage?: SecretUsage | null;
@@ -50,6 +52,7 @@ const props = withDefaults(
   {
     mode: "secret",
     editing: null,
+    rotateSecret: false,
     presetType: null,
     presetUsage: null,
     presetName: "",
@@ -118,7 +121,7 @@ function resetFieldValues() {
 function reset() {
   clearErrors();
   resetFieldValues();
-  rotate.value = false;
+  rotate.value = !!props.editing && props.rotateSecret;
   templateUsage.value = null;
   templateModels.value = [];
   if (isTemplate.value && !props.editing) {

@@ -386,6 +386,9 @@ export const getSecrets = (params?: SecretQuery) =>
 export const getSecretOptions = () =>
   http.get<R<SecretOption[]>, any>(`${base}/secrets/options/`);
 
+export const getSecret = (id: number) =>
+  http.get<R<Secret>, any>(`${base}/secrets/${id}/`);
+
 export const createSecret = (data: CreateSecretPayload) =>
   http.post<R<Secret>, any>(`${base}/secrets/`, { data });
 

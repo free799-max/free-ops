@@ -16,9 +16,11 @@ import {
   deleteBinding,
   getBindings,
   getCredentialTemplates,
+  getSecret,
   SECRET_TYPE_TAG_TYPE,
   updateBinding,
   type CredentialTemplate,
+  type Secret,
   type SecretBinding,
   type SecretType,
   type SecretUsage
@@ -29,7 +31,6 @@ import {
   type CredentialSlot
 } from "../credentialMeta";
 import SecretEditorModal from "./SecretEditorModal.vue";
-import SecretPickerModal from "./SecretPickerModal.vue";
 
 defineOptions({ name: "SecretModelBindings" });
 
@@ -85,6 +86,8 @@ const search = ref("");
 const bindingsMap = ref<Record<number, SecretBinding[]>>({});
 /** 模型关联的凭证模板：usage → 适配后的绑定结构 */
 const defaults = ref<Partial<Record<SecretUsage, SecretBinding>>>({});
+/** 凭证模板原始记录：usage → 模板，用于直接编辑模板 */
+const templatesRaw = ref<Partial<Record<SecretUsage, CredentialTemplate>>>({});
 
 /** 模板适配成绑定结构，复用表格/槽位的展示逻辑 */
 function templateAsBinding(t: CredentialTemplate): SecretBinding {
@@ -177,12 +180,16 @@ async function loadDefaults() {
       page_size: 200
     });
     const map: Partial<Record<SecretUsage, SecretBinding>> = {};
+    const raw: Partial<Record<SecretUsage, CredentialTemplate>> = {};
     (r.data?.list || []).forEach(t => {
       map[t.usage] = templateAsBinding(t);
+      raw[t.usage] = t;
     });
     defaults.value = map;
+    templatesRaw.value = raw;
   } catch {
     defaults.value = {};
+    templatesRaw.value = {};
   }
 }
 
@@ -348,7 +355,6 @@ async function openConfig(row: InstanceRow) {
   configBindings.value = [];
   bindingUsage.value = null;
   unbindingUsage.value = null;
-  picker.show = false;
   editor.show = false;
   configModal.value = true;
   await loadConfigBindings();
@@ -356,7 +362,6 @@ async function openConfig(row: InstanceRow) {
 
 function closeConfig() {
   configModal.value = false;
-  picker.show = false;
   editor.show = false;
 }
 
@@ -474,62 +479,76 @@ async function unbindUsage(usage: SecretUsage) {
   }
 }
 
-// ---------------- 选择器 / 新建弹窗 ----------------
-
-const picker = reactive({
-  show: false,
-  usage: null as SecretUsage | null,
-  slot: null as CredentialSlot | null
-});
+// ---------------- 更新 / 新建弹窗 ----------------
 
 const editor = reactive({
   show: false,
+  mode: "secret" as "secret" | "template",
+  editing: null as Secret | CredentialTemplate | null,
   presetType: null as SecretType | null,
   presetUsage: null as SecretUsage | null,
   presetName: ""
 });
 
-function openPicker(slot: CredentialSlot) {
-  if (!configTarget.value) return;
-  picker.slot = slot;
-  picker.usage = slot.usage;
-  picker.show = true;
-}
-
-function onPickSecret(secret: { id: number }) {
-  if (!picker.usage) return;
-  const usage = picker.usage;
-  bindSecret(usage, secret.id).then(ok => {
-    if (ok) picker.show = false;
-  });
+function resetEditor() {
+  editor.mode = "secret";
+  editor.editing = null;
+  editor.presetType = null;
+  editor.presetUsage = null;
+  editor.presetName = "";
 }
 
 function openEditorForSlot(slot: CredentialSlot) {
+  resetEditor();
   editor.presetType = slot.primaryType;
   editor.presetUsage = slot.usage;
   editor.presetName = configTarget.value
     ? `${configTarget.value.display_name} ${slot.label}`
     : "";
-  picker.show = false;
   editor.show = true;
 }
 
-function onPickerCreate(type: SecretType) {
-  if (!picker.slot) return;
-  openEditorForSlot({ ...picker.slot, primaryType: type });
+/** 已配置则打开编辑弹窗更新凭证本身，未配置则新建 */
+async function pickOrCreate(slot: CredentialSlot) {
+  const inst = instanceBindingOf(slot.usage);
+  if (inst) {
+    bindingUsage.value = slot.usage;
+    try {
+      const r = await getSecret(inst.secret);
+      resetEditor();
+      editor.editing = r.data;
+      editor.show = true;
+    } catch (e: any) {
+      message(e?.message || "获取凭证详情失败", { type: "error" });
+    } finally {
+      bindingUsage.value = null;
+    }
+    return;
+  }
+  const tpl = templatesRaw.value[slot.usage];
+  if (tpl) {
+    resetEditor();
+    editor.mode = "template";
+    editor.editing = tpl;
+    editor.show = true;
+    return;
+  }
+  openEditorForSlot(slot);
 }
 
 async function onSecretSaved(secret: { id: number }) {
   const usage = editor.presetUsage;
+  const wasEditing = !!editor.editing;
   editor.show = false;
+  if (wasEditing) {
+    // 编辑场景凭证/模板本身已更新，刷新列表即可
+    await loadConfigBindings();
+    await loadBindings();
+    return;
+  }
   if (usage) {
     await bindSecret(usage, secret.id);
   }
-}
-
-function pickOrCreate(slot: CredentialSlot) {
-  if (effectiveBindingOf(slot.usage)) openPicker(slot);
-  else openEditorForSlot(slot);
 }
 
 onMounted(async () => {
@@ -654,7 +673,7 @@ onMounted(async () => {
                         <IconifyIconOnline
                           :icon="
                             effectiveBindingOf(slot.usage)
-                              ? 'ri:swap-line'
+                              ? 'ri:edit-line'
                               : 'ri:add-line'
                           "
                           width="16"
@@ -662,7 +681,7 @@ onMounted(async () => {
                       </template>
                     </n-button>
                   </template>
-                  {{ effectiveBindingOf(slot.usage) ? "更换凭证" : "创建凭证" }}
+                  {{ effectiveBindingOf(slot.usage) ? "更新凭证" : "创建凭证" }}
                 </n-tooltip>
 
                 <n-tooltip
@@ -708,23 +727,12 @@ onMounted(async () => {
       </template>
     </n-modal>
 
-    <!-- 凭证选择器 -->
-    <SecretPickerModal
-      v-model:show="picker.show"
-      :usage="picker.slot?.usage || 'password'"
-      :accepted-types="picker.slot?.acceptedTypes || []"
-      :selected-id="
-        picker.usage ? (instanceBindingOf(picker.usage)?.secret ?? null) : null
-      "
-      :target-label="configTarget?.display_name || ''"
-      :slot-label="picker.slot?.label || ''"
-      @select="onPickSecret"
-      @create="onPickerCreate"
-    />
-
-    <!-- 新建凭证 -->
+    <!-- 新建 / 更新凭证 -->
     <SecretEditorModal
       v-model:show="editor.show"
+      :mode="editor.mode"
+      :editing="editor.editing"
+      :rotate-secret="true"
       :preset-type="editor.presetType"
       :preset-usage="editor.presetUsage"
       :preset-name="editor.presetName"

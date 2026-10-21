@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import type { FormInst, FormRules } from "naive-ui";
 import { message } from "@/utils/message";
 import {
@@ -7,22 +7,25 @@ import {
   deleteJenkinsCloud,
   getBuildRegions,
   getJenkinsClouds,
+  getResourceMappings,
+  getResourceOptions,
   syncJenkinsCloud,
   updateJenkinsCloud,
   type JenkinsCloud
 } from "@/api/cicd";
+import { getBindings } from "@/api/secret";
 import SyncStatusTag from "./SyncStatusTag.vue";
 import PodTemplateSection from "./PodTemplateSection.vue";
 
 interface CloudForm {
   name: string;
   build_region: number | null;
-  server_url: string;
+  /** CMDB 集群标识；同步时自动解析 API 地址/TLS/凭证 */
+  cluster_value: string;
+  /** 凭证选择：0=按凭证管理绑定自动解析，>0=指定密钥 id */
+  credential_ref: number;
   namespace: string;
   jenkins_url: string;
-  credentials_id: string;
-  credential_type: "" | "kubeconfig" | "token";
-  credential_content: string;
   container_cap: number;
   skip_tls_verify: boolean;
   pod_retention: "Default" | "Always" | "Never" | "OnFailure";
@@ -30,12 +33,6 @@ interface CloudForm {
   is_active: boolean;
   description: string;
 }
-
-const CREDENTIAL_TYPE_OPTIONS = [
-  { label: "使用已有凭证 ID", value: "" },
-  { label: "kubeconfig 文件", value: "kubeconfig" },
-  { label: "Token", value: "token" }
-];
 
 const POD_RETENTION_OPTIONS = [
   { label: "Default（插件默认）", value: "Default" },
@@ -54,12 +51,10 @@ const CONNECT_MODE_OPTIONS = [
 const blankForm: CloudForm = {
   name: "",
   build_region: null,
-  server_url: "",
+  cluster_value: "",
+  credential_ref: 0,
   namespace: "jenkins",
   jenkins_url: "",
-  credentials_id: "",
-  credential_type: "",
-  credential_content: "",
   container_cap: 10,
   skip_tls_verify: false,
   pod_retention: "Default",
@@ -111,7 +106,85 @@ async function loadRegions() {
   }
 }
 
-const rules: FormRules = {
+// ---------------- CMDB 集群与凭证 ----------------
+
+/** CMDB 集群选项（资源映射 k8s_cluster 解析出的实例） */
+const clusterOptions = ref<{ label: string; value: string }[]>([]);
+/** 资源映射是否已配置 k8s_cluster（未配置时提示先去配置） */
+const mappingReady = ref(true);
+/** 集群标识值 → CMDB 实例 id（查实例绑定用） */
+const clusterInstanceIds = ref<Record<string, number>>({});
+/** k8s_cluster 映射到的 CMDB 模型 id */
+const k8sModelId = ref<number | null>(null);
+/** 选中集群在凭证管理中已绑定的凭证 */
+const boundCredentials = ref<
+  { label: string; value: number; secretType: string }[]
+>([]);
+
+async function loadClusters() {
+  try {
+    const m = await getResourceMappings();
+    const mapping = (m.data || []).find(x => x.key === "k8s_cluster");
+    k8sModelId.value = mapping?.model ?? null;
+  } catch {
+    k8sModelId.value = null;
+  }
+  try {
+    const r = await getResourceOptions("k8s_cluster");
+    const list = r.data || [];
+    clusterOptions.value = list.map(x => ({ label: x.label, value: x.value }));
+    const ids: Record<string, number> = {};
+    list.forEach(x => {
+      ids[x.value] = x.id;
+    });
+    clusterInstanceIds.value = ids;
+    mappingReady.value = true;
+  } catch {
+    clusterOptions.value = [];
+    clusterInstanceIds.value = {};
+    mappingReady.value = false;
+  }
+}
+
+async function loadBoundCredentials() {
+  const instanceId = clusterInstanceIds.value[form.value.cluster_value];
+  if (!instanceId || !k8sModelId.value) {
+    boundCredentials.value = [];
+    return;
+  }
+  try {
+    const r = await getBindings({
+      model_id: k8sModelId.value,
+      instance_id: instanceId,
+      all: 1,
+      page_size: 50
+    });
+    boundCredentials.value = (r.data?.list || []).map(b => ({
+      label: `${b.usage_label}：${b.secret_name}`,
+      value: b.secret,
+      secretType: b.secret_type
+    }));
+  } catch {
+    boundCredentials.value = [];
+  }
+}
+
+function onClusterChange() {
+  form.value.credential_ref = 0;
+  loadBoundCredentials();
+}
+
+/** 凭证下拉选项：自动（按绑定解析）+ 实例已绑定凭证 */
+const credentialOptions = computed(() => [
+  { label: "自动（按凭证管理中的绑定，Kubeconfig 优先）", value: 0 },
+  ...boundCredentials.value
+]);
+
+function clusterLabel(value: string) {
+  return clusterOptions.value.find(x => x.value === value)?.label || value;
+}
+
+const rules = computed<FormRules>(() => ({
   name: { required: true, message: "请填写 Cloud 名称", trigger: "blur" },
   build_region: {
     required: true,
@@ -119,17 +192,17 @@ const rules: FormRules = {
     message: "请选择构建区域",
     trigger: ["blur", "change"]
   },
-  server_url: {
+  cluster_value: {
     required: true,
-    message: "请填写 K8s API 地址",
-    trigger: "blur"
+    message: "请选择 CMDB 集群",
+    trigger: ["blur", "change"]
   },
   jenkins_url: {
     required: true,
     message: "请填写 Jenkins 地址",
     trigger: "blur"
   }
-};
+}));
 
 async function load() {
   loading.value = true;
@@ -150,6 +223,7 @@ async function load() {
 function openCreate() {
   editing.value = null;
   form.value = { ...blankForm };
+  boundCredentials.value = [];
   dialog.value = true;
 }
 
@@ -158,12 +232,10 @@ function openEdit(row: JenkinsCloud) {
   form.value = {
     name: row.name,
     build_region: row.build_region ?? null,
-    server_url: row.server_url,
+    cluster_value: row.cluster_value || "",
+    credential_ref: row.credential_secret_id || 0,
     namespace: row.namespace,
     jenkins_url: row.jenkins_url,
-    credentials_id: row.credentials_id,
-    credential_type: row.credential_type || "",
-    credential_content: "",
     container_cap: row.container_cap,
     skip_tls_verify: row.skip_tls_verify,
     pod_retention: row.pod_retention || "Default",
@@ -175,6 +247,8 @@ function openEdit(row: JenkinsCloud) {
     is_active: row.is_active,
     description: row.description
   };
+  if (form.value.cluster_value) loadBoundCredentials();
+  else boundCredentials.value = [];
   dialog.value = true;
 }
 
@@ -184,29 +258,17 @@ async function save() {
   } catch {
     return;
   }
-  const hadCredential = !!editing.value?.credential_type;
-  if (
-    form.value.credential_type &&
-    !form.value.credential_content.trim() &&
-    !hadCredential
-  ) {
-    message("请填写凭证内容", { type: "warning" });
-    return;
-  }
   saving.value = true;
   try {
     const data: Partial<JenkinsCloud> = {
       instance: props.instanceId,
       name: form.value.name.trim(),
       build_region: form.value.build_region,
-      server_url: form.value.server_url.trim(),
+      server_url: "",
+      cluster_value: form.value.cluster_value,
+      credentials_id: "",
       namespace: form.value.namespace.trim() || "jenkins",
       jenkins_url: form.value.jenkins_url.trim(),
-      credentials_id:
-        form.value.credential_type === ""
-          ? form.value.credentials_id.trim()
-          : "",
-      credential_type: form.value.credential_type,
       container_cap: form.value.container_cap,
       skip_tls_verify: form.value.skip_tls_verify,
       pod_retention: form.value.pod_retention,
@@ -215,8 +277,17 @@ async function save() {
       is_active: form.value.is_active,
       description: form.value.description
     };
-    if (form.value.credential_type && form.value.credential_content.trim()) {
-      data.credential_content = form.value.credential_content;
+    if (form.value.credential_ref > 0) {
+      const cred = boundCredentials.value.find(
+        x => x.value === form.value.credential_ref
+      );
+      data.credential_type =
+        cred?.secretType === "kubeconfig" ? "kubeconfig" : "token";
+      data.credential_content = `secret://${form.value.credential_ref}`;
+    } else {
+      // 自动模式：清掉旧引用，同步时按凭证管理中的绑定解析
+      data.credential_type = "";
+      data.credential_content = "";
     }
     if (editing.value) {
       await updateJenkinsCloud(editing.value.id, data);
@@ -259,6 +330,7 @@ async function remove(row: JenkinsCloud) {
 onMounted(() => {
   load();
   loadRegions();
+  loadClusters();
 });
 </script>
 
@@ -296,7 +368,11 @@ onMounted(() => {
                 {{ row.name }}
               </span>
               <span class="row-sub" :title="row.server_url">
-                {{ row.server_url }}
+                {{
+                  row.cluster_value
+                    ? `集群：${clusterLabel(row.cluster_value)}`
+                    : row.server_url
+                }}
               </span>
             </div>
             <span v-if="row.build_region_name" class="row-meta">
@@ -365,10 +441,23 @@ onMounted(() => {
               placeholder="选择构建区域"
             />
           </n-form-item-gi>
-          <n-form-item-gi label="K8s API 地址" path="server_url" :span="6">
-            <n-input
-              v-model:value="form.server_url"
-              placeholder="https://kubernetes.default.svc"
+          <n-form-item-gi
+            label="CMDB 集群"
+            path="cluster_value"
+            :span="6"
+            :feedback="
+              mappingReady
+                ? ''
+                : '资源映射未配置 k8s_cluster，请先在「资源映射」页配置'
+            "
+            :validation-status="mappingReady ? undefined : 'warning'"
+          >
+            <n-select
+              v-model:value="form.cluster_value"
+              :options="clusterOptions"
+              filterable
+              placeholder="选择平台集群，自动解析 API 地址与凭证"
+              @update:value="onClusterChange"
             />
           </n-form-item-gi>
           <n-form-item-gi label="Jenkins 地址" path="jenkins_url" :span="6">
@@ -377,36 +466,10 @@ onMounted(() => {
               placeholder="K8s 内 agent 回连 Jenkins 的地址"
             />
           </n-form-item-gi>
-          <n-form-item-gi label="凭证类型" :span="6">
+          <n-form-item-gi v-if="form.cluster_value" label="凭证" :span="6">
             <n-select
-              v-model:value="form.credential_type"
-              :options="CREDENTIAL_TYPE_OPTIONS"
-            />
-          </n-form-item-gi>
-          <n-form-item-gi
-            v-if="form.credential_type === ''"
-            label="凭证 ID"
-            :span="6"
-          >
-            <n-input
-              v-model:value="form.credentials_id"
-              placeholder="Jenkins 中已有的凭证 ID，留空用 ServiceAccount"
-            />
-          </n-form-item-gi>
-          <n-form-item-gi v-else label="凭证内容" :span="6">
-            <n-input
-              v-model:value="form.credential_content"
-              type="textarea"
-              :rows="form.credential_type === 'kubeconfig' ? 6 : 2"
-              spellcheck="false"
-              class="code-editor"
-              :placeholder="
-                editing && editing.credential_type
-                  ? '留空则不修改'
-                  : form.credential_type === 'kubeconfig'
-                    ? '粘贴 kubeconfig 文件内容，同步时自动创建 Jenkins 凭证'
-                    : '粘贴 K8s API Token，同步时自动创建 Jenkins 凭证'
-              "
+              v-model:value="form.credential_ref"
+              :options="credentialOptions"
             />
           </n-form-item-gi>
           <n-form-item-gi label="容器上限" :span="3">
@@ -570,11 +633,5 @@ onMounted(() => {
   display: flex;
   gap: 10px;
   justify-content: flex-end;
-}
-
-.code-editor :deep(textarea) {
-  font-family: "JetBrains Mono", Consolas, Menlo, monospace;
-  font-size: 12px;
-  line-height: 1.6;
 }
 </style>

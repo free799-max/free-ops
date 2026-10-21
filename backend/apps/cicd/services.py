@@ -1022,6 +1022,81 @@ def find_instance_by_value(model, value_field, value):
             .values_list("instance_id", flat=True).first())
 
 
+def apply_cloud_cluster_config(cloud):
+    """同步 Jenkins Cloud 前，按 CMDB 集群与密钥管理解析连接配置。
+
+    只改内存属性不落库。cluster_value 非空时从 CMDB 集群实例读
+    api_server / tls_skip_verify 覆盖表单值；凭证按优先级解析：
+    credential_content 为 secret://<id> 引用时解密指定密钥，否则按
+    集群的资源绑定解析（kubeconfig 优先，其次 api_token）。解析失败
+    抛 ValueError，由调用方转为同步失败。
+    """
+    from apps.secret.services import (
+        resolve_bound_secret,
+        resolve_secret_ref,
+        resolve_value,
+    )
+
+    source = f"cicd:cloud:{cloud.pk}"
+    cluster_value = (getattr(cloud, "cluster_value", "") or "").strip()
+    secret_id = resolve_secret_ref(cloud.credential_content or "")
+
+    model = instance_id = None
+    if cluster_value:
+        model, value_field, _ = resolve_resource_model("k8s_cluster")
+        if model is None or value_field is None:
+            raise ValueError(
+                "资源类型 k8s_cluster 未配置 CMDB 映射且无可兜底模型，"
+                "请先在资源映射页配置")
+        instance_id = find_instance_by_value(model, value_field,
+                                             cluster_value)
+        if instance_id is None:
+            raise ValueError(
+                f"CMDB 中不存在标识值为 {cluster_value} 的集群实例")
+        row = resolve_instance(instance_id)
+        if row is None:
+            raise ValueError(f"CMDB 实例 {instance_id} 不存在")
+        api_server = str(row.get("api_server") or "")
+        if api_server:
+            cloud.server_url = api_server
+        cloud.skip_tls_verify = bool(row.get("tls_skip_verify"))
+        if not (cloud.server_url or "").strip():
+            raise ValueError(
+                "K8s API 地址为空：请在 CMDB 集群实例补充 api_server，"
+                "或在 Cloud 表单中填写")
+
+    if secret_id is not None:
+        from apps.secret.models import Secret
+
+        secret = Secret.objects.filter(pk=secret_id).first()
+        if secret is None:
+            raise ValueError(f"引用的密钥不存在: secret://{secret_id}")
+        cloud.credential_type = (
+            "kubeconfig" if secret.secret_type == "kubeconfig" else "token")
+        cloud.credential_content = resolve_value(
+            cloud.credential_content, source=source)
+        return
+
+    if not cluster_value:
+        return
+    kubeconfig = resolve_bound_secret(
+        model.id, instance_id, "kubeconfig", source=source) or ""
+    if kubeconfig:
+        cloud.credential_type = "kubeconfig"
+        cloud.credential_content = kubeconfig
+        return
+    api_token = resolve_bound_secret(
+        model.id, instance_id, "api_token", source=source) or ""
+    if api_token:
+        cloud.credential_type = "token"
+        cloud.credential_content = api_token
+        return
+    if not (cloud.credential_type and (cloud.credential_content or "").strip()):
+        raise ValueError(
+            "未找到可用凭证：请在凭证管理中为该集群绑定 Kubeconfig "
+            "或 API 令牌")
+
+
 SERVER_RESOURCE_KEYS = ("vm", "physical_machine", "cloud_vm")
 
 
