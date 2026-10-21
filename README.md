@@ -29,6 +29,7 @@
 
 - **流水线**：可视化流水线编排与执行
 - **应用管理**：应用模板、应用配置、应用发布
+- **配置初始化**：应用配置详情支持配置比对 / 配置回写 / 服务初始化——服务器逐台比对线上配置文件并下发、纳入 systemd/supervisor 管理，容器按资源清单比对并 create/replace 到集群，连接凭证统一取自凭证管理
 - **配置中心**：基本配置、构建环境、资源映射，内置变量与管理配置示例
 - **Jenkins 集成**：后端对接 Jenkins 执行构建部署
 
@@ -168,6 +169,8 @@ cd frontend && pnpm typecheck
 | `/api/cmdb/subscriptions/` | 订阅管理 |
 | `/api/cmdb/model-permissions/` `/field-permissions/`（含 `/bulk/`） | 权限配置 |
 | `/api/cicd/...` | 流水线 / 应用配置 / 发布 / 构建环境 |
+| `GET /api/cicd/deploy-configs/{id}/provision-context/` | 初始化弹窗上下文（默认服务名/配置文件路径、目标主机或资源清单） |
+| `POST /api/cicd/deploy-configs/{id}/provision/` | 执行配置比对 / 配置回写 / 服务初始化（默认全部目标，管理员） |
 | `/api/secret/secrets/` | 密钥库 CRUD（加密存储，列表/详情不回传明文） |
 | `POST /api/secret/secrets/{id}/reveal/` | 查看密钥明文（记录审计） |
 | `/api/secret/bindings/`（含 `/batch/`） | 密钥-资源关联（实例绑定，批量绑定/换绑/解绑） |
