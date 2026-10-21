@@ -490,15 +490,58 @@ class AppConfigViewSet(viewsets.ModelViewSet):
 
 
 class AppDeployConfigViewSet(viewsets.ModelViewSet):
-    queryset = AppDeployConfig.objects.all()
+    queryset = AppDeployConfig.objects.select_related("app")
     serializer_class = AppDeployConfigSerializer
     pagination_class = None
     filterset_fields = ["app", "origin", "env"]
 
     def get_permissions(self):
-        if self.action in ("list", "retrieve"):
+        if self.action in ("list", "retrieve", "provision_context"):
             return super().get_permissions()
         return [IsAdminUser()]
+
+    @action(detail=True, methods=["get"], url_path="provision-context")
+    def provision_context(self, request, pk=None):
+        """初始化弹窗上下文：默认服务名/配置文件路径、目标主机或资源清单。"""
+        from .provisioning import provision_context
+
+        return ok(provision_context(self.get_object()))
+
+    @action(detail=True, methods=["post"])
+    def provision(self, request, pk=None):
+        """执行配置比对 / 配置回写 / 服务初始化。
+
+        入参 {action, hosts?, docs?, service_name?, config_path?,
+        tag_branch?}：
+        action 为 config_compare / config_writeback / service_init；
+        hosts 为 server 型勾选的主机 [{resource, value}]，缺省全部；
+        docs 为 kube 型勾选的资源 [{kind, name}]，缺省全部；
+        service_name / config_path 仅 server 型使用，缺省按 manage_type
+        与 CMDB 系统名推导；tag_branch 仅 service_init 使用，必填且须为
+        同 应用+区域+环境 下已构建成功的发布版本；build_version 为构建
+        产物版本号（{分支或tag}_{commit 前八位}），kube 型下发前替换
+        业务容器镜像 tag，缺省用 tag_branch。参数/凭证/目标解析失败返回
+        400 与中文 message；单目标失败在 data.results 中逐项返回，
+        不影响其余目标。
+        """
+        from .provisioning import ProvisionError, execute
+
+        deploy_config = self.get_object()
+        action_name = str(request.data.get("action") or "").strip()
+        try:
+            data = execute(
+                deploy_config,
+                action_name,
+                hosts=request.data.get("hosts"),
+                docs=request.data.get("docs"),
+                service_name=request.data.get("service_name"),
+                config_path=request.data.get("config_path"),
+                tag_branch=request.data.get("tag_branch"),
+                build_version=request.data.get("build_version"),
+            )
+        except ProvisionError as exc:
+            return fail(str(exc))
+        return ok(data, data.get("message") or "执行完成")
 
 
 class AppEnvVarViewSet(viewsets.ModelViewSet):

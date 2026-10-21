@@ -1,15 +1,18 @@
 """应用模板 Jinja 渲染、资源清单渲染与容器模板的测试。"""
 
 import json
+import shutil
+import tempfile
 from types import SimpleNamespace
 from unittest import mock
 
 import yaml
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from rest_framework.test import APITestCase
 
 from apps.users.models import User
 
+from . import provisioning
 from .jenkins import JenkinsClient, JenkinsError
 from .legacy_translate import (
     deploy_config_to_manifest,
@@ -292,11 +295,36 @@ class RenderKubeManifestTests(TestCase):
             for kind in ("ingress", "service", "deployment",
                          "statefulset", "secret", "configmap")
         }}
-        result = self.render(kube_config)
+        result = self.render(kube_config,
+                             ctx={"DOMAIN": "demo.example.com"})
         self.assertEqual(
             [d["kind"] for d in result["documents"]],
             ["ConfigMap", "Secret", "Deployment", "StatefulSet", "Service",
              "Ingress"])
+
+    def test_ingress_skipped_without_domain(self):
+        """未配置域名时不生成 Ingress：空 rules 的 Ingress 会被 K8s 拒绝。"""
+        kube_config = {"resources": {
+            "service": {"enabled": True, "template": ""},
+            "ingress": {"enabled": True, "template": ""},
+        }}
+        result = self.render(kube_config)
+        self.assertEqual([d["kind"] for d in result["documents"]],
+                         ["Service"])
+        self.assertNotIn("Ingress", result["manifest_yaml"])
+
+    def test_ingress_rendered_with_domain(self):
+        kube_config = {"resources": {
+            "service": {"enabled": True, "template": ""},
+            "ingress": {"enabled": True, "template": ""},
+        }}
+        result = self.render(kube_config,
+                             ctx={"DOMAIN": "demo.example.com"})
+        ingress = yaml.safe_load(result["docs"][-1]["yaml"])
+        self.assertEqual(ingress["kind"], "Ingress")
+        rule = ingress["spec"]["rules"][0]
+        self.assertEqual(rule["host"], "demo.example.com")
+        self.assertEqual(rule["http"]["paths"][0]["pathType"], "Prefix")
 
     def test_custom_template(self):
         kube_config = {"resources": {"deployment": {
@@ -2102,3 +2130,963 @@ class ReleaseRecordListSyncTests(APITestCase):
             resp = self.list_records()
         self.assertEqual(resp.status_code, 200, resp.data)
         client_cls.assert_not_called()
+
+
+class ProvisionHelperTests(SimpleTestCase):
+    """配置比对/回写/初始化：文本归一化、路径推导与资源裁剪。"""
+
+    def test_normalize_text_ignores_editor_noise(self):
+        self.assertEqual(provisioning.normalize_text("a\r\nb  \r\n\r\n"),
+                         "a\nb")
+        self.assertEqual(provisioning.normalize_text(None), "")
+        self.assertEqual(provisioning.normalize_text("a\nb"), "a\nb")
+
+    def test_unified_diff(self):
+        diff = provisioning.unified_diff("a\nb\n", "a\nc\n")
+        self.assertIn("--- 平台配置", diff)
+        self.assertIn("+++ 线上配置", diff)
+        self.assertIn("-b", diff)
+        self.assertIn("+c", diff)
+        self.assertEqual(provisioning.unified_diff("a\n", "a"), "")
+
+    def test_default_service_and_path(self):
+        dc = SimpleNamespace(
+            app=SimpleNamespace(system="order"), manage_type="systemd",
+            manage_config="")
+        self.assertEqual(provisioning.default_service_name(dc), "order")
+        self.assertEqual(provisioning.default_config_path(dc),
+                         "/etc/systemd/system/order.service")
+        dc.manage_type = "supervisor"
+        dc.manage_config = "[program:shop-order]\ncommand=/bin/true\n"
+        self.assertEqual(provisioning.default_service_name(dc), "shop-order")
+        self.assertEqual(provisioning.default_config_path(dc),
+                         "/etc/supervisor/conf.d/shop-order.conf")
+        # 初始化时保存过的服务名/路径优先于推导值
+        dc.service_name = "custom"
+        dc.config_path = "/etc/systemd/system/custom.service"
+        self.assertEqual(provisioning.default_service_name(dc), "custom")
+        self.assertEqual(provisioning.default_config_path(dc),
+                         "/etc/systemd/system/custom.service")
+
+    def test_service_name_sanitized(self):
+        dc = SimpleNamespace(
+            app=SimpleNamespace(system="order api/测试"),
+            manage_type="systemd", manage_config="")
+        self.assertEqual(provisioning.default_service_name(dc), "order-api")
+
+    def test_config_path_validation(self):
+        self.assertEqual(provisioning.validate_config_path(" /etc/a.service "),
+                         "/etc/a.service")
+        for bad in ("", "etc/a.service", "/etc/a b.service",
+                    "/etc/../passwd", "/etc/a.service;rm -rf /"):
+            with self.assertRaises(provisioning.ProvisionError):
+                provisioning.validate_config_path(bad)
+
+    def test_service_name_validation(self):
+        self.assertEqual(provisioning.validate_service_name(" order-1 "),
+                         "order-1")
+        for bad in ("", "a b", "a/b", "a;b"):
+            with self.assertRaises(provisioning.ProvisionError):
+                provisioning.validate_service_name(bad)
+
+    def test_parse_host_results(self):
+        text = ('h0 | SUCCESS => {"changed": true}\n'
+                'h1 | FAILED! => {"msg": "boom"}\n'
+                'h2 | UNREACHABLE! => {"msg": "unreachable"}')
+        parsed = provisioning.parse_host_results(text)
+        self.assertTrue(parsed["h0"]["ok"])
+        self.assertTrue(parsed["h0"]["changed"])
+        self.assertFalse(parsed["h1"]["ok"])
+        self.assertEqual(parsed["h1"]["msg"], "boom")
+        self.assertFalse(parsed["h2"]["ok"])
+        self.assertEqual(parsed["h2"]["msg"], "unreachable")
+
+    def test_parse_host_results_python_repr(self):
+        parsed = provisioning.parse_host_results(
+            "h0 | FAILED! => {'changed': False, 'msg': 'boom'}")
+        self.assertFalse(parsed["h0"]["ok"])
+        self.assertEqual(parsed["h0"]["msg"], "boom")
+
+    def test_comparison_view_strips_managed_fields(self):
+        obj = {
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "s", "namespace": "ns", "uid": "u",
+                         "resourceVersion": "1",
+                         "annotations": {
+                             "deployment.kubernetes.io/revision": "2",
+                             "team": "ops"}},
+            "spec": {"ports": []}, "status": {"loadBalancer": {}},
+        }
+        view = provisioning._comparison_view(obj)
+        self.assertNotIn("uid", view["metadata"])
+        self.assertNotIn("namespace", view["metadata"])
+        self.assertNotIn("deployment.kubernetes.io/revision",
+                         view["metadata"]["annotations"])
+        self.assertEqual(view["metadata"]["annotations"], {"team": "ops"})
+        self.assertNotIn("status", view)
+
+    def test_project_ignores_cluster_defaults(self):
+        expected = {
+            "kind": "Deployment",
+            "metadata": {"name": "s", "labels": {"app": "s"}},
+            "spec": {"replicas": 1, "template": {"spec": {
+                "containers": [{"name": "s", "image": "x"}]}}},
+        }
+        live = {
+            "kind": "Deployment",
+            "metadata": {"name": "s", "namespace": "default",
+                         "labels": {"app": "s"}, "uid": "u"},
+            "spec": {
+                "replicas": 1, "progressDeadlineSeconds": 600,
+                "template": {"metadata": {"creationTimestamp": None},
+                             "spec": {
+                                 "containers": [{"name": "s", "image": "x",
+                                                 "imagePullPolicy": "Always"}],
+                                 "restartPolicy": "Always"}}},
+        }
+        self.assertEqual(provisioning._project(expected, live), expected)
+        self.assertEqual(provisioning._project({"a": 1}, {"a": 2}),
+                         {"a": 2})
+        self.assertEqual(provisioning._project({"a": 1}, {}), {"a": None})
+        self.assertEqual(provisioning._project({"a": [1, 2]}, {"a": [1, 2, 3]}),
+                         {"a": [1, 2, 3]})
+
+    def test_normalize_manifest_masks_secret(self):
+        obj = {
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": {"name": "s", "uid": "u"},
+            "data": {"password": "c2VjcmV0"}, "type": "Opaque",
+        }
+        masked = provisioning.normalize_manifest(obj, mask_secret=True)
+        self.assertEqual(masked["data"], {"password": provisioning.MASK})
+        self.assertNotIn("uid", masked["metadata"])
+
+
+class ProvisionVersionTests(TestCase):
+    """服务初始化绑定发布版本：版本校验、上下文与镜像 tag 替换。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.app = AppConfig.objects.create(
+            name="shop/order/server", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="server", dev_language="java")
+        cls.dc = AppDeployConfig.objects.create(
+            app=cls.app, origin="cn-north-4", env="test")
+        cls.plan = ReleasePlan.objects.create(
+            name="p1", app=cls.app, origin="cn-north-4", env="test",
+            tag_branch="v1.0.0")
+
+    def make_record(self, action="build", status="success",
+                    tag_branch="v1.0.0"):
+        return ReleaseRecord.objects.create(
+            plan=self.plan, action=action, status=status,
+            tag_branch=tag_branch, jenkins_build_number=3)
+
+    def test_context_includes_plans_and_built_versions(self):
+        self.make_record()
+        # 发布动作与失败的打包不算已构建版本
+        self.make_record(action="release", tag_branch="v0.9.0")
+        self.make_record(status="failed", tag_branch="v0.9.1")
+        context = provisioning.provision_context(self.dc)
+        self.assertEqual([p["id"] for p in context["plans"]],
+                         [self.plan.id])
+        self.assertEqual(len(context["versions"]), 1)
+        version = context["versions"][0]
+        self.assertEqual(version["tag_branch"], "v1.0.0")
+        self.assertEqual(version["build_number"], 3)
+        self.assertEqual(version["plan_name"], "p1")
+
+    def test_require_built_version(self):
+        self.make_record()
+        self.assertEqual(
+            provisioning._require_built_version(self.dc, " v1.0.0 "),
+            "v1.0.0")
+        with self.assertRaises(provisioning.ProvisionError):
+            provisioning._require_built_version(self.dc, "")
+        with self.assertRaises(provisioning.ProvisionError):
+            provisioning._require_built_version(self.dc, "v9.9.9")
+
+    def test_execute_service_init_requires_version(self):
+        with self.assertRaises(provisioning.ProvisionError) as ctx:
+            provisioning.execute(self.dc, "service_init")
+        self.assertIn("发布版本", str(ctx.exception))
+
+
+class ProvisionRetagTests(SimpleTestCase):
+    """kube 服务初始化：业务容器镜像 tag 替换（纯函数，不依赖数据库）。"""
+
+    def test_retag_workload_image(self):
+        dc = SimpleNamespace(
+            app=SimpleNamespace(system="order"),
+            image_registry="reg.example.com")
+        body = {
+            "kind": "Deployment",
+            "spec": {"template": {"spec": {"containers": [
+                {"name": "order",
+                 "image": "reg.example.com/order:latest"},
+                {"name": "filebeat", "image": "reg.example.com/filebeat:7"},
+            ]}}},
+        }
+        provisioning._retag_workload_image(body, dc, "v1.2.3")
+        containers = body["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(containers[0]["image"],
+                         "reg.example.com/order:v1.2.3")
+        # sidecar 容器不受影响
+        self.assertEqual(containers[1]["image"], "reg.example.com/filebeat:7")
+
+    def test_retag_fallback_by_image_prefix(self):
+        dc = SimpleNamespace(
+            app=SimpleNamespace(system="order"), image_registry="")
+        body = {
+            "kind": "StatefulSet",
+            "spec": {"template": {"spec": {"containers": [
+                {"name": "main", "image": "order:latest"},
+                {"name": "other", "image": "busybox:1"},
+            ]}}},
+        }
+        provisioning._retag_workload_image(body, dc, "v2")
+        containers = body["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(containers[0]["image"], "order:v2")
+        self.assertEqual(containers[1]["image"], "busybox:1")
+
+    def test_retag_ignores_non_workload(self):
+        dc = SimpleNamespace(
+            app=SimpleNamespace(system="order"),
+            image_registry="reg.example.com")
+        body = {"kind": "ConfigMap", "metadata": {"name": "c"}}
+        provisioning._retag_workload_image(body, dc, "v1")
+        self.assertEqual(body, {"kind": "ConfigMap",
+                                "metadata": {"name": "c"}})
+
+
+class ProvisionServerExecutorTests(SimpleTestCase):
+    """server 目标：配置文件采集、差异计算与下发管理。"""
+
+    def make_config(self):
+        return SimpleNamespace(
+            manage_config="[Unit]\nDescription=x\n", manage_type="systemd",
+            app=SimpleNamespace(system="order", release_type="server"))
+
+    def make_target(self):
+        return {"value": "10.0.0.1", "label": "app-01", "addr": "10.0.0.1",
+                "port": 22, "user": "root", "auth_type": "password",
+                "password": "p@ss", "key": "", "passphrase": "",
+                "become": ""}
+
+    def prepare(self):
+        workdir = tempfile.mkdtemp(prefix="provision-test-")
+        self.addCleanup(shutil.rmtree, workdir, True)
+        inventory, aliases = provisioning.write_inventory(
+            workdir, [self.make_target()])
+        return workdir, inventory, aliases
+
+    def test_inventory_keeps_secret_out_of_command(self):
+        workdir, inventory, _ = self.prepare()
+        with open(inventory, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("ansible_password", text)
+        self.assertIn("p@ss", text)
+        self.assertIn("10.0.0.1", text)
+
+    def test_read_compare_per_host(self):
+        deploy_config = self.make_config()
+        workdir, inventory, aliases = self.prepare()
+        with mock.patch.object(
+                provisioning, "run_ansible",
+                return_value='h0 | SUCCESS => {"changed": false}'), \
+                mock.patch.object(provisioning, "_read_fetched",
+                                  return_value="[Unit]\nDescription=y\n"):
+            rows = provisioning._read_server(
+                deploy_config, aliases, workdir, inventory,
+                "/etc/x.service", ["p@ss"])
+        self.assertEqual(rows[0]["status"], "success")
+        self.assertTrue(rows[0]["changed"])
+        self.assertIn("-Description=x", rows[0]["diff"])
+        self.assertIn("+Description=y", rows[0]["diff"])
+
+    def test_read_same_config_not_changed(self):
+        deploy_config = self.make_config()
+        workdir, inventory, aliases = self.prepare()
+        with mock.patch.object(
+                provisioning, "run_ansible",
+                return_value='h0 | SUCCESS => {"changed": false}'), \
+                mock.patch.object(provisioning, "_read_fetched",
+                                  return_value=deploy_config.manage_config):
+            rows = provisioning._read_server(
+                deploy_config, aliases, workdir, inventory,
+                "/etc/x.service", [])
+        self.assertFalse(rows[0]["changed"])
+        self.assertEqual(rows[0]["diff"], "")
+
+    def test_read_missing_file_marks_failed(self):
+        deploy_config = self.make_config()
+        workdir, inventory, aliases = self.prepare()
+        with mock.patch.object(
+                provisioning, "run_ansible",
+                return_value='h0 | FAILED! => {"msg": "not found"}'), \
+                mock.patch.object(provisioning, "_read_fetched",
+                                  return_value=None):
+            rows = provisioning._read_server(
+                deploy_config, aliases, workdir, inventory,
+                "/etc/x.service", [])
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertIn("not found", rows[0]["message"])
+
+    def test_read_scrubs_password_from_error(self):
+        deploy_config = self.make_config()
+        workdir, inventory, aliases = self.prepare()
+        with mock.patch.object(
+                provisioning, "run_ansible",
+                return_value='h0 | FAILED! => {"msg": "auth p@ss failed"}'), \
+                mock.patch.object(provisioning, "_read_fetched",
+                                  return_value=None):
+            rows = provisioning._read_server(
+                deploy_config, aliases, workdir, inventory,
+                "/etc/x.service", ["p@ss"])
+        self.assertNotIn("p@ss", rows[0]["message"])
+        self.assertIn(provisioning.MASK, rows[0]["message"])
+
+    def test_init_writes_and_manages_service(self):
+        deploy_config = self.make_config()
+        workdir, inventory, aliases = self.prepare()
+        outputs = ['h0 | SUCCESS => {"changed": true}',
+                   'h0 | SUCCESS => {"changed": true}']
+        with mock.patch.object(provisioning, "run_ansible",
+                               side_effect=outputs) as runner:
+            rows = provisioning._init_server(
+                deploy_config, aliases, workdir, inventory,
+                "/etc/systemd/system/order.service", "order", ["p@ss"])
+        self.assertEqual(rows[0]["status"], "success")
+        self.assertTrue(rows[0]["changed"])
+        modules = [call.args[2] for call in runner.call_args_list]
+        self.assertEqual(modules, ["copy", "systemd"])
+        self.assertIn("name=order", runner.call_args_list[1].args[3])
+        self.assertIn("enabled=yes", runner.call_args_list[1].args[3])
+
+    def test_init_manager_failure_hints_sudo(self):
+        deploy_config = self.make_config()
+        workdir, inventory, aliases = self.prepare()
+        outputs = ['h0 | SUCCESS => {"changed": true}',
+                   'h0 | FAILED! => {"msg": "Missing sudo password"}']
+        with mock.patch.object(provisioning, "run_ansible",
+                               side_effect=outputs):
+            rows = provisioning._init_server(
+                deploy_config, aliases, workdir, inventory,
+                "/etc/systemd/system/order.service", "order", [])
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertIn("提权", rows[0]["message"])
+
+    def test_supervisor_init_uses_shell(self):
+        deploy_config = self.make_config()
+        deploy_config.manage_type = "supervisor"
+        workdir, inventory, aliases = self.prepare()
+        outputs = ['h0 | SUCCESS => {"changed": true}',
+                   'h0 | SUCCESS => {"changed": true}']
+        with mock.patch.object(provisioning, "run_ansible",
+                               side_effect=outputs) as runner:
+            provisioning._init_server(
+                deploy_config, aliases, workdir, inventory,
+                "/etc/supervisor/conf.d/order.conf", "order", [])
+        self.assertEqual(runner.call_args_list[1].args[2], "shell")
+        self.assertIn("supervisorctl", runner.call_args_list[1].args[3])
+
+
+class ProvisionKubeExecutorTests(SimpleTestCase):
+    """kube 目标：live 对象规范化、比对与回写内容。"""
+
+    class FakeApiClient:
+        def sanitize_for_serialization(self, obj):
+            return obj
+
+    def make_config(self, yaml_text):
+        return SimpleNamespace(
+            manage_config="", manage_type="systemd", kube_cluster="c1",
+            manifest_docs=[{"kind": "Deployment", "name": "order",
+                            "yaml": yaml_text}])
+
+    def make_doc(self):
+        return ("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n"
+                "  name: order\n  labels:\n    app: order\nspec:\n"
+                "  replicas: 1\n")
+
+    def make_live(self):
+        return {
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "order", "namespace": "default",
+                         "labels": {"app": "order"}, "uid": "u",
+                         "resourceVersion": "9",
+                         "creationTimestamp": None},
+            "spec": {
+                "replicas": 1, "progressDeadlineSeconds": 600,
+                "template": {"metadata": {"creationTimestamp": None},
+                             "spec": {
+                                 "containers": [{"name": "order",
+                                                 "image": "x"}],
+                                 "restartPolicy": "Always"}}},
+            "status": {"readyReplicas": 1},
+        }
+
+    def test_compare_ignores_cluster_defaults(self):
+        deploy_config = self.make_config(self.make_doc())
+        target = {"kind": "Deployment", "name": "order",
+                  "namespace": "default"}
+        with mock.patch.object(provisioning, "_read_live",
+                               return_value=self.make_live()):
+            row = provisioning._read_kube(
+                deploy_config, target, self.FakeApiClient(),
+                "config_compare")
+        self.assertEqual(row["status"], "success")
+        self.assertFalse(row["changed"])
+        self.assertEqual(row["diff"], "")
+
+    def test_compare_reports_replica_change(self):
+        deploy_config = self.make_config(self.make_doc())
+        live = self.make_live()
+        live["spec"]["replicas"] = 2
+        target = {"kind": "Deployment", "name": "order",
+                  "namespace": "default"}
+        with mock.patch.object(provisioning, "_read_live", return_value=live):
+            row = provisioning._read_kube(
+                deploy_config, target, self.FakeApiClient(),
+                "config_compare")
+        self.assertTrue(row["changed"])
+        self.assertIn("replicas", row["diff"])
+
+    def test_compare_missing_resource(self):
+        deploy_config = self.make_config(self.make_doc())
+        target = {"kind": "Deployment", "name": "order",
+                  "namespace": "default"}
+        with mock.patch.object(provisioning, "_read_live",
+                               return_value=None):
+            row = provisioning._read_kube(
+                deploy_config, target, self.FakeApiClient(),
+                "config_compare")
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("不存在", row["message"])
+
+    def test_writeback_ignores_key_order_only(self):
+        """平台与集群内容一致、只是键顺序不同：不算变更，也不出 diff。"""
+        deploy_config = self.make_config(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n"
+            "  name: order\n  namespace: default\n  labels:\n"
+            "    app: order\n    system: order\nspec:\n"
+            "  replicas: 1\n  selector:\n    matchLabels:\n"
+            "      app: order\n")
+        live = {
+            "kind": "Deployment", "apiVersion": "apps/v1",
+            "spec": {"selector": {"matchLabels": {"app": "order"}},
+                     "replicas": 1},
+            "metadata": {"labels": {"system": "order", "app": "order"},
+                         "namespace": "default", "name": "order"},
+        }
+        target = {"kind": "Deployment", "name": "order",
+                  "namespace": "default"}
+        with mock.patch.object(provisioning, "_read_live", return_value=live):
+            row = provisioning._read_kube(
+                deploy_config, target, self.FakeApiClient(),
+                "config_writeback")
+        self.assertFalse(row["changed"], row["diff"])
+        self.assertEqual(row["diff"], "")
+
+    def test_writeback_detects_real_change_across_order(self):
+        """只有真实差异（replicas）时给出 diff，且 diff 里不含纯顺序噪声。"""
+        deploy_config = self.make_config(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n"
+            "  name: order\n  namespace: default\n  labels:\n"
+            "    app: order\nspec:\n  replicas: 1\n")
+        live = {
+            "kind": "Deployment", "apiVersion": "apps/v1",
+            "spec": {"replicas": 2},
+            "metadata": {"labels": {"app": "order"},
+                         "namespace": "default", "name": "order"},
+        }
+        target = {"kind": "Deployment", "name": "order",
+                  "namespace": "default"}
+        with mock.patch.object(provisioning, "_read_live", return_value=live):
+            row = provisioning._read_kube(
+                deploy_config, target, self.FakeApiClient(),
+                "config_writeback")
+        self.assertTrue(row["changed"])
+        added = [line for line in row["diff"].splitlines()
+                 if line.startswith("+") and not line.startswith("+++")]
+        removed = [line for line in row["diff"].splitlines()
+                   if line.startswith("-") and not line.startswith("---")]
+        self.assertEqual(added, ["+  replicas: 2"])
+        self.assertEqual(removed, ["-  replicas: 1"])
+
+    def test_writeback_uses_full_live_object(self):
+        deploy_config = self.make_config(self.make_doc())
+        target = {"kind": "Deployment", "name": "order",
+                  "namespace": "default"}
+        with mock.patch.object(provisioning, "_read_live",
+                               return_value=self.make_live()):
+            row = provisioning._read_kube(
+                deploy_config, target, self.FakeApiClient(),
+                "config_writeback")
+        self.assertTrue(row["changed"])
+        self.assertIn("progressDeadlineSeconds", row["writeback_yaml"])
+        self.assertNotIn("uid", row["writeback_yaml"])
+        self.assertNotIn("status:", row["writeback_yaml"])
+
+    def test_compare_masks_secret_values(self):
+        deploy_config = self.make_config(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n"
+            "data:\n  password: b2xk\n")
+        deploy_config.manifest_docs[0]["kind"] = "Secret"
+        deploy_config.manifest_docs[0]["name"] = "s"
+        live = {"apiVersion": "v1", "kind": "Secret",
+                "metadata": {"name": "s", "namespace": "default"},
+                "data": {"password": "bmV3"}, "type": "Opaque"}
+        target = {"kind": "Secret", "name": "s", "namespace": "default"}
+        with mock.patch.object(provisioning, "_read_live", return_value=live):
+            row = provisioning._read_kube(
+                deploy_config, target, self.FakeApiClient(),
+                "config_compare")
+        self.assertTrue(row["changed"])
+        self.assertNotIn("bmV3", row["actual"])
+        self.assertIn(provisioning.MASK, row["actual"])
+        self.assertIn("打码", row["message"])
+
+    def test_missing_cluster_credential_marks_all_failed(self):
+        deploy_config = self.make_config(self.make_doc())
+        docs = [{"kind": "Deployment", "name": "order",
+                 "namespace": "default"}]
+        with mock.patch(
+                "apps.secret.services.resolve_kube_credential",
+                return_value=(None, "缺少集群凭证")):
+            rows = provisioning._kube_items(
+                deploy_config, "config_compare", docs, "test")
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertIn("缺少集群凭证", rows[0]["message"])
+
+    def test_compare_secret_string_data_matches_live_base64(self):
+        """stringData 是只写字段：按 base64 归并到 data 后比对。"""
+        deploy_config = self.make_config(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n"
+            "stringData:\n  password: plain\n")
+        deploy_config.manifest_docs[0]["kind"] = "Secret"
+        deploy_config.manifest_docs[0]["name"] = "s"
+        live = {"apiVersion": "v1", "kind": "Secret",
+                "metadata": {"name": "s", "namespace": "default"},
+                "data": {"password": "cGxhaW4="}, "type": "Opaque"}
+        target = {"kind": "Secret", "name": "s", "namespace": "default"}
+        with mock.patch.object(provisioning, "_read_live", return_value=live):
+            row = provisioning._read_kube(
+                deploy_config, target, self.FakeApiClient(),
+                "config_compare")
+        self.assertEqual(row["status"], "success")
+        self.assertFalse(row["changed"], row["diff"])
+
+    def test_compare_secret_empty_string_data_not_changed(self):
+        """默认模板的 stringData: {} 不应被判为差异。"""
+        deploy_config = self.make_config(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n"
+            "type: Opaque\nstringData: {}\n")
+        deploy_config.manifest_docs[0]["kind"] = "Secret"
+        deploy_config.manifest_docs[0]["name"] = "s"
+        live = {"apiVersion": "v1", "kind": "Secret",
+                "metadata": {"name": "s", "namespace": "default"},
+                "type": "Opaque"}
+        target = {"kind": "Secret", "name": "s", "namespace": "default"}
+        with mock.patch.object(provisioning, "_read_live", return_value=live):
+            row = provisioning._read_kube(
+                deploy_config, target, self.FakeApiClient(),
+                "config_compare")
+        self.assertFalse(row["changed"], row["diff"])
+
+    class FakeApi:
+        def __init__(self):
+            self.created = None
+            self.replaced = None
+
+        def create_namespaced_deployment(self, namespace, body, **kwargs):
+            self.created = (namespace, body, kwargs)
+
+        def replace_namespaced_deployment(self, name, namespace, body,
+                                          **kwargs):
+            self.replaced = (name, namespace, body, kwargs)
+
+    def test_init_skips_replace_when_unchanged(self):
+        """已存在且内容一致：不再无脑 replace，动作幂等。"""
+        deploy_config = self.make_config(self.make_doc())
+        target = {"kind": "Deployment", "name": "order",
+                  "namespace": "default"}
+        api = self.FakeApi()
+        with mock.patch.object(provisioning, "_kube_api",
+                               return_value=(api, "deployment")), \
+                mock.patch.object(provisioning, "_read_live",
+                                  return_value=self.make_live()):
+            row = provisioning._init_kube(deploy_config, target, object())
+        self.assertEqual(row["status"], "success")
+        self.assertFalse(row["changed"])
+        self.assertIsNone(api.replaced)
+        self.assertIn("未做变更", row["log"])
+
+    def test_init_creates_when_missing(self):
+        deploy_config = self.make_config(self.make_doc())
+        target = {"kind": "Deployment", "name": "order",
+                  "namespace": "default"}
+        api = self.FakeApi()
+        with mock.patch.object(provisioning, "_kube_api",
+                               return_value=(api, "deployment")), \
+                mock.patch.object(provisioning, "_read_live",
+                                  return_value=None):
+            row = provisioning._init_kube(deploy_config, target, object())
+        self.assertEqual(row["status"], "success")
+        self.assertTrue(row["changed"])
+        self.assertIn("创建", row["log"])
+        self.assertIsNotNone(api.created)
+        self.assertEqual(api.created[0], "default")
+
+    def test_init_replaces_with_resource_version(self):
+        deploy_config = self.make_config(self.make_doc())
+        live = self.make_live()
+        live["spec"]["replicas"] = 3
+        target = {"kind": "Deployment", "name": "order",
+                  "namespace": "default"}
+        api = self.FakeApi()
+        with mock.patch.object(provisioning, "_kube_api",
+                               return_value=(api, "deployment")), \
+                mock.patch.object(provisioning, "_read_live",
+                                  return_value=live):
+            row = provisioning._init_kube(deploy_config, target, object())
+        self.assertEqual(row["status"], "success")
+        self.assertTrue(row["changed"])
+        self.assertIn("已更新", row["log"])
+        self.assertIsNotNone(api.replaced)
+        self.assertEqual(
+            api.replaced[2]["metadata"]["resourceVersion"], "9")
+
+    def test_init_rejects_ingress_without_rules(self):
+        """空 rules 的 Ingress 在 K8s 必被拒：提前给出可读原因。"""
+        deploy_config = self.make_config(
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\n"
+            "metadata:\n  name: web\nspec:\n  rules: []\n")
+        deploy_config.manifest_docs[0]["kind"] = "Ingress"
+        deploy_config.manifest_docs[0]["name"] = "web"
+        target = {"kind": "Ingress", "name": "web",
+                  "namespace": "default"}
+        api = self.FakeApi()
+        with mock.patch.object(provisioning, "_kube_api",
+                               return_value=(api, "ingress")), \
+                mock.patch.object(provisioning, "_read_live",
+                                  return_value=None):
+            with self.assertRaises(provisioning.ProvisionError) as ctx:
+                provisioning._init_kube(deploy_config, target, object())
+        self.assertIn("域名规则", str(ctx.exception))
+        self.assertIsNone(api.created)
+
+    def test_kube_error_includes_api_message(self):
+        from kubernetes.client.exceptions import ApiException
+
+        exc = ApiException(
+            status=422, reason="Unprocessable Entity",
+            http_resp=None)
+        exc.body = ('{"kind":"Status","message":"Ingress is invalid: '
+                    'either defaultBackend or rules must be specified"}')
+        message = provisioning._kube_error(exc)
+        self.assertIn("422", message)
+        self.assertIn("either defaultBackend", message)
+
+
+class ProvisionExecuteTests(SimpleTestCase):
+    """执行编排：回写落库、参数校验与结果结构。"""
+
+    def make_config(self, **overrides):
+        config = SimpleNamespace(
+            id=1, manage_type="systemd", manage_config="old\n",
+            kube_cluster="", origin="cn", env="test", manifest_docs=[],
+            app=SimpleNamespace(id=1, name="shop/order/server",
+                                system="order", project="shop",
+                                release_type="server"))
+        config.__dict__.update(overrides)
+        config.save = mock.Mock()
+        return config
+
+    def test_writeback_saves_first_successful_host(self):
+        deploy_config = self.make_config()
+        target = {"resource": "vm", "value": "10.0.0.1", "label": "app-01"}
+        rows = [{"target": "10.0.0.1", "target_label": "app-01",
+                 "status": "success", "changed": True, "expected": "old\n",
+                 "actual": "new\n", "diff": "x", "message": "", "log": ""}]
+        with mock.patch.object(provisioning, "resolve_server_targets",
+                               return_value=[target]), \
+                mock.patch.object(provisioning, "_server_items",
+                                  return_value=rows):
+            result = provisioning.execute(
+                deploy_config, "config_writeback")
+        self.assertTrue(result["saved"])
+        self.assertEqual(deploy_config.manage_config, "new\n")
+        deploy_config.save.assert_called_once()
+        self.assertEqual(result["summary"],
+                         {"total": 1, "success": 1, "failed": 0,
+                          "changed": 1})
+        self.assertIn("已回写", result["message"])
+
+    def test_writeback_same_content_not_saved(self):
+        deploy_config = self.make_config(manage_config="new\n")
+        target = {"resource": "vm", "value": "10.0.0.1", "label": "app-01"}
+        rows = [{"target": "10.0.0.1", "target_label": "app-01",
+                 "status": "success", "changed": False, "expected": "new\n",
+                 "actual": "new\n", "diff": "", "message": "", "log": ""}]
+        with mock.patch.object(provisioning, "resolve_server_targets",
+                               return_value=[target]), \
+                mock.patch.object(provisioning, "_server_items",
+                                  return_value=rows):
+            result = provisioning.execute(
+                deploy_config, "config_writeback")
+        self.assertFalse(result["saved"])
+        deploy_config.save.assert_not_called()
+        self.assertIn("无需回写", result["message"])
+
+    def test_invalid_action_rejected(self):
+        deploy_config = self.make_config()
+        with self.assertRaises(provisioning.ProvisionError):
+            provisioning.execute(deploy_config, "unknown")
+
+    def test_invalid_config_path_rejected(self):
+        deploy_config = self.make_config()
+        with mock.patch.object(provisioning, "resolve_server_targets",
+                               return_value=[{"resource": "vm",
+                                              "value": "10.0.0.1"}]):
+            with self.assertRaises(provisioning.ProvisionError):
+                provisioning.execute(deploy_config, "config_compare",
+                                     config_path="relative/path")
+
+    def test_missing_secret_key_returns_friendly_error(self):
+        """未配置 SECRET_ENCRYPTION_KEY 时返回可读错误而不是 500。"""
+        from django.core.exceptions import ImproperlyConfigured
+
+        deploy_config = self.make_config()
+        target = {"resource": "vm", "value": "10.0.0.1", "label": "app-01"}
+        with mock.patch.object(provisioning, "resolve_server_targets",
+                               return_value=[target]), \
+                mock.patch(
+                    "apps.secret.services.resolve_host_credential",
+                    side_effect=ImproperlyConfigured("未配置主密钥")):
+            with self.assertRaises(provisioning.ProvisionError) as ctx:
+                provisioning.execute(deploy_config, "config_compare")
+        self.assertIn("未配置主密钥", str(ctx.exception))
+
+    def test_kube_writeback_skips_unchanged_rows(self):
+        """语义一致（只是键顺序不同）时不再改写库里的资源文档。"""
+        original = "kind: Deployment\napiVersion: apps/v1\n"
+        deploy_config = self.make_config(
+            id=3, manifest_docs=[{"kind": "Deployment", "name": "order",
+                                  "yaml": original}],
+            app=SimpleNamespace(id=3, name="shop/order/kube",
+                                system="order", project="shop",
+                                release_type="kube"))
+        docs = [{"kind": "Deployment", "name": "order",
+                 "namespace": "default"}]
+        rows = [{"target": "Deployment/order",
+                 "target_label": "Deployment/order", "status": "success",
+                 "changed": False, "expected": original,
+                 "actual": original, "diff": "", "message": "", "log": "",
+                 "writeback_yaml": "apiVersion: apps/v1\nkind: Deployment\n"}]
+        with mock.patch.object(provisioning, "resolve_kube_docs",
+                               return_value=docs), \
+                mock.patch.object(provisioning, "_kube_items",
+                                  return_value=rows):
+            result = provisioning.execute(
+                deploy_config, "config_writeback")
+        self.assertFalse(result["saved"])
+        self.assertEqual(deploy_config.manifest_docs[0]["yaml"], original)
+        deploy_config.save.assert_not_called()
+
+    def test_kube_writeback_persists_manifest_docs(self):
+        deploy_config = self.make_config(
+            id=2, manifest_docs=[{"kind": "Deployment", "name": "order",
+                                  "yaml": "old"}],
+            app=SimpleNamespace(id=2, name="shop/order/kube",
+                                system="order", project="shop",
+                                release_type="kube"))
+        docs = [{"kind": "Deployment", "name": "order",
+                 "namespace": "default"}]
+        rows = [{"target": "Deployment/order",
+                 "target_label": "Deployment/order", "status": "success",
+                 "changed": True, "expected": "old", "actual": "new",
+                 "diff": "", "message": "", "log": "",
+                 "writeback_yaml": "apiVersion: apps/v1\nkind: Deployment\n"}]
+        with mock.patch.object(provisioning, "resolve_kube_docs",
+                               return_value=docs), \
+                mock.patch.object(provisioning, "_kube_items",
+                                  return_value=rows):
+            result = provisioning.execute(
+                deploy_config, "config_writeback")
+        self.assertTrue(result["saved"])
+        self.assertEqual(deploy_config.manifest_docs[0]["yaml"],
+                         "apiVersion: apps/v1\nkind: Deployment\n")
+        self.assertNotIn("writeback_yaml", result["results"][0])
+
+
+class ProvisionApiTests(APITestCase):
+    """应用配置初始化入口：上下文、权限与执行结果。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_superuser(
+            username="admin", password="admin123", nickname="管理员")
+        cls.user = User.objects.create_user(
+            username="user", password="user123", nickname="普通用户")
+        cls.app = AppConfig.objects.create(
+            name="shop/order/server", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="server", dev_language="java")
+        cls.deploy_config = AppDeployConfig.objects.create(
+            app=cls.app, origin="cn-north-4", env="test",
+            manage_type="systemd",
+            manage_config="[Unit]\nDescription=x\n")
+
+    def setUp(self):
+        self.client.force_authenticate(self.admin)
+
+    def test_context_returns_server_defaults(self):
+        targets = [{"resource": "vm", "value": "10.0.0.1",
+                    "label": "app-01"}]
+        with mock.patch.object(provisioning, "resolve_server_targets",
+                               return_value=targets):
+            resp = self.client.get(
+                f"/api/cicd/deploy-configs/{self.deploy_config.id}"
+                "/provision-context/")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        data = resp.data["data"]
+        self.assertEqual(data["release_type"], "server")
+        self.assertEqual(data["service_name"], "order")
+        self.assertEqual(data["config_path"],
+                         "/etc/systemd/system/order.service")
+        self.assertTrue(data["has_config"])
+        self.assertEqual(data["targets"], targets)
+
+    def test_context_returns_kube_docs(self):
+        app = AppConfig.objects.create(
+            name="shop/order/kube", project="shop", system="order",
+            git_url="https://git.example.com/shop/order.git",
+            release_type="kube", dev_language="java")
+        deploy_config = AppDeployConfig.objects.create(
+            app=app, origin="cn-north-4", env="test", kube_cluster="c1",
+            manifest_docs=[{
+                "kind": "Deployment", "name": "order",
+                "yaml": ("apiVersion: apps/v1\nkind: Deployment\n"
+                         "metadata:\n  name: order\n  namespace: shop\n")}])
+        resp = self.client.get(
+            f"/api/cicd/deploy-configs/{deploy_config.id}"
+            "/provision-context/")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        data = resp.data["data"]
+        self.assertEqual(data["release_type"], "kube")
+        self.assertEqual(data["docs"], [{"kind": "Deployment",
+                                         "name": "order",
+                                         "namespace": "shop"}])
+
+    def test_provision_requires_admin(self):
+        self.client.force_authenticate(self.user)
+        resp = self.client.post(
+            f"/api/cicd/deploy-configs/{self.deploy_config.id}/provision/",
+            {"action": "config_compare"}, format="json")
+        self.assertEqual(resp.status_code, 403, resp.data)
+
+    def test_provision_invalid_action_returns_400(self):
+        resp = self.client.post(
+            f"/api/cicd/deploy-configs/{self.deploy_config.id}/provision/",
+            {"action": "unknown"}, format="json")
+        self.assertEqual(resp.status_code, 400, resp.data)
+        self.assertIn("action", resp.data["message"])
+
+    def test_provision_compare_returns_results(self):
+        target = {"resource": "vm", "value": "10.0.0.1", "label": "app-01"}
+        rows = [{"target": "10.0.0.1", "target_label": "app-01",
+                 "status": "success", "changed": True, "expected": "a",
+                 "actual": "b", "diff": "-a\n+b", "message": "", "log": ""}]
+        with mock.patch.object(provisioning, "resolve_server_targets",
+                               return_value=[target]), \
+                mock.patch.object(provisioning, "_server_items",
+                                  return_value=rows):
+            resp = self.client.post(
+                f"/api/cicd/deploy-configs/{self.deploy_config.id}"
+                "/provision/",
+                {"action": "config_compare", "hosts": [target]},
+                format="json")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        data = resp.data["data"]
+        self.assertEqual(data["action"], "config_compare")
+        self.assertEqual(data["results"][0]["target"], "10.0.0.1")
+        self.assertEqual(data["summary"],
+                         {"total": 1, "success": 1, "failed": 0,
+                          "changed": 1})
+
+    def test_provision_writeback_updates_manage_config(self):
+        target = {"resource": "vm", "value": "10.0.0.1", "label": "app-01"}
+        rows = [{"target": "10.0.0.1", "target_label": "app-01",
+                 "status": "success", "changed": True, "expected": "old",
+                 "actual": "[Unit]\nDescription=online\n", "diff": "x",
+                 "message": "", "log": ""}]
+        with mock.patch.object(provisioning, "resolve_server_targets",
+                               return_value=[target]), \
+                mock.patch.object(provisioning, "_server_items",
+                                  return_value=rows):
+            resp = self.client.post(
+                f"/api/cicd/deploy-configs/{self.deploy_config.id}"
+                "/provision/",
+                {"action": "config_writeback"}, format="json")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        self.assertTrue(resp.data["data"]["saved"])
+        self.deploy_config.refresh_from_db()
+        self.assertEqual(self.deploy_config.manage_config,
+                         "[Unit]\nDescription=online\n")
+
+    def test_provision_remembers_service_settings(self):
+        """显式覆盖的服务名/路径落库；等于推导值时不落库。"""
+        target = {"resource": "vm", "value": "10.0.0.1", "label": "app-01"}
+        rows = [{"target": "10.0.0.1", "target_label": "app-01",
+                 "status": "success", "changed": False, "expected": "a",
+                 "actual": "a", "diff": "", "message": "", "log": ""}]
+
+        def run(config_path):
+            with mock.patch.object(provisioning, "resolve_server_targets",
+                                   return_value=[target]), \
+                    mock.patch.object(provisioning, "_server_items",
+                                      return_value=rows):
+                return self.client.post(
+                    f"/api/cicd/deploy-configs/{self.deploy_config.id}"
+                    "/provision/",
+                    {"action": "config_compare",
+                     "service_name": "shop-order",
+                     "config_path": config_path},
+                    format="json")
+
+        resp = run("/etc/systemd/system/shop-order.service")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        self.deploy_config.refresh_from_db()
+        self.assertEqual(self.deploy_config.service_name, "shop-order")
+        # 与推导值一致，保持空值以便管理方式/系统名变化后重新推导
+        self.assertEqual(self.deploy_config.config_path, "")
+
+        resp = run("/opt/conf/shop-order.service")
+        self.assertEqual(resp.data["code"], 0, resp.data)
+        self.deploy_config.refresh_from_db()
+        self.assertEqual(self.deploy_config.config_path,
+                         "/opt/conf/shop-order.service")
+        with mock.patch.object(provisioning, "resolve_server_targets",
+                               return_value=[target]):
+            resp = self.client.get(
+                f"/api/cicd/deploy-configs/{self.deploy_config.id}"
+                "/provision-context/")
+        self.assertEqual(resp.data["data"]["service_name"], "shop-order")
+        self.assertEqual(resp.data["data"]["config_path"],
+                         "/opt/conf/shop-order.service")
+
+    def test_switch_manage_type_clears_saved_settings(self):
+        """切换 systemd/supervisor 时清空已保存的路径，避免沿用旧推导值。"""
+        AppDeployConfig.objects.filter(pk=self.deploy_config.pk).update(
+            service_name="shop-order", config_path="/opt/x.service")
+        resp = self.client.patch(
+            f"/api/cicd/deploy-configs/{self.deploy_config.id}/",
+            {"manage_type": "supervisor"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["manage_type"], "supervisor")
+        self.deploy_config.refresh_from_db()
+        self.assertEqual(self.deploy_config.manage_type, "supervisor")
+        self.assertEqual(self.deploy_config.service_name, "")
+        self.assertEqual(self.deploy_config.config_path, "")

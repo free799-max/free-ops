@@ -148,12 +148,12 @@ metadata:
 {{% endif %}}
 """,
     "ingress": f"""\
+{{% if DOMAIN %}}\
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: "{_NAME}"
 {_NAMESPACE}{_indent(_LABELS, 2)}spec:
-{{% if DOMAIN %}}
   rules:
     - host: "{{{{ DOMAIN }}}}"
       http:
@@ -165,10 +165,7 @@ metadata:
                 name: "{_NAME}"
                 port:
                   number: {{{{ APP_PORT | default(CFG.ports | default([80]) | first, true) }}}}
-{{% else %}}
-  rules: []
-{{% endif %}}
-""",
+{{% endif %}}""",
     "configmap": f"""\
 apiVersion: v1
 kind: ConfigMap

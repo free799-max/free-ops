@@ -603,8 +603,10 @@ def _git_auth_url(git_url, config, credential=None):
 
 
 def list_git_refs(git_url):
-    """列出远程仓库的分支与标签，返回 {"branches": [...], "tags": [...]}。
+    """列出远程仓库的分支与标签，返回 {branches, tags, commits}。
 
+    commits 为 {ref 名: 完整 commit sha}，前端取前 8 位拼接镜像/部署包
+    版本号（{分支或tag}_{commit 前八位}）。
     凭据取自默认且启用的 GitConfig（无默认则取第一个启用的）：token/
     password 注入 http(s) 地址，ssh_key 写入临时文件并设
     GIT_SSH_COMMAND（用完删除）。凭据支持 secret://<id> 引用密钥库
@@ -662,17 +664,21 @@ def list_git_refs(git_url):
         detail = " ".join(detail.split())[:300]
         raise GitRefError(
             f"查询远程仓库失败：{detail or f'git 退出码 {proc.returncode}'}")
-    branches, tags = [], []
+    branches, tags, commits = [], [], {}
     for line in proc.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) != 2:
             continue
-        ref = parts[1]
+        sha, ref = parts
         if ref.startswith("refs/heads/"):
-            branches.append(ref[len("refs/heads/"):])
+            name = ref[len("refs/heads/"):]
+            branches.append(name)
+            commits[name] = sha
         elif ref.startswith("refs/tags/") and not ref.endswith("^{}"):
-            tags.append(ref[len("refs/tags/"):])
-    return {"branches": branches, "tags": tags}
+            name = ref[len("refs/tags/"):]
+            tags.append(name)
+            commits[name] = sha
+    return {"branches": branches, "tags": tags, "commits": commits}
 
 
 def sync_app_jenkins_job(app, old_name=None):
