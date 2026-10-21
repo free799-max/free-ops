@@ -383,14 +383,14 @@ const columns: DataTableColumns<AppConfig> = [
   {
     title: "项目",
     key: "project",
-    width: 200,
+    minWidth: 200,
     ellipsis: { tooltip: true },
     render: row => labeledText(projectLabels.value, row.project)
   },
   {
     title: "系统",
     key: "system",
-    width: 200,
+    minWidth: 200,
     ellipsis: { tooltip: true },
     render: row => labeledText(systemLabels.value, row.system)
   },
@@ -445,6 +445,7 @@ const columns: DataTableColumns<AppConfig> = [
     title: "构建环境",
     key: "build_version",
     width: 110,
+    ellipsis: { tooltip: true },
     render: row => row.build_version || "-"
   },
   {
@@ -457,7 +458,8 @@ const columns: DataTableColumns<AppConfig> = [
   {
     title: "关联流水线",
     key: "pipeline_name",
-    width: 140,
+    minWidth: 140,
+    ellipsis: { tooltip: true },
     render: row => row.pipeline_name || "-"
   },
   {
@@ -641,7 +643,7 @@ onMounted(() => {
       :loading="loading"
       :pagination="pagination"
       :bordered="false"
-      :scroll-x="1560"
+      :scroll-x="1550"
       striped
     />
 
