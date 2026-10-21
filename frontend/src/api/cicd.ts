@@ -398,6 +398,10 @@ export interface AppDeployConfig {
   restart_command: string;
   manage_type: "systemd" | "supervisor";
   manage_config: string;
+  /** 服务名称（systemd unit / supervisor program，空则自动推导） */
+  service_name: string;
+  /** 目标机上的远程配置文件路径（空则按管理方式推导） */
+  config_path: string;
   // kube 型
   image_registry: string;
   base_image: string;
@@ -509,6 +513,151 @@ export const updateDeployConfig = (
 
 export const deleteDeployConfig = (id: number) =>
   http.request<R>("delete", `${base}/deploy-configs/${id}/`);
+
+// ---------------- 应用初始化（配置比对 / 配置回写 / 服务初始化） ----------------
+
+/** 初始化动作 */
+export type ProvisionAction =
+  | "config_compare"
+  | "config_writeback"
+  | "service_init";
+
+export const PROVISION_ACTIONS: Array<{
+  key: ProvisionAction;
+  label: string;
+}> = [
+  { key: "config_compare", label: "配置比对" },
+  { key: "config_writeback", label: "配置回写" },
+  { key: "service_init", label: "服务初始化" }
+];
+
+/** server 型目标主机（按 CMDB 系统关联推导） */
+export interface ProvisionHostTarget {
+  resource: string;
+  value: string;
+  label?: string;
+}
+
+/** kube 型目标资源文档 */
+export interface ProvisionDocTarget {
+  kind: string;
+  name: string;
+  namespace?: string;
+}
+
+/** 服务初始化可选的发布计划（触发打包用） */
+export interface ProvisionPlan {
+  id: number;
+  name: string;
+  tag_branch: string;
+  status: string;
+}
+
+/** 已构建成功的发布版本（build 成功的发布记录） */
+export interface ProvisionVersion {
+  record_id: number;
+  plan_id: number;
+  plan_name: string;
+  tag_branch: string;
+  build_number: number | null;
+  build_url: string;
+  triggered_at: string;
+}
+
+/** 初始化弹窗上下文：默认服务名/路径与目标列表 */
+export interface ProvisionContext {
+  app: number;
+  app_name: string;
+  project: string;
+  system: string;
+  release_type: "server" | "kube";
+  origin: string;
+  env: string;
+  manage_type: "systemd" | "supervisor";
+  /** 默认服务名（systemd unit / supervisor program，可覆盖） */
+  service_name: string;
+  /** 默认远程配置文件路径（可覆盖） */
+  config_path: string;
+  /** 平台是否已有可下发的配置（server=配置文件，kube=资源清单） */
+  has_config: boolean;
+  targets: ProvisionHostTarget[];
+  docs: ProvisionDocTarget[];
+  kube_cluster: string;
+  /** 同 应用+区域+环境 的发布计划（服务初始化触发打包用） */
+  plans: ProvisionPlan[];
+  /** 已构建成功的发布版本（服务初始化必选） */
+  versions: ProvisionVersion[];
+}
+
+export type ProvisionItemStatus = "success" | "failed";
+
+/** 单目标执行结果：server=每台主机，kube=每个资源文档 */
+export interface ProvisionResultItem {
+  /** 主机标识值 或 kind/name */
+  target: string;
+  target_label: string;
+  status: ProvisionItemStatus;
+  /** 比对类：是否有差异；初始化类：是否发生变更 */
+  changed: boolean;
+  /** 平台配置（回写时为被覆盖前的旧值） */
+  expected: string;
+  /** 线上配置（Secret 值已打码） */
+  actual: string;
+  /** unified diff 文本，无差异为空 */
+  diff: string;
+  message: string;
+  log: string;
+}
+
+export interface ProvisionSummary {
+  total: number;
+  success: number;
+  failed: number;
+  /** 比对类=有差异目标数；初始化类=发生变更目标数 */
+  changed: number;
+}
+
+export interface ProvisionResult {
+  action: ProvisionAction;
+  action_label: string;
+  release_type: "server" | "kube";
+  summary: ProvisionSummary;
+  message: string;
+  /** 配置回写是否写入了数据库 */
+  saved: boolean;
+  results: ProvisionResultItem[];
+}
+
+export const getProvisionContext = (deployConfigId: number) =>
+  http.get<R<ProvisionContext>, any>(
+    `${base}/deploy-configs/${deployConfigId}/provision-context/`
+  );
+
+/** 执行初始化动作：默认对全部目标执行（hosts / docs 不传即全量）
+ *
+ * server 型需带 service_name / config_path；service_init 需带 tag_branch
+ * （已构建成功的发布版本），build_version 为构建产物版本号
+ * （{分支或tag}_{commit 前八位}，kube 型下发前替换业务容器镜像 tag，
+ * 缺省用 tag_branch）。多台主机依次通过 ansible 采集/下发，耗时可能
+ * 超过默认 10s，这里单独放宽到 180s（后端 ansible 总超时为 120s）。
+ */
+export const runProvision = (
+  deployConfigId: number,
+  data: {
+    action: ProvisionAction;
+    hosts?: ProvisionHostTarget[];
+    docs?: ProvisionDocTarget[];
+    service_name?: string;
+    config_path?: string;
+    tag_branch?: string;
+    build_version?: string;
+  }
+) =>
+  http.post<R<ProvisionResult>, any>(
+    `${base}/deploy-configs/${deployConfigId}/provision/`,
+    { data },
+    { timeout: 180000 }
+  );
 
 // ---------------- 构建区域 ----------------
 
@@ -1366,9 +1515,10 @@ export const getReleaseRecordLog = (id: number, start = 0) =>
 
 /** 拉取应用 Git 仓库的分支与标签列表；失败时 400 带中文 message */
 export const getAppGitRefs = (id: number) =>
-  http.get<R<{ branches: string[]; tags: string[] }>, any>(
-    `${base}/app-configs/${id}/git-refs/`
-  );
+  http.get<
+    R<{ branches: string[]; tags: string[]; commits: Record<string, string> }>,
+    any
+  >(`${base}/app-configs/${id}/git-refs/`);
 
 // ---------------- 对象存储 ----------------
 

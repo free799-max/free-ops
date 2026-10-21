@@ -336,6 +336,12 @@ async function saveEditor() {
         <n-descriptions-item label="重启命令">
           {{ deployConfig.restart_command || "-" }}
         </n-descriptions-item>
+        <n-descriptions-item label="服务名称">
+          {{ deployConfig.service_name || "按系统名推导" }}
+        </n-descriptions-item>
+        <n-descriptions-item label="配置文件路径">
+          {{ deployConfig.config_path || "按管理方式推导" }}
+        </n-descriptions-item>
         <n-descriptions-item :label="manageConfigField.label" :span="2">
           <span class="cfg-value">
             <n-tooltip :theme-overrides="tipOverrides">
