@@ -197,6 +197,14 @@ class AppDeployConfig(models.Model):
         "配置文件", blank=True, default="",
         help_text="systemd unit 或 supervisor 配置文件内容；发布时写入 "
                   "/etc/systemd/system/ 或 /etc/supervisor/conf.d/")
+    service_name = models.CharField(
+        "服务名称", max_length=128, blank=True, default="",
+        help_text="systemd unit / supervisor program 名；空则按 CMDB 系统名"
+                  "推导，配置初始化时写回")
+    config_path = models.CharField(
+        "配置文件路径", max_length=512, blank=True, default="",
+        help_text="目标机上的远程配置文件路径；空则按管理方式推导，"
+                  "配置初始化时写回")
     # kube 型
     image_registry = models.CharField("镜像仓库", max_length=255, blank=True,
                                       default="")

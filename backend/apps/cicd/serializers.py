@@ -288,7 +288,7 @@ class AppDeployConfigSerializer(serializers.ModelSerializer):
         fields = [
             "id", "app", "origin", "env", "deploy_targets", "build_command",
             "packet_path", "release_path", "restart_command", "manage_type",
-            "manage_config", "image_registry",
+            "manage_config", "service_name", "config_path", "image_registry",
             "base_image",
             "kube_cluster", "replicas",
             "ports", "manifest_docs",
@@ -302,6 +302,15 @@ class AppDeployConfigSerializer(serializers.ModelSerializer):
             return obj.deploy_targets or []
         from .services import resolve_system_deploy_targets
         return resolve_system_deploy_targets(obj.app.system)
+
+    def validate(self, attrs):
+        """切换管理方式时清空已保存的服务名/路径，让推导值重新生效。"""
+        manage_type = attrs.get("manage_type")
+        if (manage_type and self.instance is not None
+                and manage_type != self.instance.manage_type):
+            attrs.setdefault("service_name", "")
+            attrs.setdefault("config_path", "")
+        return attrs
 
 
 class GitConfigSerializer(serializers.ModelSerializer):
