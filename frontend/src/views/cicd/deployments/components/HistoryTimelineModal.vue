@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import dayjs from "dayjs";
+import type { TagProps } from "naive-ui";
 import {
   getReleaseRecordHistory,
   type ReleaseRecord,
@@ -27,13 +28,13 @@ const ENV_LABELS: Record<string, string> = {
 
 const STATUS_META: Record<
   ReleaseRecordStatus,
-  { label: string; color: string }
+  { label: string; color: string; type: TagProps["type"] }
 > = {
-  pending: { label: "排队中", color: "#d48806" },
-  running: { label: "执行中", color: "#1677ff" },
-  success: { label: "成功", color: "#18a058" },
-  failed: { label: "失败", color: "#d03050" },
-  unknown: { label: "未知", color: "#909399" }
+  pending: { label: "排队中", color: "#f0a020", type: "warning" },
+  running: { label: "执行中", color: "#2080f0", type: "info" },
+  success: { label: "成功", color: "#18a058", type: "success" },
+  failed: { label: "失败", color: "#d03050", type: "error" },
+  unknown: { label: "未知", color: "#909399", type: "default" }
 };
 
 const loading = ref(false);
@@ -92,9 +93,30 @@ watch(
     @update:show="emit('update:show', $event)"
   >
     <div v-if="record" class="scope">
-      {{ record.project }} / {{ record.system }} ·
-      {{ record.origin || "-" }} ·
-      {{ ENV_LABELS[record.env] || record.env || "-" }} 环境
+      <span class="scope-item">
+        <span class="scope-label">项目</span>
+        <span class="scope-value" :title="record.project || '-'">
+          {{ record.project || "-" }}
+        </span>
+      </span>
+      <span class="scope-item">
+        <span class="scope-label">系统</span>
+        <span class="scope-value" :title="record.system || '-'">
+          {{ record.system || "-" }}
+        </span>
+      </span>
+      <span class="scope-item">
+        <span class="scope-label">区域</span>
+        <span class="scope-value" :title="record.origin || '-'">
+          {{ record.origin || "-" }}
+        </span>
+      </span>
+      <span class="scope-item">
+        <span class="scope-label">环境</span>
+        <span class="scope-value">
+          {{ ENV_LABELS[record.env] || record.env || "-" }}
+        </span>
+      </span>
     </div>
 
     <n-spin :show="loading">
@@ -107,20 +129,23 @@ watch(
         >
           <span
             class="tl-dot"
-            :style="{ background: STATUS_META[rec.status]?.color || '#909399' }"
+            :style="{
+              background: STATUS_META[rec.status]?.color || '#909399',
+              '--status-color': STATUS_META[rec.status]?.color || '#909399'
+            }"
           />
           <div class="tl-card">
             <div class="tl-head">
               <span class="version">{{ rec.tag_branch || "-" }}</span>
               <span class="action">{{ rec.action_label }}</span>
-              <span
+              <n-tag
                 class="status"
-                :style="{
-                  color: STATUS_META[rec.status]?.color || '#909399'
-                }"
+                size="small"
+                :bordered="false"
+                :type="STATUS_META[rec.status]?.type || 'default'"
               >
                 {{ STATUS_META[rec.status]?.label || rec.status }}
-              </span>
+              </n-tag>
               <span v-if="rec.id === currentId" class="current-badge">
                 当前
               </span>
@@ -140,9 +165,38 @@ watch(
 
 <style scoped>
 .scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  align-items: center;
+  padding: 7px 10px;
   margin-bottom: 14px;
   font-size: 12px;
+  line-height: 18px;
+  background: var(--bg-page);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.scope-item {
+  display: inline-flex;
+  min-width: 0;
+  gap: 4px;
+  align-items: baseline;
+}
+
+.scope-label {
+  flex-shrink: 0;
   color: var(--text-muted);
+}
+
+.scope-value {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 500;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .timeline {
@@ -155,18 +209,18 @@ watch(
 .tl-item {
   position: relative;
   display: flex;
-  padding: 0 0 14px 18px;
+  padding: 0 0 14px 26px;
 }
 
-/* 节点间的竖线 */
+/* 节点间的竖线：贯穿卡片间距，与下一个节点衔接 */
 .tl-item::before {
   position: absolute;
-  top: 16px;
-  bottom: -2px;
-  left: 9px;
-  width: 2px;
+  top: 22px;
+  bottom: -22px;
+  left: 9.5px;
+  width: 1px;
   content: "";
-  background: var(--border);
+  background: color-mix(in srgb, var(--border) 75%, transparent);
 }
 
 .tl-item:last-child::before {
@@ -175,14 +229,15 @@ watch(
 
 .tl-dot {
   position: absolute;
-  top: 8px;
+  top: 17px;
   left: 5px;
   z-index: 1;
   width: 10px;
   height: 10px;
-  border: 2px solid var(--n-color, #fff);
+  border: 2px solid #fff;
   border-radius: 50%;
-  box-shadow: 0 0 0 2px var(--border);
+  box-shadow: 0 0 0 2px
+    color-mix(in srgb, var(--status-color, #909399) 18%, transparent);
 }
 
 .tl-item.is-current .tl-dot {

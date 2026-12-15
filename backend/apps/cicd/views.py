@@ -8,9 +8,10 @@ from django.db.models import Count, Q
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import IsAdminUser
+from rest_framework.permissions import IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 
+from .permissions import IsAdminOrProjectMember
 from .models import (
     AppConfig,
     AppContainerTemplate,
@@ -1124,6 +1125,8 @@ class ReleasePlanViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ("list", "retrieve"):
             return super().get_permissions()
+        if self.action in ("create", "execute"):
+            return [IsAuthenticated(), IsAdminOrProjectMember()]
         return [IsAdminUser()]
 
     def perform_create(self, serializer):
@@ -1202,7 +1205,48 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
         if self.action in ("list", "retrieve", "log", "deploy_context",
                            "history"):
             return super().get_permissions()
+        if self.action in ("cancel", "refresh"):
+            return [IsAuthenticated(), IsAdminOrProjectMember()]
         return [IsAdminUser()]
+
+    def list(self, request, *args, **kwargs):
+        from django.utils import timezone
+
+        from .jenkins import JenkinsClient, JenkinsError
+
+        queryset = self.filter_queryset(self.get_queryset())
+        page = self.paginate_queryset(queryset)
+        records = page if page is not None else queryset
+        for record in records:
+            if record.status not in ("pending", "running"):
+                continue
+            if not record.jenkins_queue_url and not record.jenkins_build_url:
+                continue
+            plan = record.plan
+            pipeline = plan.pipeline if plan.pipeline_id else plan.app.pipeline
+            instance = pipeline.jenkins_instance if pipeline else None
+            if instance is None:
+                continue
+            client = JenkinsClient(instance)
+            try:
+                if record.jenkins_build_url:
+                    self._refresh_build(record, client)
+                else:
+                    self._refresh_queue(record, client)
+            except JenkinsError as e:
+                if "HTTP 404" not in str(e):
+                    continue
+                record.status = "unknown"
+                record.message = f"Jenkins 记录不存在：{e}"
+            record.finished_at = record.finished_at or (
+                timezone.now() if record.status in self.TERMINAL_STATUS
+                else None)
+            record.save()
+
+        serializer = self.get_serializer(records, many=True)
+        if page is not None:
+            return self.get_paginated_response(serializer.data)
+        return Response(serializer.data)
 
     @action(detail=True, methods=["get"])
     def history(self, request, pk=None):

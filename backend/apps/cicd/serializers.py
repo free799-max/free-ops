@@ -318,6 +318,10 @@ class GitConfigSerializer(serializers.ModelSerializer):
         source="created_by.username", read_only=True, default=None
     )
     callback_url = serializers.SerializerMethodField()
+    credential = serializers.CharField(
+        write_only=True, required=False, allow_blank=True)
+    credential_secret_id = serializers.SerializerMethodField()
+    has_credential = serializers.SerializerMethodField()
     webhook_events = serializers.ListField(
         child=serializers.CharField(max_length=64), required=False
     )
@@ -326,10 +330,10 @@ class GitConfigSerializer(serializers.ModelSerializer):
         model = GitConfig
         fields = [
             "id", "name", "provider", "base_url", "auth_type", "username",
-            "credential", "description", "is_default", "is_active",
-            "webhook_enabled", "webhook_secret", "webhook_events",
-            "callback_url", "created_by", "created_by_name",
-            "created_at", "updated_at",
+            "credential", "credential_secret_id", "has_credential",
+            "description", "is_default", "is_active", "webhook_enabled",
+            "webhook_secret", "webhook_events", "callback_url", "created_by",
+            "created_by_name", "created_at", "updated_at",
         ]
         read_only_fields = ["created_by"]
 
@@ -340,12 +344,43 @@ class GitConfigSerializer(serializers.ModelSerializer):
         path = f"/api/cicd/git-configs/{obj.pk}/callback/"
         return request.build_absolute_uri(path) if request else path
 
+    def get_credential_secret_id(self, obj):
+        from apps.secret.services import resolve_secret_ref
+
+        return resolve_secret_ref(obj.credential or "")
+
+    def get_has_credential(self, obj):
+        return bool(obj.credential)
+
     def validate(self, attrs):
         auth_type = attrs.get(
             "auth_type", self.instance.auth_type if self.instance else "token")
         username = attrs.get(
             "username", self.instance.username if self.instance else "")
-        if auth_type == "password" and not username:
+        credential = attrs.get(
+            "credential", self.instance.credential if self.instance else "")
+        from apps.secret.services import resolve_secret_ref
+
+        secret_id = resolve_secret_ref(credential)
+        if secret_id is not None:
+            from apps.secret.models import Secret
+
+            secret = Secret.objects.filter(pk=secret_id).first()
+            if secret is None:
+                raise serializers.ValidationError(
+                    {"credential": "引用的认证凭据不存在"})
+            accepted_types = {
+                "token": {"api_token"},
+                "password": {"password", "account_password"},
+                "ssh_key": {"ssh_key"},
+            }
+            if secret.secret_type not in accepted_types[auth_type]:
+                raise serializers.ValidationError(
+                    {"credential": "认证方式与认证凭据类型不匹配"})
+            if auth_type == "password" and not secret.username:
+                raise serializers.ValidationError(
+                    {"credential": "用户名密码方式的认证凭据需配置用户名"})
+        elif auth_type == "password" and not username:
             raise serializers.ValidationError("用户名密码方式需填写用户名")
         return attrs
 

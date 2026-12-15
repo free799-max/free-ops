@@ -1061,7 +1061,10 @@ export interface GitConfig {
   base_url: string;
   auth_type: "token" | "password" | "ssh_key";
   username: string;
-  credential: string;
+  /** 只写：创建或更换认证凭据时提交 secret://<id> */
+  credential?: string;
+  credential_secret_id: number | null;
+  has_credential: boolean;
   description: string;
   is_default: boolean;
   is_active: boolean;
@@ -1086,6 +1089,9 @@ export const getGitConfigs = (params?: {
     `${base}/git-configs/`,
     { params }
   );
+
+export const getGitConfig = (id: number) =>
+  http.get<R<GitConfig>, any>(`${base}/git-configs/${id}/`);
 
 export const createGitConfig = (data: Partial<GitConfig>) =>
   http.post<R<GitConfig>, any>(`${base}/git-configs/`, { data });

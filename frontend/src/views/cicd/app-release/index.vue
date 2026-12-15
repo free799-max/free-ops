@@ -1347,11 +1347,16 @@ onMounted(() => {
     <n-modal
       v-model:show="actionDialog"
       preset="card"
-      class="app-release-dialog"
+      class="app-release-dialog action-dialog"
       :title="ACTION_MAP[actionType].label"
-      style="width: 560px"
+      style="width: 460px; max-width: calc(100vw - 32px)"
     >
-      <n-form size="small" label-placement="left" label-width="80px">
+      <n-form
+        size="small"
+        label-placement="left"
+        label-width="80px"
+        :show-feedback="false"
+      >
         <n-form-item label="部署版本">
           <!-- 生产打包/发布：固定为发布单版本，不可改 -->
           <n-input
@@ -1409,7 +1414,7 @@ onMounted(() => {
             :loading="actionSaving"
             @click="confirmAction"
           >
-            确认{{ ACTION_MAP[actionType].label }}
+            确认{{ actionType === "release" ? "" : ACTION_MAP[actionType].label }}
           </n-button>
         </div>
       </template>
@@ -1631,8 +1636,13 @@ onMounted(() => {
                       </n-tooltip>
                       <span class="rail-line" />
                     </div>
-                    <!-- 状态文字：节点颜色不单独表意，文字按状态着色 -->
-                    <span class="status-text">
+                    <!-- 状态标签：与部署记录列表使用同一套语义色 -->
+                    <n-tag
+                      class="status-text"
+                      size="small"
+                      :bordered="false"
+                      :type="STATUS_TAG_TYPE[rec.status] || 'default'"
+                    >
                       {{
                         (RECORD_STATUS_MAP[rec.status] || { label: rec.status })
                           .label
@@ -1642,7 +1652,7 @@ onMounted(() => {
                         icon="ri:error-warning-line"
                         class="status-warn"
                       />
-                    </span>
+                    </n-tag>
                     <!-- 构建编号：有 Jenkins 地址时整号即链接 -->
                     <n-a
                       v-if="rec.jenkins_build_url && rec.jenkins_build_number"
@@ -2079,13 +2089,13 @@ onMounted(() => {
 }
 
 .record-row.is-pending .rail-node {
-  color: #d48806;
-  background: rgb(250 140 22 / 12%);
+  color: #f0a020;
+  background: rgb(240 160 32 / 12%);
 }
 
 .record-row.is-running .rail-node {
-  color: #1677ff;
-  background: rgb(22 119 255 / 10%);
+  color: #2080f0;
+  background: rgb(32 128 240 / 10%);
   animation: node-pulse 1.6s ease-out infinite;
 }
 
@@ -2099,7 +2109,7 @@ onMounted(() => {
   background: rgb(208 48 80 / 10%);
 }
 
-/* 状态文字：节点颜色不单独表意，文字按状态着色，固定列宽 */
+/* 状态标签：使用通用语义色，固定列宽保持记录行对齐 */
 .status-text {
   display: inline-flex;
   flex-shrink: 0;
@@ -2108,27 +2118,10 @@ onMounted(() => {
   width: 56px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--text-muted);
-}
-
-.record-row.is-pending .status-text {
-  color: #d48806;
-}
-
-.record-row.is-running .status-text {
-  color: #1677ff;
-}
-
-.record-row.is-success .status-text {
-  color: #18a058;
-}
-
-.record-row.is-failed .status-text {
-  color: #d03050;
 }
 
 .status-warn {
-  color: #fa8c16;
+  color: #f0a020;
 }
 
 /* 操作人：弱化标签 + 名字，固定列宽对齐 */
@@ -2373,6 +2366,35 @@ onMounted(() => {
 .app-release-dialog .n-input,
 .app-release-dialog .n-base-selection {
   font-size: 13px;
+}
+
+.action-dialog .n-card-header {
+  padding: 14px 20px 10px;
+}
+
+.action-dialog .n-card__content {
+  padding: 8px 20px 4px;
+}
+
+.action-dialog .n-card__footer {
+  padding: 0 20px 14px;
+}
+
+.action-dialog .n-form-item {
+  margin-bottom: 0;
+}
+
+.action-dialog .n-form-item + .n-form-item {
+  margin-top: 12px;
+}
+
+.action-dialog .dialog-footer {
+  gap: 8px;
+}
+
+.action-dialog .dialog-footer .n-button {
+  --n-font-size: 15px;
+  font-size: 15px;
 }
 
 /* 机器弹层内容 teleport 到 body，需全局样式 */

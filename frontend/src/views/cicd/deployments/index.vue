@@ -494,7 +494,11 @@ onBeforeUnmount(() => {
         >
           <template #trigger>
             <n-badge :value="advCount" :show="advCount > 0" :offset="[-4, 0]">
-              <n-button size="small" quaternary :render-icon="() => h(FilterIcon)">
+              <n-button
+                size="small"
+                quaternary
+                :render-icon="() => h(FilterIcon)"
+              >
                 更多筛选
               </n-button>
             </n-badge>
@@ -532,12 +536,7 @@ onBeforeUnmount(() => {
         >
           查询
         </n-button>
-        <n-button
-          size="small"
-          quaternary
-          :render-icon="() => h(ResetIcon)"
-          @click="reset"
-        >
+        <n-button size="small" :render-icon="() => h(ResetIcon)" @click="reset">
           重置
         </n-button>
       </div>
@@ -606,7 +605,7 @@ onBeforeUnmount(() => {
 .toolbar-actions {
   display: flex;
   flex-shrink: 0;
-  gap: 4px;
+  gap: 8px;
   align-items: center;
   margin-left: auto;
 }
@@ -620,8 +619,7 @@ onBeforeUnmount(() => {
 }
 
 .version-text {
-  font-family:
-    "JetBrains Mono", "Fira Code", Consolas, Monaco, monospace;
+  font-family: "JetBrains Mono", "Fira Code", Consolas, Monaco, monospace;
   font-weight: 600;
 }
 

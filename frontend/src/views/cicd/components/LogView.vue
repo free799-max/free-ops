@@ -44,17 +44,31 @@ function splitTimestamp(line: string): { ts: string; text: string } {
   return { ts, text: line.slice(m[0].length) };
 }
 
-/** 参考 veops 日志着色：阶段标题青、流水线步骤灰、命令蓝、INFO 绿、WARN 黄、ERROR 红 */
+/** 参考 veops 日志着色：阶段标题青、流水线步骤灰、命令蓝、INFO 绿、WARN 黄、ERROR 红；
+ * 同时识别 Ansible 原生输出格式（PLAY / TASK / ok / changed / skipping / fatal / RECAP）。 */
 function detect(line: string) {
   if (/\[Pipeline\] (stage|\{ \()/.test(line) || line.startsWith("[STAGE]"))
     return "stage";
   if (line.includes("[Pipeline]")) return "pipe";
+
+  // Ansible 控制台输出
+  if (line.startsWith("PLAY RECAP")) return "recap";
+  if (line.startsWith("PLAY [")) return "play";
+  if (line.startsWith("TASK [")) return "task";
+  if (/^\s*ok: /.test(line)) return "success";
+  if (/^\s*changed: /.test(line)) return "changed";
+  if (/^\s*skipping: /.test(line)) return "skip";
+  if (/^\s*fatal: /.test(line)) return "error";
+  if (/^\s*included: /.test(line)) return "info";
+  if (/^[^\s:]+ : ok=\d+/.test(line)) return "recap";
+
   if (line.includes("ERROR") || line.startsWith("ERROR")) return "error";
   if (line.includes("WARN") || line.includes("Warning")) return "warning";
   if (line.startsWith("[CHANGED]")) return "info";
   if (line.startsWith("[OK]")) return "success";
   if (line.startsWith("+") || line.includes("> git") || line.includes("+ git"))
     return "info";
+  if (line.startsWith("$ ")) return "info";
   if (line.includes("INFO") || line.includes("started")) return "success";
   return "normal";
 }
@@ -125,8 +139,27 @@ function detect(line: string) {
   color: #569cd6;
 }
 
+.log-line-play,
+.log-line-task {
+  color: #e8e8e8;
+  font-weight: 600;
+}
+
+.log-line-recap {
+  color: #4ec9b0;
+  font-weight: 600;
+}
+
 .log-line-success {
   color: #75c451;
+}
+
+.log-line-changed {
+  color: #d7ba7d;
+}
+
+.log-line-skip {
+  color: #56b6c2;
 }
 
 .log-line-warning {

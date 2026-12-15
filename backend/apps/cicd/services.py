@@ -572,31 +572,31 @@ class GitRefError(Exception):
     """查询远程 Git 仓库分支/标签失败，message 可直接展示（不含凭据）。"""
 
 
-def _git_auth_url(git_url, config, credential=None):
+def _git_auth_url(git_url, config, credential=None, username=None):
     """把凭据注入 http(s) 仓库地址；不适用于 http(s) 时原样返回。
 
     credential 为已解析（secret:// 引用解密后）的凭据，缺省取
-    config.credential。返回的地址含明文凭据，仅用于子进程调用，
-    不得写日志或错误消息。
+    config.credential；username 缺省取 config.username。返回的地址含明文
+    凭据，仅用于子进程调用，不得写日志或错误消息。
     """
     from urllib.parse import quote
 
     if not git_url.startswith(("http://", "https://")):
         return git_url
     credential = config.credential if credential is None else credential
+    username = config.username if username is None else username
     if not credential:
         return git_url
     scheme, rest = git_url.split("://", 1)
     if config.auth_type == "token":
-        if config.username:
-            auth = f"{quote(config.username, safe='')}:{quote(credential, safe='')}"
+        if username:
+            auth = f"{quote(username, safe='')}:{quote(credential, safe='')}"
         elif config.provider == "gitlab":
             auth = f"oauth2:{quote(credential, safe='')}"
         else:
             auth = quote(credential, safe="")
     elif config.auth_type == "password":
-        auth = (f"{quote(config.username, safe='')}:"
-                f"{quote(credential, safe='')}")
+        auth = f"{quote(username, safe='')}:{quote(credential, safe='')}"
     else:
         return git_url
     return f"{scheme}://{auth}@{rest}"
@@ -609,15 +609,15 @@ def list_git_refs(git_url):
     版本号（{分支或tag}_{commit 前八位}）。
     凭据取自默认且启用的 GitConfig（无默认则取第一个启用的）：token/
     password 注入 http(s) 地址，ssh_key 写入临时文件并设
-    GIT_SSH_COMMAND（用完删除）。凭据支持 secret://<id> 引用密钥库
-    （此处解密并写 use 审计），只用于子进程，不出现在错误消息里。
-    失败抛 GitRefError。
+    GIT_SSH_COMMAND（用完删除）。凭据支持 secret://<id> 引用密钥库，
+    密码认证同时读取凭据中的账号；此处解密并写 use 审计，只用于子进程，
+    不出现在错误消息里。失败抛 GitRefError。
     """
     import os
     import subprocess
     import tempfile
 
-    from apps.secret.services import resolve_value
+    from apps.secret.services import resolve_secret_ref, resolve_value
 
     from .models import GitConfig
 
@@ -628,10 +628,20 @@ def list_git_refs(git_url):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     key_path = None
     if config is not None:
+        raw_credential = config.credential or ""
+        username = config.username
+        secret_id = resolve_secret_ref(raw_credential)
         try:
             credential = resolve_value(
-                config.credential or "",
-                source=f"cicd:git:{config.id}") if config.credential else ""
+                raw_credential,
+                source=f"cicd:git:{config.id}") if raw_credential else ""
+            if secret_id is not None and config.auth_type == "password":
+                from apps.secret.models import Secret
+
+                secret = Secret.objects.filter(pk=secret_id).first()
+                username = secret.username if secret else ""
+                if not username:
+                    raise ValueError("用户名密码认证所引用的凭据未配置用户名")
         except ValueError as e:
             raise GitRefError(str(e)) from None
         if config.auth_type == "ssh_key" and credential \
@@ -646,7 +656,7 @@ def list_git_refs(git_url):
                 f"ssh -i {key_path} -o BatchMode=yes"
                 " -o StrictHostKeyChecking=no")
         else:
-            url = _git_auth_url(git_url, config, credential)
+            url = _git_auth_url(git_url, config, credential, username)
     try:
         proc = subprocess.run(
             ["git", "ls-remote", "--heads", "--tags", url],

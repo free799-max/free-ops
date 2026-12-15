@@ -223,6 +223,7 @@ export interface UpdateSecretPayload {
 export interface AccessLogQuery {
   /** 凭证名称模糊搜索 */
   search?: string;
+  secret?: number;
   action?: SecretAction;
   page?: number;
   page_size?: number;

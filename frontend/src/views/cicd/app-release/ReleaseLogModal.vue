@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, ref, watch, computed } from "vue";
-import { NButton, NSpin, NSwitch, NTag } from "naive-ui";
+import { NButton, NIcon, NSpin, NSwitch, NTag } from "naive-ui";
 import { message } from "@/utils/message";
 import {
   getReleaseRecordLog,
@@ -47,6 +47,11 @@ let notifiedFinished = false;
 
 const statusMeta = computed(
   () => RECORD_STATUS_MAP[status.value] || RECORD_STATUS_MAP.unknown
+);
+
+/** 构建未到终态时日志在持续轮询，刷新图标保持匀速旋转 */
+const live = computed(
+  () => props.show && !TERMINAL_STATUS.includes(status.value)
 );
 
 async function pull() {
@@ -124,28 +129,47 @@ watch(
     :show="show"
     preset="card"
     class="release-log-modal"
-    :title="`发布日志${record?.jenkins_build_number ? ` #${record.jenkins_build_number}` : ''}`"
     style="width: 1200px; max-width: 94vw"
     @update:show="emit('update:show', $event)"
   >
-    <div class="log-toolbar">
-      <n-tag size="small" :type="statusMeta.type">{{ statusMeta.label }}</n-tag>
-      <span v-if="record?.tag_branch" class="log-branch">
-        {{ record.tag_branch }}
-      </span>
-      <n-a
-        v-if="record?.jenkins_build_url"
-        :href="record.jenkins_build_url"
-        target="_blank"
-      >
-        Jenkins 构建
-      </n-a>
-      <div class="log-toolbar-right">
+    <template #header>
+      <div class="log-header">
+        <span class="log-title">
+          发布日志{{
+            record?.jenkins_build_number
+              ? ` #${record.jenkins_build_number}`
+              : ""
+          }}
+        </span>
+        <n-tag size="small" :type="statusMeta.type">
+          {{ statusMeta.label }}
+        </n-tag>
+        <span v-if="record?.tag_branch" class="log-branch">
+          {{ record.tag_branch }}
+        </span>
+        <n-a
+          v-if="record?.jenkins_build_url"
+          :href="record.jenkins_build_url"
+          target="_blank"
+        >
+          Jenkins 构建
+        </n-a>
+      </div>
+    </template>
+    <template #header-extra>
+      <div class="log-header-extra">
         <span class="follow-label">跟随滚动</span>
         <n-switch v-model:value="follow" size="small" />
-        <n-button size="tiny" :loading="pulling" @click="pull">刷新</n-button>
+        <n-button size="tiny" @click="pull">
+          <template #icon>
+            <n-icon size="14" :class="{ 'is-spinning': live }">
+              <IconifyIconOnline icon="ri:refresh-line" />
+            </n-icon>
+          </template>
+          刷新
+        </n-button>
       </div>
-    </div>
+    </template>
     <n-spin :show="!text && status === 'pending'">
       <div ref="logContent" class="log-viewer">
         <LogView
@@ -158,12 +182,15 @@ watch(
 </template>
 
 <style scoped>
-.log-toolbar {
+.log-header {
   display: flex;
   gap: 10px;
   align-items: center;
-  padding: 14px 16px 0;
-  margin-bottom: 10px;
+  font-size: 15px;
+}
+
+.log-title {
+  font-weight: 600;
 }
 
 .log-branch {
@@ -171,16 +198,28 @@ watch(
   font-weight: 500;
 }
 
-.log-toolbar-right {
+.log-header-extra {
   display: flex;
   gap: 8px;
   align-items: center;
-  margin-left: auto;
 }
 
 .follow-label {
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+/* 刷新图标常驻占位、宽度固定，轮询期间持续匀速旋转（类名不随单次
+   拉取开关，动画不会反复重启）；不用 naive-ui 的 loading 态（会在
+   文字左侧临时插入图标位，按钮宽度来回跳） */
+.is-spinning {
+  animation: log-spin 1.2s linear infinite;
+}
+
+@keyframes log-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .log-viewer {
@@ -198,13 +237,9 @@ watch(
 </style>
 
 <style>
-.release-log-modal .n-card-header__main {
-  font-size: 15px;
-}
-
 /* 日志区撑满卡片：内容区 padding 清零。naive-ui 2.45 内容区类名是
    .n-card-content（不是旧版的 .n-card__content），其样式运行时注入
-   且优先级相同，需要 !important 覆盖；留白由工具栏自己控制 */
+   且优先级相同，需要 !important 覆盖；留白由日志区自己控制 */
 .release-log-modal .n-card-content {
   padding: 0 !important;
 }

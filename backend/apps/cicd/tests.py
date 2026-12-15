@@ -25,6 +25,7 @@ from .models import (
     AppEnvVar,
     AppResourceTemplate,
     AppTemplate,
+    GitConfig,
     JenkinsInstance,
     JenkinsJobTemplate,
     ObjectStorage,
@@ -32,11 +33,12 @@ from .models import (
     ReleasePlan,
     ReleaseRecord,
 )
-from .serializers import AppTemplateSerializer
+from .serializers import AppTemplateSerializer, GitConfigSerializer
 from .services import (
     TemplateRenderError,
     TriggerValueError,
     build_trigger_values,
+    list_git_refs,
     nodes_for_action,
     render_app_template,
     render_config_value,
@@ -2227,7 +2229,7 @@ class ReleaseRecordListSyncTests(APITestCase):
                 "build_url": "http://jenkins.local/job/shop/order/server/7/"}
             resp = self.list_records()
         self.assertEqual(resp.status_code, 200, resp.data)
-        self.assertEqual(resp.data[0]["status"], "running")
+        self.assertEqual(resp.data["data"]["list"][0]["status"], "running")
         record.refresh_from_db()
         self.assertEqual(record.status, "running")
         self.assertEqual(record.jenkins_build_number, 7)
@@ -2244,7 +2246,7 @@ class ReleaseRecordListSyncTests(APITestCase):
                 "duration": 1000, "timestamp": 1}
             resp = self.list_records()
         self.assertEqual(resp.status_code, 200, resp.data)
-        self.assertEqual(resp.data[0]["status"], "failed")
+        self.assertEqual(resp.data["data"]["list"][0]["status"], "failed")
         record.refresh_from_db()
         self.assertEqual(record.status, "failed")
         self.assertIsNotNone(record.finished_at)
@@ -3265,3 +3267,84 @@ class ProvisionApiTests(APITestCase):
         self.assertEqual(self.deploy_config.manage_type, "supervisor")
         self.assertEqual(self.deploy_config.service_name, "")
         self.assertEqual(self.deploy_config.config_path, "")
+
+
+class GitCredentialConfigTests(APITestCase):
+    def setUp(self):
+        from apps.secret.models import Secret
+
+        self.admin = User.objects.create_superuser(
+            username="git-admin", password="admin123", nickname="管理员")
+        self.client.force_authenticate(self.admin)
+        self.password_secret = Secret.objects.create(
+            name="git-password", secret_type="account_password",
+            username="git-user", value="encrypted")
+
+    def payload(self, **overrides):
+        data = {
+            "name": "git",
+            "provider": "gitlab",
+            "base_url": "https://gitlab.example.com",
+            "auth_type": "password",
+            "username": "stale-user",
+            "credential": f"secret://{self.password_secret.id}",
+        }
+        data.update(overrides)
+        return data
+
+    def test_secret_reference_output_hides_credential(self):
+        resp = self.client.post(
+            "/api/cicd/git-configs/", self.payload(), format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        data = resp.data
+        self.assertNotIn("credential", data)
+        self.assertEqual(data["credential_secret_id"], self.password_secret.id)
+        self.assertTrue(data["has_credential"])
+
+    def test_password_reference_supplies_username(self):
+        serializer = GitConfigSerializer(data=self.payload(username=""))
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+    def test_secret_type_must_match_auth_type(self):
+        serializer = GitConfigSerializer(
+            data=self.payload(auth_type="token", username=""))
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("credential", serializer.errors)
+
+    def test_password_reference_requires_secret_username(self):
+        from apps.secret.models import Secret
+
+        secret = Secret.objects.create(
+            name="password-without-user", secret_type="password",
+            username="", value="encrypted")
+        serializer = GitConfigSerializer(data=self.payload(
+            username="", credential=f"secret://{secret.id}"))
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("credential", serializer.errors)
+
+    def test_git_auth_uses_current_secret_username(self):
+        config = GitConfig.objects.create(**self.payload())
+        git_url = "https://gitlab.example.com/team/repo.git"
+        with mock.patch(
+                "apps.secret.services.resolve_value",
+                return_value="p@ss") as resolve, mock.patch(
+                    "subprocess.run") as run:
+            run.return_value = SimpleNamespace(
+                returncode=0, stdout="", stderr="")
+            list_git_refs(git_url)
+            first_url = run.call_args.args[0][-1]
+            self.assertEqual(
+                first_url,
+                "https://git-user:p%40ss@gitlab.example.com/team/repo.git")
+
+            self.password_secret.username = "new-user"
+            self.password_secret.save()
+            list_git_refs(git_url)
+            second_url = run.call_args.args[0][-1]
+            self.assertEqual(
+                second_url,
+                "https://new-user:p%40ss@gitlab.example.com/team/repo.git")
+            self.assertEqual(resolve.call_count, 2)
+            resolve.assert_called_with(
+                f"secret://{self.password_secret.id}",
+                source=f"cicd:git:{config.id}")

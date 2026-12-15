@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { h, onMounted, reactive, ref } from "vue";
+import dayjs from "dayjs";
+import { computed, h, onMounted, reactive, ref } from "vue";
 import {
   NButton,
   NPopconfirm,
@@ -16,12 +17,18 @@ import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import {
   createGitConfig,
   deleteGitConfig,
+  getGitConfig,
   getGitConfigs,
   updateGitConfig,
   type GitConfig
 } from "@/api/cicd";
-import SecretPicker from "@/components/SecretPicker/index.vue";
-import type { SecretType } from "@/api/secret";
+import {
+  getSecretOptions,
+  SECRET_TYPE_LABELS,
+  type SecretOption,
+  type SecretType
+} from "@/api/secret";
+import { secretDetailLine } from "@/views/secret/credentialMeta";
 
 interface GitForm {
   name: string;
@@ -29,7 +36,7 @@ interface GitForm {
   base_url: string;
   auth_type: GitConfig["auth_type"];
   username: string;
-  credential: string;
+  credential_id: number | null;
   is_default: boolean;
   is_active: boolean;
   webhook_enabled: boolean;
@@ -51,16 +58,11 @@ const AUTH_LABELS: Record<string, string> = {
   ssh_key: "SSH 私钥"
 };
 
-/** 认证方式 → 密钥类型，用于「选择密钥」只列出匹配的密钥 */
-const AUTH_SECRET_TYPE: Record<GitConfig["auth_type"], SecretType> = {
-  token: "api_token",
-  password: "password",
-  ssh_key: "ssh_key"
+const AUTH_SECRET_TYPES: Record<GitConfig["auth_type"], SecretType[]> = {
+  token: ["api_token"],
+  password: ["password", "account_password"],
+  ssh_key: ["ssh_key"]
 };
-
-function onPickSecret(id: number) {
-  form.value.credential = `secret://${id}`;
-}
 
 const EVENT_OPTIONS = [
   { label: "Push", value: "push" },
@@ -76,7 +78,7 @@ const blankForm: GitForm = {
   base_url: "",
   auth_type: "token",
   username: "",
-  credential: "",
+  credential_id: null,
   is_default: false,
   is_active: true,
   webhook_enabled: false,
@@ -95,17 +97,65 @@ const editing = ref<GitConfig | null>(null);
 const saving = ref(false);
 const formRef = ref<FormInst | null>(null);
 const form = ref<GitForm>({ ...blankForm });
+const secrets = ref<SecretOption[]>([]);
+const secretsLoading = ref(false);
 
-const rules: FormRules = {
+const credentialOptions = computed(() =>
+  secrets.value
+    .filter(
+      secret =>
+        AUTH_SECRET_TYPES[form.value.auth_type].includes(secret.secret_type) &&
+        (form.value.auth_type !== "password" || !!secret.username)
+    )
+    .map(secret => ({
+      label: `${secret.name}（${
+        secret.secret_type_label || SECRET_TYPE_LABELS[secret.secret_type]
+      }）· ${secretDetailLine(secret)}`,
+      value: secret.id
+    }))
+);
+
+const credentialRequired = computed(
+  () =>
+    !editing.value ||
+    editing.value.auth_type !== form.value.auth_type ||
+    !editing.value.has_credential
+);
+
+const rules = computed<FormRules>(() => ({
   name: { required: true, message: "请填写配置名称", trigger: "blur" },
   base_url: { required: true, message: "请填写服务地址", trigger: "blur" },
-  username: {
-    required: true,
-    message: "用户名密码方式需填写用户名",
-    trigger: "blur",
-    validator: (_rule, value) => form.value.auth_type !== "password" || !!value
+  credential_id: {
+    required: credentialRequired.value,
+    message: "请选择认证凭据",
+    trigger: ["blur", "change"],
+    validator: (_rule, value) => !credentialRequired.value || !!value
   }
-};
+}));
+
+async function loadSecrets() {
+  secretsLoading.value = true;
+  try {
+    const r = await getSecretOptions();
+    secrets.value = r.data || [];
+  } catch (e: any) {
+    secrets.value = [];
+    message(e?.message || "加载认证凭据失败", { type: "error" });
+  } finally {
+    secretsLoading.value = false;
+  }
+}
+
+function onAuthTypeChange() {
+  form.value.username = "";
+  form.value.credential_id = null;
+}
+
+function onCredentialChange(id: number) {
+  const secret = secrets.value.find(item => item.id === id);
+  form.value.username =
+    form.value.auth_type === "password" ? secret?.username || "" : "";
+}
 
 const pagination = reactive({
   page: 1,
@@ -147,28 +197,51 @@ function search() {
   load();
 }
 
+function normalizeGitConfig(row: GitConfig): GitConfig {
+  const match = /^secret:\/\/(\d+)$/.exec(row.credential || "");
+  const credentialId =
+    row.credential_secret_id ?? (match ? Number(match[1]) : null);
+  return {
+    ...row,
+    credential_secret_id: credentialId,
+    has_credential:
+      typeof row.has_credential === "boolean"
+        ? row.has_credential
+        : Boolean(row.credential)
+  };
+}
+
 function openCreate() {
   editing.value = null;
   form.value = { ...blankForm, webhook_events: ["push"] };
+  loadSecrets();
   dialog.value = true;
 }
 
-function openEdit(row: GitConfig) {
-  editing.value = row;
+async function openEdit(row: GitConfig) {
+  let current = normalizeGitConfig(row);
+  try {
+    const r = await getGitConfig(row.id);
+    current = normalizeGitConfig(r.data || row);
+  } catch {
+    // 详情接口失败时使用列表行，避免编辑入口被完全阻断
+  }
+  editing.value = current;
   form.value = {
-    name: row.name,
-    provider: row.provider,
-    base_url: row.base_url,
-    auth_type: row.auth_type,
-    username: row.username,
-    credential: "",
-    is_default: row.is_default,
-    is_active: row.is_active,
-    webhook_enabled: row.webhook_enabled,
-    webhook_secret: row.webhook_secret,
-    webhook_events: [...row.webhook_events],
-    description: row.description
+    name: current.name,
+    provider: current.provider,
+    base_url: current.base_url,
+    auth_type: current.auth_type,
+    username: current.username,
+    credential_id: current.credential_secret_id,
+    is_default: current.is_default,
+    is_active: current.is_active,
+    webhook_enabled: current.webhook_enabled,
+    webhook_secret: current.webhook_secret,
+    webhook_events: [...current.webhook_events],
+    description: current.description
   };
+  loadSecrets();
   dialog.value = true;
 }
 
@@ -206,7 +279,10 @@ async function save() {
       provider: form.value.provider,
       base_url: form.value.base_url.trim(),
       auth_type: form.value.auth_type,
-      username: form.value.username.trim(),
+      username:
+        form.value.credential_id && form.value.auth_type !== "password"
+          ? ""
+          : form.value.username.trim(),
       is_default: form.value.is_default,
       is_active: form.value.is_active,
       webhook_enabled: form.value.webhook_enabled,
@@ -214,8 +290,8 @@ async function save() {
       webhook_events: form.value.webhook_events,
       description: form.value.description
     };
-    if (form.value.credential) {
-      data.credential = form.value.credential;
+    if (form.value.credential_id) {
+      data.credential = `secret://${form.value.credential_id}`;
     }
     if (editing.value) {
       await updateGitConfig(editing.value.id, data);
@@ -324,7 +400,8 @@ const columns: DataTableColumns<GitConfig> = [
     title: "更新时间",
     key: "updated_at",
     width: 170,
-    render: row => row.updated_at || "-"
+    render: row =>
+      row.updated_at ? dayjs(row.updated_at).format("YYYY-MM-DD HH:mm:ss") : "-"
   },
   {
     title: "操作",
@@ -475,32 +552,24 @@ onMounted(load);
                   value
                 }))
               "
+              @update:value="onAuthTypeChange"
             />
           </n-form-item-gi>
-          <n-form-item-gi label="用户名" path="username">
-            <n-input
-              v-model:value="form.username"
-              :placeholder="form.auth_type === 'password' ? '必填' : '选填'"
+          <n-form-item-gi label="认证凭据" path="credential_id">
+            <n-select
+              v-model:value="form.credential_id"
+              filterable
+              :loading="secretsLoading"
+              :options="credentialOptions"
+              :placeholder="
+                editing?.has_credential &&
+                !editing.credential_secret_id &&
+                editing.auth_type === form.auth_type
+                  ? '历史手工凭证（不修改）'
+                  : `请选择${AUTH_LABELS[form.auth_type]}凭据`
+              "
+              @update:value="onCredentialChange"
             />
-          </n-form-item-gi>
-          <n-form-item-gi label="凭证" :span="2">
-            <div class="credential-cell">
-              <n-input
-                v-model:value="form.credential"
-                :type="form.auth_type === 'ssh_key' ? 'textarea' : 'password'"
-                :rows="form.auth_type === 'ssh_key' ? 3 : undefined"
-                show-password-on="click"
-                :placeholder="
-                  editing
-                    ? '留空则不修改，也可选择凭证引用'
-                    : AUTH_LABELS[form.auth_type] + '（选填），也可选择凭证引用'
-                "
-              />
-              <SecretPicker
-                :secret-type="AUTH_SECRET_TYPE[form.auth_type]"
-                @select="onPickSecret"
-              />
-            </div>
           </n-form-item-gi>
           <n-form-item-gi label="默认配置">
             <n-switch v-model:value="form.is_default" size="small" />
@@ -571,17 +640,6 @@ onMounted(load);
   gap: 12px;
   align-items: center;
   margin-bottom: 16px;
-}
-
-.credential-cell {
-  display: flex;
-  gap: 8px;
-  align-items: flex-start;
-  width: 100%;
-}
-
-.credential-cell .n-input {
-  flex: 1;
 }
 
 .toolbar-right {
