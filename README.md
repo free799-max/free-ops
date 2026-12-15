@@ -35,7 +35,12 @@
 
 ### ⏱️ 任务中心
 
-- **任务管理**：未开发
+- **多引擎任务**：Ansible / Terraform / Helm 模板，绑定 Git 仓库、分支/Tag/Commit 与入口路径
+- **变量注入**：模板变量定义、环境变量集、运行时覆盖，敏感值支持 `secret://` 引用密钥库并在执行时解密
+- **执行模型**：数据库队列 + 独立 Worker，租约/心跳/超时/取消，日志按序增量拉取
+- **Terraform**：MinIO/S3 远端 state，使用 Terraform 原生锁（`use_lockfile`）
+- **Helm**：面向现有 K8s 集群，kubeconfig 从密钥库解析
+- **触发方式**：手动、API、cron 定时；Git Webhook 预留
 
 ### ⚙️ 系统管理
 

@@ -145,10 +145,7 @@ const groups = computed<RelGroup[]>(() => {
       });
     }
   }
-  // 有数据的分组排在前面，空分组沉底（保持各自原有顺序）
-  return list.sort(
-    (a, b) => (b.rels.length > 0 ? 1 : 0) - (a.rels.length > 0 ? 1 : 0)
-  );
+  return list.filter(g => g.rels.length > 0);
 });
 
 function groupModel(g: RelGroup) {
@@ -436,7 +433,11 @@ watch(
     <n-spin :show="loading" class="rt-spin">
       <n-empty
         v-if="!loading && !groups.length"
-        description="当前模型未配置模型关联，请先在「模型管理」中添加模型的关联关系"
+        :description="
+          outBindings.length || inBindings.length
+            ? '暂无关联数据'
+            : '当前模型未配置模型关联，请先在「模型管理」中添加模型的关联关系'
+        "
         class="rt-empty"
       />
       <div v-for="g in groups" :key="g.key" class="rel-group">
@@ -479,14 +480,6 @@ watch(
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!g.rels.length">
-              <td
-                :colspan="(groupFields(g).length || 1) + 2"
-                class="empty-cell"
-              >
-                暂无数据，点右上角「+」添加关联数据
-              </td>
-            </tr>
             <tr v-for="rel in g.rels" :key="rel.id">
               <template v-if="groupFields(g).length">
                 <td v-for="f in groupFields(g)" :key="f.code">
@@ -662,11 +655,6 @@ watch(
   text-align: left;
   white-space: nowrap;
   border-bottom: 1px solid #f2f3f7;
-}
-
-.empty-cell {
-  color: #cbd5e1;
-  text-align: center !important;
 }
 
 .dialog-footer {

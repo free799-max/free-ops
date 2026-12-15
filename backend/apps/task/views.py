@@ -1,0 +1,238 @@
+import django_filters
+
+from rest_framework import status, viewsets
+from rest_framework.exceptions import ValidationError
+from rest_framework.decorators import action
+from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.response import Response
+
+from .models import (
+    TaskEnvironment, TaskInventory, TaskProject, TaskRepository, TaskRun,
+    TaskSchedule, TaskTemplate,
+)
+from .serializers import (
+    TaskEnvironmentSerializer, TaskInventorySerializer, TaskLogSerializer,
+    TaskProjectSerializer, TaskRepositorySerializer,
+    TaskRunCreateSerializer, TaskRunDetailSerializer, TaskRunSerializer,
+    TaskScheduleSerializer, TaskTemplateSerializer,
+)
+from .services import queue
+from .services.inventory import (
+    TargetValidationError, host_options, validate_target_hosts,
+)
+from .services.logs import read_logs
+from .services.variables import VariableError
+
+
+def ok(data, message="success", status_code=200):
+    return Response({"code": 0, "message": message, "data": data},
+                    status=status_code)
+
+
+def fail(message, status_code=400, data=None):
+    return Response({"code": status_code, "message": message, "data": data},
+                    status=status_code)
+
+
+class TaskPermissionMixin:
+    def get_permissions(self):
+        if self.action in ("list", "retrieve", "logs"):
+            return [IsAuthenticated()]
+        return [IsAdminUser()]
+
+
+class TaskProjectViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
+    queryset = TaskProject.objects.select_related("created_by").all()
+    serializer_class = TaskProjectSerializer
+    filterset_fields = ["name"]
+    search_fields = ["name", "description"]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    def perform_destroy(self, instance):
+        if instance.templates.exists():
+            raise ValidationError("项目下仍有任务模板，请先删除模板后再删除项目")
+        instance.delete()
+
+
+class TaskRepositoryViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
+    queryset = TaskRepository.objects.select_related("project").all()
+    serializer_class = TaskRepositorySerializer
+    filterset_fields = ["project", "provider"]
+    search_fields = ["name", "git_url"]
+
+    def perform_destroy(self, instance):
+        if instance.templates.exists():
+            raise ValidationError("仓库仍被任务模板引用，请先删除相关模板")
+        instance.delete()
+
+
+class TaskEnvironmentViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
+    queryset = TaskEnvironment.objects.select_related("project").all()
+    serializer_class = TaskEnvironmentSerializer
+    filterset_fields = ["project"]
+    search_fields = ["name", "description"]
+
+
+class TaskInventoryViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
+    queryset = TaskInventory.objects.select_related("project").all()
+    serializer_class = TaskInventorySerializer
+    filterset_fields = ["project", "inventory_type"]
+    search_fields = ["name"]
+
+
+class TaskTemplateViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
+    queryset = TaskTemplate.objects.select_related(
+        "project", "repository", "environment", "created_by",
+    ).all()
+    serializer_class = TaskTemplateSerializer
+    filterset_fields = ["project", "engine", "enabled", "repository"]
+    search_fields = ["name", "entrypoint"]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    @action(detail=False, methods=["get"])
+    def host_options(self, request):
+        params = request.query_params
+        data = host_options(
+            request.user,
+            search=params.get("search", ""),
+            resource=params.get("resource") or None,
+            limit=params.get("limit") or 20,
+            offset=params.get("offset") or 0,
+        )
+        return ok(data)
+
+    @action(detail=True, methods=["post"])
+    def run(self, request, pk=None):
+        template = self.get_object()
+        payload = TaskRunCreateSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        try:
+            target_hosts = validate_target_hosts(
+                payload.validated_data.get("target_hosts"), user=request.user,
+                required=template.engine == "ansible")
+            run = queue.create_run(
+                template,
+                inputs=payload.validated_data.get("inputs") or {},
+                target_hosts=target_hosts,
+                mode=payload.validated_data.get("mode") or "apply",
+                user=request.user,
+                trigger_type="manual",
+                ref=payload.validated_data.get("ref") or None,
+                debug=payload.validated_data.get("debug", False),
+            )
+        except (TargetValidationError, VariableError) as exc:
+            return fail(str(exc))
+        return ok(TaskRunSerializer(run).data, "任务已入队",
+                  status.HTTP_202_ACCEPTED)
+
+
+class TaskRunFilter(django_filters.FilterSet):
+    class Meta:
+        model = TaskRun
+        fields = {
+            "project": ["exact"],
+            "template": ["exact"],
+            "engine": ["exact"],
+            "status": ["exact"],
+            "trigger_type": ["exact"],
+        }
+
+
+class TaskRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
+    queryset = TaskRun.objects.select_related(
+        "project", "template", "triggered_by").all()
+    filterset_class = TaskRunFilter
+    ordering_fields = ["id", "queued_at", "started_at", "finished_at"]
+
+    def get_serializer_class(self):
+        if self.action == "retrieve":
+            return TaskRunDetailSerializer
+        return TaskRunSerializer
+
+    @action(detail=True, methods=["get"])
+    def logs(self, request, pk=None):
+        run = self.get_object()
+        try:
+            after = max(0, int(request.query_params.get("after") or 0))
+        except ValueError:
+            after = 0
+        try:
+            limit = int(request.query_params.get("limit") or 500)
+        except ValueError:
+            limit = 500
+        rows = read_logs(run.id, after=after, limit=limit)
+        next_seq = rows[-1].seq if rows else after
+        return ok({
+            "items": TaskLogSerializer(rows, many=True).data,
+            "next": next_seq,
+            "status": run.status,
+            "finished": run.is_terminal,
+        })
+
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        run = queue.request_cancel(self.get_object().id)
+        if run is None:
+            return fail("任务不存在", status.HTTP_404_NOT_FOUND)
+        if run.is_terminal and run.status != "canceled":
+            return fail(f"任务已结束: {run.get_status_display()}")
+        return ok(TaskRunSerializer(run).data, "已请求取消")
+
+    @action(detail=True, methods=["post"])
+    def retry(self, request, pk=None):
+        source = self.get_object()
+        if source.template is None:
+            return fail("任务模板已删除，无法重试")
+        try:
+            target_hosts = validate_target_hosts(
+                source.target_hosts, user=request.user,
+                required=source.template.engine == "ansible")
+            run = queue.create_run(
+                source.template,
+                inputs=source.inputs or {},
+                target_hosts=target_hosts,
+                mode=source.mode,
+                user=request.user,
+                trigger_type="manual",
+                ref=source.ref or None,
+                debug=source.debug,
+            )
+        except (TargetValidationError, VariableError) as exc:
+            return fail(str(exc))
+        return ok(TaskRunSerializer(run).data, "重试已入队",
+                  status.HTTP_202_ACCEPTED)
+
+
+class TaskScheduleViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
+    queryset = TaskSchedule.objects.select_related(
+        "template", "created_by").all()
+    serializer_class = TaskScheduleSerializer
+    filterset_fields = ["template", "enabled"]
+    search_fields = ["name", "cron"]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    @action(detail=True, methods=["post"])
+    def run_now(self, request, pk=None):
+        schedule = self.get_object()
+        try:
+            target_hosts = validate_target_hosts(
+                schedule.target_hosts, user=request.user,
+                required=schedule.template.engine == "ansible")
+            run = queue.create_run(
+                schedule.template,
+                inputs=schedule.input_overrides or {},
+                target_hosts=target_hosts,
+                mode="apply",
+                user=request.user,
+                trigger_type="manual",
+            )
+        except (TargetValidationError, VariableError) as exc:
+            return fail(str(exc))
+        return ok(TaskRunSerializer(run).data, "任务已入队",
+                  status.HTTP_202_ACCEPTED)
