@@ -11,3 +11,8 @@ ansible-core
 kubernetes
 cryptography
 python-dotenv
+
+# AI 助手（同服务 ASGI 部署）
+uvicorn[standard]
+httpx
+litellm

@@ -7,6 +7,7 @@ import { useAppStoreHook } from "@/store/modules/app";
 import LayNavbar from "./components/navbar/index.vue";
 import LayContent from "./components/content/index.vue";
 import LaySidebar from "./components/sidebar/index.vue";
+import AgentChat from "@/components/AgentChat/index.vue";
 
 const appStore = useAppStoreHook();
 
@@ -75,6 +76,7 @@ onBeforeUnmount(() => {
     <n-layout class="app-main">
       <LayNavbar />
       <LayContent />
+      <AgentChat />
     </n-layout>
   </n-layout>
 </template>
