@@ -30,6 +30,12 @@ export default {
       name: "SystemNotify",
       component: () => import("@/views/system/notify/index.vue"),
       meta: { title: "通知管理", roles: ["admin"] }
+    },
+    {
+      path: "/system/projects",
+      name: "SystemProjects",
+      component: () => import("@/views/system/projects/index.vue"),
+      meta: { title: "项目成员", roles: ["admin"] }
     }
   ]
 } satisfies RouteConfigsTable;

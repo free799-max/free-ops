@@ -6,10 +6,11 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenRefreshView
 
-from .models import ApiKey, Role, User
+from .models import ApiKey, ProjectMember, Role, User
 from .serializers import (
     ApiKeySerializer,
     LoginSerializer,
+    ProjectMemberSerializer,
     RoleSerializer,
     UserInfoSerializer,
     UserSerializer,
@@ -75,6 +76,21 @@ class RoleViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         return super().destroy(request, *args, **kwargs)
+
+
+class ProjectMemberViewSet(viewsets.ModelViewSet):
+    queryset = (
+        ProjectMember.objects
+        .select_related("user", "project")
+        .order_by("project_id", "id")
+    )
+    serializer_class = ProjectMemberSerializer
+    permission_classes = [IsAdminUser]
+    filterset_fields = ["project", "user", "can_release"]
+    search_fields = ["user__username", "user__nickname"]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
 
 
 class ApiKeyViewSet(viewsets.ModelViewSet):

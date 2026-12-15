@@ -1,12 +1,17 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
-from .views import ApiKeyViewSet, LoginView, RefreshView, RoleViewSet, UserInfoView, UserViewSet
+from .views import (
+    ApiKeyViewSet, LoginView, ProjectMemberViewSet, RefreshView,
+    RoleViewSet, UserInfoView, UserViewSet,
+)
 
 router = DefaultRouter()
 router.register("users", UserViewSet, basename="user")
 router.register("roles", RoleViewSet, basename="role")
 router.register("api-keys", ApiKeyViewSet, basename="api-key")
+router.register("project-members", ProjectMemberViewSet,
+                basename="project-member")
 
 urlpatterns = [
     path("auth/login/", LoginView.as_view(), name="login"),

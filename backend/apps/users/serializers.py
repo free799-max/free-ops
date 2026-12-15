@@ -2,7 +2,7 @@ from django.contrib.auth import authenticate
 from rest_framework import serializers
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import ApiKey, Role, User
+from .models import ApiKey, ProjectMember, Role, User
 
 
 class RoleSerializer(serializers.ModelSerializer):
@@ -109,3 +109,23 @@ class UserInfoSerializer(serializers.ModelSerializer):
         from apps.cmdb.services.permissions import get_user_model_permissions
 
         return get_user_model_permissions(obj)
+
+class ProjectMemberSerializer(serializers.ModelSerializer):
+    username = serializers.CharField(source="user.username", read_only=True)
+    nickname = serializers.CharField(source="user.nickname", read_only=True)
+    project_name = serializers.CharField(
+        source="project.display_name", read_only=True, default=""
+    )
+
+    class Meta:
+        model = ProjectMember
+        fields = [
+            "id", "project", "project_name", "user", "username", "nickname",
+            "can_release", "created_at",
+        ]
+        read_only_fields = ["created_at"]
+
+    def validate_project(self, value):
+        if value.model.code != "project":
+            raise serializers.ValidationError("只能绑定 CMDB 的项目实例")
+        return value

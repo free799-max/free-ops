@@ -72,3 +72,34 @@ class ApiKey(models.Model):
         if not self.is_active:
             return False
         return self.expires_at is None or self.expires_at > timezone.now()
+
+
+class ProjectMember(models.Model):
+    """项目成员：绑定 CMDB 项目实例与平台用户，决定谁能通过 Agent 发布。"""
+
+    project = models.ForeignKey(
+        "cmdb.AssetInstance", on_delete=models.CASCADE,
+        related_name="project_members", verbose_name="项目实例",
+    )
+    user = models.ForeignKey(
+        User, on_delete=models.CASCADE,
+        related_name="project_memberships", verbose_name="用户",
+    )
+    can_release = models.BooleanField("可发布", default=True)
+    created_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name="创建人",
+    )
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+
+    class Meta:
+        ordering = ["project_id", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["project", "user"], name="uniq_project_member"
+            )
+        ]
+        verbose_name = "项目成员"
+
+    def __str__(self):
+        return f"{self.project_id}:{self.user_id}"
