@@ -32,6 +32,9 @@ INSTALLED_APPS = [
     "apps.notify",
     "apps.ticket",
     "apps.secret",
+    "apps.task",
+    "apps.monitor",
+    "apps.assistant",
 ]
 
 MIDDLEWARE = [
@@ -96,7 +99,41 @@ STATIC_URL = "static/"
 STATIC_ROOT = os.environ.get("DJANGO_STATIC_ROOT", str(BASE_DIR / "static"))
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
+# ===== 任务模块 =====
+TASK_DATA_ROOT = os.environ.get(
+    "TASK_DATA_ROOT", str(BASE_DIR / "data" / "task"))
+TASK_BIN_DIR = os.environ.get(
+    "TASK_BIN_DIR", str(BASE_DIR.parent / ".tools" / "bin"))
+TASK_ANSIBLE_BIN = os.environ.get("TASK_ANSIBLE_BIN", "")
+TASK_KEEP_WORKSPACE = os.environ.get(
+    "TASK_KEEP_WORKSPACE", "1") == "1"
+TASK_TFSTATE_BUCKET = os.environ.get(
+    "TASK_TFSTATE_BUCKET", "free-ops-tfstate")
+TASK_TFSTATE_ENDPOINT = os.environ.get(
+    "TASK_TFSTATE_ENDPOINT", "http://127.0.0.1:9100")
+TASK_TFSTATE_REGION = os.environ.get(
+    "TASK_TFSTATE_REGION", "us-east-1")
+TASK_TFSTATE_ENV_FILE = os.environ.get(
+    "TASK_TFSTATE_ENV_FILE",
+    str(BASE_DIR.parent / ".minio" / "tfstate.env"))
+
 CORS_ALLOW_ALL_ORIGINS = DEBUG
+
+# ===== 监控模块 =====
+# Alertmanager 上报可选的共享 token；为空时要求登录凭证
+MONITOR_INGEST_TOKEN = os.environ.get("MONITOR_INGEST_TOKEN", "")
+
+# ===== AI 助手 =====
+ASSISTANT_ENABLED = os.environ.get("ASSISTANT_ENABLED", "1") == "1"
+ASSISTANT_MAX_STEPS = int(os.environ.get("ASSISTANT_MAX_STEPS", "8"))
+ASSISTANT_TOOL_TIMEOUT = int(os.environ.get("ASSISTANT_TOOL_TIMEOUT", "20"))
+ASSISTANT_ACTION_TTL = int(os.environ.get("ASSISTANT_ACTION_TTL", "600"))
+ASSISTANT_STREAM_TIMEOUT = int(
+    os.environ.get("ASSISTANT_STREAM_TIMEOUT", "120")
+)
+ASSISTANT_INTERNAL_BASE_URL = os.environ.get(
+    "ASSISTANT_INTERNAL_BASE_URL", "http://127.0.0.1:8010"
+)
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (

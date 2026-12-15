@@ -6,8 +6,8 @@ module.exports = {
     {
       name: 'free-ops-backend',
       script: '/usr/bin/bash',
-      args: ['-c', '.venv/bin/python manage.py runserver 0.0.0.0:8010 --noreload'],
-      cwd: '/home/code/free-ops/backend',
+      args: ['-c', '.venv/bin/uvicorn config.asgi:application --host 0.0.0.0 --port 8010'],
+      cwd: '/home/free/code/free-ops/backend',
       interpreter: 'none',
       autorestart: true,
       watch: ['./apps', './config'],
@@ -23,8 +23,8 @@ module.exports = {
     {
       name: 'free-ops-frontend',
       script: 'node_modules/vite/bin/vite.js',
-      interpreter: '/root/.nvm/versions/node/v24.18.0/bin/node',
-      cwd: '/home/code/free-ops/frontend',
+      interpreter: '/home/free/.nvm/versions/node/v24.22.1/bin/node',
+      cwd: '/home/free/code/free-ops/frontend',
       autorestart: true,
       watch: false,
       max_memory_restart: '2G',
@@ -34,6 +34,51 @@ module.exports = {
       },
       error_file: './logs/pm2-frontend-error.log',
       out_file: './logs/pm2-frontend-out.log',
+      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+      merge_logs: true
+    },
+    // 任务执行进程：从数据库队列领取任务并执行（Ansible/Terraform/Helm）
+    {
+      name: 'free-ops-task-worker',
+      script: '/usr/bin/bash',
+      args: ['-c', '.venv/bin/python -u manage.py task_worker --poll 3 --lease 120'],
+      cwd: '/home/free/code/free-ops/backend',
+      interpreter: 'none',
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '1G',
+      error_file: './logs/pm2-task-worker-error.log',
+      out_file: './logs/pm2-task-worker-out.log',
+      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+      merge_logs: true
+    },
+    // 定时任务扫描：把到期的 cron 计划转成待执行任务
+    {
+      name: 'free-ops-task-schedules',
+      script: '/usr/bin/bash',
+      args: ['-c', '.venv/bin/python -u manage.py run_schedules --interval 30'],
+      cwd: '/home/free/code/free-ops/backend',
+      interpreter: 'none',
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '300M',
+      error_file: './logs/pm2-task-schedules-error.log',
+      out_file: './logs/pm2-task-schedules-out.log',
+      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+      merge_logs: true
+    },
+    // 监控 Worker：刷新监控对象状态、求值告警规则并发送通知
+    {
+      name: 'free-ops-monitor-worker',
+      script: '/usr/bin/bash',
+      args: ['-c', '.venv/bin/python -u manage.py monitor_worker --interval 30'],
+      cwd: '/home/free/code/free-ops/backend',
+      interpreter: 'none',
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '500M',
+      error_file: './logs/pm2-monitor-worker-error.log',
+      out_file: './logs/pm2-monitor-worker-out.log',
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
       merge_logs: true
     }
