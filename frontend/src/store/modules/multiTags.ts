@@ -93,15 +93,16 @@ export const useMultiTagsStore = defineStore("pure-multiTags", {
             // 动态路由可打开的最大数量
             const dynamicLevel = tagVal?.meta?.dynamicLevel ?? -1;
             if (dynamicLevel > 0) {
-              if (
+              // 超出上限时先移除同路径的旧标签，保证不会出现重复标签
+              while (
                 this.multiTags.filter(e => e?.path === tagPath).length >=
                 dynamicLevel
               ) {
-                // 如果当前已打开的动态路由数大于dynamicLevel，替换第一个动态路由标签
                 const index = this.multiTags.findIndex(
                   item => item?.path === tagPath
                 );
-                index !== -1 && this.multiTags.splice(index, 1);
+                if (index === -1) break;
+                this.multiTags.splice(index, 1);
               }
             }
             this.multiTags.push(value);

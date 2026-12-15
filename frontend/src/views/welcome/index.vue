@@ -114,28 +114,13 @@ const modules: PlatformModule[] = [
     name: "任务中心",
     desc: "脚本库与批量执行，任务编排与定时调度，执行过程全程留痕",
     features: [
-      { name: "任务列表", status: "todo" },
-      { name: "定时任务", status: "todo" },
-      { name: "批量执行", status: "todo" },
-      { name: "脚本库", status: "todo" },
-      { name: "任务模板", status: "todo" },
-      { name: "任务编排", status: "todo" },
-      { name: "执行记录", status: "todo" }
-    ]
-  },
-  {
-    key: "container",
-    name: "容器管理",
-    desc: "Kubernetes 集群接入，工作负载、镜像与配置的统一管理",
-    features: [
-      { name: "集群管理", status: "todo" },
-      { name: "节点管理", status: "todo" },
-      { name: "命名空间", status: "todo" },
-      { name: "工作负载", status: "todo" },
-      { name: "应用管理", status: "todo" },
-      { name: "镜像仓库", status: "todo" },
-      { name: "配置与密钥", status: "todo" },
-      { name: "容器终端", status: "todo" }
+      { name: "任务列表", status: "doing" },
+      { name: "定时任务", status: "doing" },
+      { name: "批量执行", status: "doing" },
+      { name: "脚本库", status: "doing" },
+      { name: "任务模板", status: "doing" },
+      { name: "任务编排", status: "doing" },
+      { name: "执行记录", status: "doing" }
     ]
   },
   {
@@ -144,12 +129,12 @@ const modules: PlatformModule[] = [
     desc: "运维工单提交、审批与流转跟踪",
     path: "/ticket/mine",
     features: [
-      { name: "我的工单", status: "done", path: "/ticket/mine" },
-      { name: "工单管理", status: "done", path: "/ticket/manage" },
-      { name: "工单分类", status: "done", path: "/ticket/category" },
-      { name: "流程定义", status: "done", path: "/ticket/process" },
-      { name: "审批中心", status: "done", path: "/ticket/approval" },
-      { name: "工单统计", status: "done", path: "/ticket/stats" }
+      { name: "我的工单", status: "doing", path: "/ticket/mine" },
+      { name: "工单管理", status: "doing", path: "/ticket/manage" },
+      { name: "工单分类", status: "doing", path: "/ticket/category" },
+      { name: "流程定义", status: "doing", path: "/ticket/process" },
+      { name: "审批中心", status: "doing", path: "/ticket/approval" },
+      { name: "工单统计", status: "doing", path: "/ticket/stats" }
     ]
   }
 ];
@@ -186,8 +171,9 @@ const visibleModules = computed(() =>
   modules
     .map((m, index) => {
       const done = m.features.filter(f => f.status === "done").length;
-      const tier = done === m.features.length ? 0 : done > 0 ? 1 : 2;
-      return { ...m, done, tier, index };
+      const doing = m.features.some(f => f.status === "doing");
+      const tier = done === m.features.length ? 0 : doing || done > 0 ? 1 : 2;
+      return { ...m, done, doing, tier, index };
     })
     .filter(m =>
       m.name.toLowerCase().includes(keyword.value.trim().toLowerCase())
@@ -326,7 +312,13 @@ function go(path?: string) {
             <component :is="moduleMeta[m.key].icon" />
           </n-icon>
           <span class="module-name">{{ m.name }}</span>
-          <span v-if="m.tier <= 1" class="module-badge">已上线</span>
+          <span
+            v-if="m.tier <= 1"
+            class="module-badge"
+            :class="{ doing: m.doing }"
+          >
+            {{ m.doing ? "进行中" : "已上线" }}
+          </span>
           <n-icon v-if="m.path" :size="14" class="head-arrow">
             <ArrowForwardOutline />
           </n-icon>
@@ -360,7 +352,7 @@ function go(path?: string) {
               v-if="f.status === 'doing' && expanded.has(`${m.key}:${f.name}`)"
               class="feature-note"
             >
-              {{ f.note }}
+              {{ f.note || "该功能正在开发中，敬请期待。" }}
             </div>
           </template>
           <p v-if="!shownFeatures(m).length" class="feature-empty">
@@ -807,6 +799,11 @@ function go(path?: string) {
   color: var(--db-success);
   background: var(--db-success-soft);
   border-radius: var(--db-radius-badge);
+}
+
+.module-badge.doing {
+  color: var(--db-warning);
+  background: var(--db-warning-soft);
 }
 
 .head-arrow {
