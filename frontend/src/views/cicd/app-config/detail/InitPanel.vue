@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  ref,
+  shallowRef,
+  watch
+} from "vue";
 import type { Component } from "vue";
 import { message } from "@/utils/message";
 import { useConfirm } from "@/utils/confirm";
@@ -15,8 +22,10 @@ import {
   type ProvisionAction,
   type ProvisionContext,
   type ProvisionHostTarget,
+  type ProvisionRecordDetail,
   type ProvisionResult
 } from "@/api/cicd";
+import ProvisionHistory from "./ProvisionHistory.vue";
 import ProvisionResultView from "./ProvisionResultView.vue";
 import LogView from "@/views/cicd/components/LogView.vue";
 import { IconifyIconOffline } from "@/components/ReIcon";
@@ -73,6 +82,9 @@ const loading = ref(false);
 const running = ref(false);
 const context = ref<ProvisionContext | null>(null);
 const result = ref<ProvisionResult | null>(null);
+const historyEntry = ref<ProvisionRecordDetail | null>(null);
+// 每次打开独立处理响应，避免上个部署配置的请求覆盖当前历史。
+let session = 0;
 
 const serviceName = ref("");
 const configPath = ref("");
@@ -89,7 +101,10 @@ const gitRefs = ref<{
 }>({ branches: [], tags: [], commits: {} });
 const refsLoading = ref(false);
 /** 打包并初始化：构建状态与日志（构建日志 + 初始化执行日志合并展示） */
-const building = ref(false);
+type ProvisionPayload = Parameters<typeof runProvision>[1];
+const pendingInit = shallowRef<ProvisionPayload | null>(null);
+const building = computed(() => !!pendingInit.value);
+const busy = computed(() => building.value || running.value);
 const logText = ref("");
 const buildNumber = ref<number | null>(null);
 const logRef = ref<HTMLElement | null>(null);
@@ -114,10 +129,8 @@ function formatTime(iso: string) {
   return (iso || "").slice(0, 16).replace("T", " ");
 }
 
-/** 已构建成功的版本集合（tag_branch） */
-const builtVersions = computed(
-  () => new Set((context.value?.versions || []).map(v => v.tag_branch))
-);
+/** 历史构建记录仅用于展示，同名分支的提交可能已经变化。 */
+const builtVersions = ref(new Set<string>());
 
 const isProd = computed(() => (dc.value?.env || "") === "prod");
 
@@ -131,11 +144,6 @@ const buildVersion = computed(() => {
   const short = commit8(selectedVersion.value);
   return short ? `${selectedVersion.value}_${short}` : selectedVersion.value;
 });
-
-/** 选中的版本是否已构建成功（可直接初始化） */
-const selectedBuilt = computed(() =>
-  builtVersions.value.has(selectedVersion.value)
-);
 
 /** 版本选择弹窗的行数据 */
 interface VersionRow {
@@ -177,11 +185,8 @@ const fallbackRows = computed<VersionRow[]>(() => {
       return true;
     })
     .map(item => ({
-      ref: item.tag_branch,
-      commit: "",
-      built: true,
-      note: `#${item.build_number ?? "-"} · ${formatTime(item.triggered_at)}（${item.plan_name}）`,
-      disabled: false
+      ...toRow(item.tag_branch),
+      note: `#${item.build_number ?? "-"} · ${formatTime(item.triggered_at)}（${item.plan_name}）`
     }));
 });
 
@@ -205,25 +210,20 @@ const filteredFallbackRows = computed(() =>
   fallbackRows.value.filter(matchRef)
 );
 
-/** 弹窗中选定版本后直接触发：已构建的直接初始化，未构建的先打包再自动初始化 */
+/** 每次选择都重新构建，只有本次构建成功才能执行初始化。 */
 function pickVersion(row: VersionRow) {
-  if (row.disabled) return;
+  if (row.disabled || busy.value || activeTab.value !== "service_init") return;
   selectedVersion.value = row.ref;
   showVersionPicker.value = false;
-  if (row.built) {
-    execute();
-  } else {
-    triggerBuildAndInit();
-  }
+  execute();
 }
 
 const canRun = computed(() => {
-  if (!context.value || !hasTargets.value) return false;
-  if (activeTab.value === "service_init") {
-    if (!selectedBuilt.value) return false;
-    if (!isKube.value && !selectedHosts.value.length) return false;
-  }
+  if (!context.value || !hasTargets.value || busy.value) return false;
   if (isKube.value) return true;
+  if (activeTab.value === "service_init" && !selectedHosts.value.length) {
+    return false;
+  }
   return !!serviceName.value.trim() && !!configPath.value.trim();
 });
 
@@ -244,7 +244,7 @@ const serverLabels = computed(() =>
 
 const actionLabel = computed(() => {
   if (activeTab.value === "config_writeback") return "执行回写";
-  if (activeTab.value === "service_init") return "执行初始化";
+  if (activeTab.value === "service_init") return "构建并初始化";
   return "开始比对";
 });
 
@@ -267,6 +267,7 @@ const blocker = computed(() => {
 });
 
 function stopBuildPolling() {
+  pendingInit.value = null;
   if (buildPollTimer) {
     clearTimeout(buildPollTimer);
     buildPollTimer = null;
@@ -290,11 +291,8 @@ const logTitle = computed(() => {
 });
 
 /** 追加初始化执行日志：每个目标一段（状态 + 说明 + 采集/下发输出） */
-function appendInitLog(res: ProvisionResult) {
-  const parts: string[] = [
-    "",
-    `[STAGE] 服务初始化（版本 ${buildVersion.value || selectedVersion.value}）`
-  ];
+function appendInitLog(res: ProvisionResult, version: string) {
+  const parts: string[] = ["", `[STAGE] 服务初始化（版本 ${version}）`];
   for (const item of res.results) {
     const label = item.target_label || item.target;
     if (item.status !== "success") {
@@ -312,15 +310,40 @@ function appendInitLog(res: ProvisionResult) {
   scrollLogToBottom();
 }
 
+function showHistory(entry: ProvisionRecordDetail) {
+  if (!show.value || busy.value || entry.action !== activeTab.value) return;
+  historyEntry.value = entry;
+  result.value = entry.result;
+  if (entry.action !== "service_init") return;
+  logText.value = entry.build_log;
+  if (entry.result) {
+    appendInitLog(entry.result, entry.version);
+  } else {
+    const level = entry.status === "failed" ? "ERROR" : "INFO";
+    logText.value += `\n[${level}] ${entry.message || entry.status_label}\n`;
+    scrollLogToBottom();
+  }
+}
+
+watch(activeTab, () => {
+  historyEntry.value = null;
+  result.value = null;
+  logText.value = "";
+});
+
 async function open(deployConfig: AppDeployConfig) {
+  session++;
+  running.value = false;
+  refsLoading.value = false;
   dc.value = deployConfig;
   activeTab.value = "config_compare";
   result.value = null;
+  historyEntry.value = null;
   context.value = null;
   selectedVersion.value = "";
   selectedHosts.value = [];
   gitRefs.value = { branches: [], tags: [], commits: {} };
-  building.value = false;
+  showVersionPicker.value = false;
   logText.value = "";
   buildNumber.value = null;
   stopBuildPolling();
@@ -332,19 +355,18 @@ defineExpose({ open });
 
 onBeforeUnmount(stopBuildPolling);
 
-// 弹窗关闭时停止打包轮询，避免关窗后还刷新上下文
+// 关闭弹窗后不再根据构建结果触发初始化
 watch(show, value => {
-  if (!value) {
-    stopBuildPolling();
-    building.value = false;
-  }
+  if (!value) stopBuildPolling();
 });
 
 /** 拉取应用仓库的 tag/分支（含 commit），失败不阻塞弹窗 */
 async function loadGitRefs(appId: number) {
+  const current = session;
   refsLoading.value = true;
   try {
     const response = await getAppGitRefs(appId);
+    if (current !== session) return;
     if (response.data) {
       gitRefs.value = {
         branches: response.data.branches || [],
@@ -355,96 +377,113 @@ async function loadGitRefs(appId: number) {
   } catch {
     // 仓库不可达时下拉回退为已构建版本列表
   } finally {
-    refsLoading.value = false;
+    if (current === session) refsLoading.value = false;
   }
 }
 
 async function loadContext() {
   if (!dc.value) return;
+  const current = session;
   loading.value = true;
   try {
     const response = await getProvisionContext(dc.value.id);
+    if (current !== session) return;
     const data = response.data;
     if (!data) return;
     context.value = data;
     serviceName.value = data.service_name || "";
     configPath.value = data.config_path || "";
     // 默认选最新一次构建成功的版本；主机默认全选
+    builtVersions.value = new Set(data.versions.map(v => v.tag_branch));
     selectedVersion.value = data.versions[0]?.tag_branch || "";
     selectedHosts.value = (data.targets || []).map(hostKey);
     loadGitRefs(data.app);
   } catch (e: any) {
-    message(e?.message || "加载初始化信息失败", { type: "error" });
+    if (current === session)
+      message(e?.message || "加载初始化信息失败", { type: "error" });
   } finally {
-    loading.value = false;
+    if (current === session) loading.value = false;
   }
 }
 
-/** 增量拉取 Jenkins 构建日志并回显状态；成功后自动执行初始化 */
-async function pollBuildLog(recordId: number) {
+/** 只处理当前弹窗中本次构建的响应，关闭后不再下发。 */
+async function pollBuildLog(recordId: number, payload: ProvisionPayload) {
   try {
     const response = await getReleaseRecordLog(recordId, buildLogOffset);
+    if (pendingInit.value !== payload) return;
     const data = response.data;
-    if (!data) return;
+    if (!data) throw new Error("构建日志为空");
     if (data.text) {
       logText.value += data.text;
       scrollLogToBottom();
     }
     buildLogOffset = data.size;
     if (data.status === "success") {
-      building.value = false;
+      stopBuildPolling();
+      builtVersions.value.add(payload.tag_branch);
       logText.value += "\n[INFO] 打包成功，开始执行初始化…\n";
+      if (isKube.value) {
+        logText.value +=
+          "[INFO] 正在下发资源，随后将等待工作负载就绪（最多 120 秒）。失败时会收集启动日志。\n";
+      }
       scrollLogToBottom();
-      await loadContext();
-      await execute();
+      await submitProvision({ ...payload, build_record_id: recordId });
       return;
     }
-    if (data.status === "failed") {
-      building.value = false;
-      message("打包失败，请查看上方构建日志", { type: "error" });
+    if (data.status === "failed" || data.status === "unknown") {
+      stopBuildPolling();
+      message(
+        data.status === "failed"
+          ? "打包失败，未执行初始化"
+          : "构建状态未知，未执行初始化",
+        { type: "error" }
+      );
       return;
     }
-    buildPollTimer = setTimeout(() => pollBuildLog(recordId), 3000);
+    buildPollTimer = setTimeout(() => pollBuildLog(recordId, payload), 3000);
   } catch {
-    building.value = false;
+    if (pendingInit.value !== payload) return;
+    stopBuildPolling();
     message("构建日志拉取失败，请到「应用发布」查看构建状态", {
       type: "error"
     });
   }
 }
 
-/** 选中版本尚未构建：触发打包（无需发布计划），成功后直接初始化 */
-async function triggerBuildAndInit() {
-  if (!dc.value || !context.value || building.value) return;
-  building.value = true;
+/** 保留点击时的版本、主机和配置，避免构建后重新加载默认值。 */
+async function triggerBuildAndInit(payload: ProvisionPayload) {
+  historyEntry.value = null;
+  result.value = null;
+  pendingInit.value = payload;
   logText.value = "";
   buildNumber.value = null;
   buildLogOffset = 0;
-  stopBuildPolling();
   try {
     const response = await buildProvisionVersion(
       dc.value.id,
-      selectedVersion.value
+      payload.tag_branch,
+      payload.build_version
     );
+    if (pendingInit.value !== payload) return;
     const record = response.data;
-    if (!record) {
-      building.value = false;
-      return;
+    if (!record || record.tag_branch !== payload.tag_branch) {
+      throw new Error("未获取到所选版本的构建记录，未执行初始化");
     }
     buildNumber.value = record.jenkins_build_number;
-    buildPollTimer = setTimeout(() => pollBuildLog(record.id), 2000);
+    buildPollTimer = setTimeout(() => pollBuildLog(record.id, payload), 2000);
   } catch (e: any) {
-    building.value = false;
+    if (pendingInit.value !== payload) return;
+    stopBuildPolling();
     message(e?.message || "触发打包失败", { type: "error" });
   }
 }
 
 /** kube 全量资源下发；server 初始化按勾选主机执行，其余动作保持全量 */
-function buildPayload() {
+function buildPayload(): ProvisionPayload | null {
   if (!context.value) return null;
   const isInit = activeTab.value === "service_init";
   if (isInit && !selectedVersion.value) {
-    message("请先选择已构建成功的发布版本", { type: "warning" });
+    message("请先选择要构建的发布版本", { type: "warning" });
     return null;
   }
   if (isKube.value) {
@@ -464,14 +503,7 @@ function buildPayload() {
     message("请填写配置文件路径", { type: "warning" });
     return null;
   }
-  const payload: {
-    action: ProvisionAction;
-    service_name: string;
-    config_path: string;
-    tag_branch?: string;
-    build_version?: string;
-    hosts?: ProvisionHostTarget[];
-  } = {
+  const payload: ProvisionPayload = {
     action: activeTab.value,
     service_name: serviceName.value.trim(),
     config_path: configPath.value.trim()
@@ -492,13 +524,21 @@ function buildPayload() {
 }
 
 async function execute() {
-  if (!dc.value || running.value) return;
+  if (!dc.value || busy.value) return;
   const payload = buildPayload();
   if (!payload) return;
+  if (payload.action === "service_init") return triggerBuildAndInit(payload);
+  return submitProvision(payload);
+}
+
+async function submitProvision(payload: ProvisionPayload) {
+  const current = session;
   running.value = true;
   result.value = null;
+  historyEntry.value = null;
   try {
     const response = await runProvision(dc.value.id, payload);
+    if (current !== session) return;
     result.value = response.data || null;
     if (response.data?.saved && context.value) {
       context.value.has_config = true;
@@ -508,20 +548,21 @@ async function execute() {
       emit("refresh");
     }
     // 服务初始化的下发/创建日志合并进日志区，与构建日志连续展示
-    if (response.data && activeTab.value === "service_init") {
-      appendInitLog(response.data);
+    if (response.data && payload.action === "service_init") {
+      appendInitLog(response.data, payload.build_version);
     }
     message(response.data?.message || "执行完成", {
       type: response.data?.summary?.failed ? "warning" : "success"
     });
   } catch (e: any) {
-    if (activeTab.value === "service_init") {
+    if (current !== session) return;
+    if (payload.action === "service_init") {
       logText.value += `\n[ERROR] 初始化执行失败：${e?.message || "请求失败"}\n`;
       scrollLogToBottom();
     }
     message(e?.message || "执行失败", { type: "error" });
   } finally {
-    running.value = false;
+    if (current === session) running.value = false;
   }
 }
 </script>
@@ -531,8 +572,8 @@ async function execute() {
     v-model:show="show"
     preset="card"
     :bordered="false"
-    :mask-closable="!running && !building"
-    :close-on-esc="!running && !building"
+    :mask-closable="!busy"
+    :close-on-esc="!busy"
     style="width: 960px; max-width: 94vw"
     :segmented="{ content: true }"
   >
@@ -584,6 +625,7 @@ async function execute() {
                 <span class="config-label">服务名称</span>
                 <n-input
                   v-model:value="serviceName"
+                  :disabled="busy"
                   size="small"
                   placeholder="systemd unit / supervisor program 名"
                 />
@@ -595,6 +637,7 @@ async function execute() {
                 <span class="config-label">配置文件路径</span>
                 <n-input
                   v-model:value="configPath"
+                  :disabled="busy"
                   size="small"
                   placeholder="/etc/systemd/system/xxx.service"
                 />
@@ -621,7 +664,7 @@ async function execute() {
                   :disabled="!canRun"
                   @click="confirmWriteback"
                 >
-                  执行回写
+                  {{ actionLabel }}
                 </n-button>
                 <n-popover
                   v-else-if="activeTab === 'service_init'"
@@ -632,8 +675,13 @@ async function execute() {
                   raw
                 >
                   <template #trigger>
-                    <n-button size="small" type="primary" :disabled="!context">
-                      初始化
+                    <n-button
+                      size="small"
+                      type="primary"
+                      :disabled="!canRun || refsLoading"
+                      :loading="busy"
+                    >
+                      {{ actionLabel }}
                     </n-button>
                   </template>
                   <div class="ref-picker">
@@ -680,7 +728,7 @@ async function execute() {
                             type="success"
                             :bordered="false"
                           >
-                            已构建
+                            曾构建
                           </n-tag>
                           <n-icon
                             v-if="row.ref === selectedVersion"
@@ -718,7 +766,7 @@ async function execute() {
                             type="success"
                             :bordered="false"
                           >
-                            已构建
+                            曾构建
                           </n-tag>
                           <n-icon
                             v-if="row.ref === selectedVersion"
@@ -742,7 +790,13 @@ async function execute() {
                         v-for="row in filteredFallbackRows"
                         :key="row.ref"
                         class="version-row"
-                        :class="{ active: row.ref === selectedVersion }"
+                        :class="{
+                          active: row.ref === selectedVersion,
+                          disabled: row.disabled
+                        }"
+                        :title="
+                          row.disabled ? '生产环境仅可选择发布单版本' : ''
+                        "
                         @click="pickVersion(row)"
                       >
                         <n-icon class="version-ref-icon">
@@ -751,7 +805,7 @@ async function execute() {
                         <span class="version-name">{{ row.ref }}</span>
                         <span class="version-note">{{ row.note }}</span>
                         <n-tag size="tiny" type="success" :bordered="false">
-                          已构建
+                          曾构建
                         </n-tag>
                         <n-icon
                           v-if="row.ref === selectedVersion"
@@ -787,51 +841,77 @@ async function execute() {
               :key="item.key"
               :name="item.key"
               :tab="item.label"
+              :disabled="busy && activeTab !== item.key"
             >
-              <template v-if="item.key === 'service_init'">
-                <div class="init-pane">
-                  <div v-if="!isKube" class="config-grid init-select-grid">
-                    <div class="config-field">
-                      <span class="config-label">目标主机</span>
-                      <n-checkbox-group v-model:value="selectedHosts">
-                        <n-checkbox
-                          v-for="target in context.targets"
-                          :key="hostKey(target)"
-                          :value="hostKey(target)"
-                          :label="target.label || target.value"
-                        />
-                      </n-checkbox-group>
-                      <span class="config-hint">
-                        默认全选，可勾选部分主机
-                      </span>
-                    </div>
-                  </div>
-                  <div class="build-log">
-                    <div class="build-log-title">{{ logTitle }}</div>
-                    <div ref="logRef" class="build-log-body">
-                      <LogView
-                        :text="logText"
-                        :empty-text="
-                          building ? '排队中，等待构建日志…' : '暂无日志'
-                        "
-                      />
-                    </div>
-                  </div>
-                </div>
-              </template>
-              <div v-if="item.key !== 'service_init'" class="pane-result">
-                <ProvisionResultView
-                  v-if="result && result.action === item.key"
-                  :result="result"
+              <div class="operation-pane">
+                <ProvisionHistory
+                  v-if="
+                    show &&
+                    context.can_view_history &&
+                    activeTab === item.key &&
+                    !busy
+                  "
+                  :key="dc.id + '-' + item.key"
+                  :config-id="dc.id"
+                  :action="item.key"
+                  :current-id="result?.record_id"
+                  @select="showHistory"
                 />
-                <div v-else class="pane-empty">
-                  <n-spin v-if="running" size="small" />
-                  <n-icon v-else :size="40" class="pane-empty-icon">
-                    <IconifyIconOffline :icon="ACTION_ICONS[item.key]" />
-                  </n-icon>
-                  <span>{{
-                    running ? "正在执行…" : `尚未执行${item.label}`
-                  }}</span>
+                <template v-if="item.key === 'service_init'">
+                  <div class="init-pane">
+                    <div v-if="!isKube" class="config-grid init-select-grid">
+                      <div class="config-field">
+                        <span class="config-label">目标主机</span>
+                        <n-checkbox-group
+                          v-model:value="selectedHosts"
+                          :disabled="busy"
+                        >
+                          <n-checkbox
+                            v-for="target in context.targets"
+                            :key="hostKey(target)"
+                            :value="hostKey(target)"
+                            :label="target.label || target.value"
+                          />
+                        </n-checkbox-group>
+                        <span class="config-hint">
+                          默认全选，可勾选部分主机
+                        </span>
+                      </div>
+                    </div>
+                    <div class="build-log">
+                      <div class="build-log-title">{{ logTitle }}</div>
+                      <div ref="logRef" class="build-log-body">
+                        <LogView
+                          :text="logText"
+                          :empty-text="
+                            building ? '排队中，等待构建日志…' : '暂无日志'
+                          "
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </template>
+                <div v-if="item.key !== 'service_init'" class="pane-result">
+                  <ProvisionResultView
+                    v-if="result && result.action === item.key"
+                    :result="result"
+                  />
+                  <n-alert
+                    v-else-if="historyEntry && historyEntry.action === item.key"
+                    :type="historyEntry.status === 'failed' ? 'error' : 'info'"
+                    :bordered="false"
+                  >
+                    {{ historyEntry.message || historyEntry.status_label }}
+                  </n-alert>
+                  <div v-else class="pane-empty">
+                    <n-spin v-if="running" size="small" />
+                    <n-icon v-else :size="40" class="pane-empty-icon">
+                      <IconifyIconOffline :icon="ACTION_ICONS[item.key]" />
+                    </n-icon>
+                    <span>{{
+                      running ? "正在执行…" : `尚未执行${item.label}`
+                    }}</span>
+                  </div>
                 </div>
               </div>
             </n-tab-pane>
@@ -913,8 +993,16 @@ async function execute() {
   padding-top: 12px;
 }
 
-.pane-result {
+.operation-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
   height: 100%;
+}
+
+.pane-result {
+  flex: 1;
+  min-height: 0;
   overflow: auto;
 }
 
@@ -931,9 +1019,9 @@ async function execute() {
 
 .init-pane {
   display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 12px;
-  height: 100%;
   min-height: 0;
 }
 

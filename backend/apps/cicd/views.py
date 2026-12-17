@@ -4,6 +4,7 @@ import re
 import django_filters
 
 from django.db.models import Count, Q
+from django.shortcuts import get_object_or_404
 
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -11,6 +12,9 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 
+from config.pagination import StandardPagination
+
+from . import provision_history
 from .permissions import IsAdminOrProjectMember
 from .models import (
     AppConfig,
@@ -59,6 +63,8 @@ from .serializers import (
     ObjectStorageSerializer,
     PipelineAtomicNodeSerializer,
     PipelineSerializer,
+    ProvisionRecordDetailSerializer,
+    ProvisionRecordSerializer,
     ReleasePlanSerializer,
     ReleaseRecordSerializer,
     normalize_deploy_hosts,
@@ -628,14 +634,33 @@ class AppDeployConfigViewSet(viewsets.ModelViewSet):
         """初始化弹窗上下文：默认服务名/配置文件路径、目标主机或资源清单。"""
         from .provisioning import provision_context
 
-        return ok(provision_context(self.get_object()))
+        context = provision_context(self.get_object())
+        context["can_view_history"] = request.user.is_staff
+        return ok(context)
+
+    @action(detail=True, methods=["get"], url_path="provision-history")
+    def history(self, request, pk=None):
+        """按部署配置和操作分页，不加载各条记录的日志正文。"""
+        records = self.get_object().provision_records.defer("result", "build_log")
+        operation = request.query_params.get("action")
+        if operation:
+            records = records.filter(action=operation)
+        pager = StandardPagination()
+        page = pager.paginate_queryset(records, request)
+        return pager.get_paginated_response(ProvisionRecordSerializer(page, many=True).data)
+
+    @action(detail=True, methods=["get"],
+            url_path=r"provision-history/(?P<record_id>[0-9]+)")
+    def history_detail(self, request, pk=None, record_id=None):
+        entry = get_object_or_404(self.get_object().provision_records, pk=record_id)
+        return ok(ProvisionRecordDetailSerializer(entry).data)
 
     @action(detail=True, methods=["post"])
     def provision(self, request, pk=None):
         """执行配置比对 / 配置回写 / 服务初始化。
 
         入参 {action, hosts?, docs?, service_name?, config_path?,
-        tag_branch?}：
+        tag_branch?, build_version?, build_record_id?}：
         action 为 config_compare / config_writeback / service_init；
         hosts 为 server 型勾选的主机 [{resource, value}]，缺省全部；
         docs 为 kube 型勾选的资源 [{kind, name}]，缺省全部；
@@ -643,7 +668,8 @@ class AppDeployConfigViewSet(viewsets.ModelViewSet):
         与 CMDB 系统名推导；tag_branch 仅 service_init 使用，必填且须为
         同 应用+区域+环境 下已构建成功的发布版本；build_version 为构建
         产物版本号（{分支或tag}_{commit 前八位}），kube 型下发前替换
-        业务容器镜像 tag，缺省用 tag_branch。参数/凭证/目标解析失败返回
+        业务容器镜像 tag，缺省用 tag_branch。build_record_id 关联本次
+        构建与初始化的执行历史。参数/凭证/目标解析失败返回
         400 与中文 message；单目标失败在 data.results 中逐项返回，
         不影响其余目标。
         """
@@ -651,7 +677,10 @@ class AppDeployConfigViewSet(viewsets.ModelViewSet):
 
         deploy_config = self.get_object()
         action_name = str(request.data.get("action") or "").strip()
+        entry = None
         try:
+            entry = provision_history.begin(
+                deploy_config, request.user, action_name, request.data)
             data = execute(
                 deploy_config,
                 action_name,
@@ -663,7 +692,15 @@ class AppDeployConfigViewSet(viewsets.ModelViewSet):
                 build_version=request.data.get("build_version"),
             )
         except ProvisionError as exc:
+            if entry:
+                provision_history.finish(entry, error=str(exc))
             return fail(str(exc))
+        except Exception:
+            if entry:
+                provision_history.finish(entry, error="执行异常，请检查后端服务日志")
+            raise
+        provision_history.finish(entry, data=data)
+        data["record_id"] = entry.pk
         return ok(data, data.get("message") or "执行完成")
 
     @action(detail=True, methods=["post"])
@@ -696,10 +733,21 @@ class AppDeployConfigViewSet(viewsets.ModelViewSet):
         elif plan.is_auto and plan.tag_branch != tag_branch:
             plan.tag_branch = tag_branch
             plan.save(update_fields=["tag_branch", "updated_at"])
-        record, error = trigger_release_action(
-            plan, "build", request.user, tag_branch=tag_branch)
+        entry = deploy_config.provision_records.create(
+            action="service_init", operator=request.user.get_username(),
+            version=str(request.data.get("build_version") or tag_branch)[:512],
+            status="building", message="已触发构建，尚未执行服务初始化")
+        try:
+            record, error = trigger_release_action(
+                plan, "build", request.user, tag_branch=tag_branch)
+        except Exception:
+            provision_history.finish(entry, error="构建触发异常，请检查后端服务日志")
+            raise
         if error:
+            provision_history.finish(entry, error=error)
             return fail(error)
+        entry.build = record
+        entry.save(update_fields=["build"])
         return ok(ReleaseRecordSerializer(record).data, "已触发打包",
                   status.HTTP_201_CREATED)
 
@@ -1342,6 +1390,8 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
                 self._refresh_queue(record, client)
                 record.save()
             if not record.jenkins_build_url:
+                if record.status in self.TERMINAL_STATUS:
+                    provision_history.save_build_progress(record, 0, {})
                 return ok({"text": "", "size": 0, "more": True,
                            "status": record.status})
             start = int(request.query_params.get("start") or 0)
@@ -1354,6 +1404,7 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
             else None)
         record.save()
         data["status"] = record.status
+        provision_history.save_build_progress(record, start, data)
         return ok(data)
 
     @action(detail=True, methods=["post"])
@@ -1385,6 +1436,7 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
         record.message = f"已由 {request.user.username} 手动取消"
         record.finished_at = timezone.now()
         record.save()
+        provision_history.save_build_progress(record, 0, {})
         return ok(self.get_serializer(record).data)
 
     @action(detail=True, methods=["post"])

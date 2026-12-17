@@ -12,8 +12,9 @@
       的资源文档比对（按平台定义的字段结构比对，忽略集群自动填充的
       默认字段）；
     - 配置回写：读取 live 对象规范化后覆盖平台 manifest_docs；
-    - 服务初始化：读 live 对象后决定动作，不存在才 create、内容一致跳过、
-      有真实差异才 replace（幂等，不重复无谓替换）。
+    - 服务初始化：先检查并创建缺失的命名空间，再读取 live 对象，
+      不存在才 create、内容一致跳过、有真实差异才 replace。
+      整批资源下发后等待工作负载就绪，失败时收集事件和容器日志。
 
 server 目标通过 ansible ad-hoc CLI 执行（沿用项目已有依赖 ansible-core）：
 主机密码、私钥与私钥口令只写进 0600 的临时 inventory 与私钥文件，用完即删，
@@ -1046,6 +1047,35 @@ def _retag_workload_image(body, deploy_config, tag):
             retag(container)
 
 
+def _ensure_kube_namespace(api_client, namespace):
+    """下发前检查命名空间，仅在集群明确返回 404 时创建。"""
+    from kubernetes import client
+    from kubernetes.client.exceptions import ApiException
+
+    api = client.CoreV1Api(api_client)
+    try:
+        current = api.read_namespace(
+            name=namespace, _request_timeout=KUBE_TIMEOUT)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
+        try:
+            api.create_namespace(
+                body={"apiVersion": "v1", "kind": "Namespace",
+                      "metadata": {"name": namespace}},
+                _request_timeout=KUBE_TIMEOUT)
+            return f"已创建命名空间 {namespace}"
+        except ApiException as conflict:
+            if conflict.status != 409:
+                raise
+            # 可能有其他初始化请求抢先创建，重新确认该命名空间可用。
+            current = api.read_namespace(
+                name=namespace, _request_timeout=KUBE_TIMEOUT)
+    if current.status and current.status.phase == "Terminating":
+        raise ProvisionError(f"命名空间 {namespace} 正在删除，请稍后重试")
+    return f"命名空间 {namespace} 已存在"
+
+
 def _init_kube(deploy_config, target, api_client, tag=None):
     """服务初始化：把资源文档 create / replace 到集群。
 
@@ -1120,11 +1150,26 @@ def _kube_error(exc):
     return _tail(str(exc) or exc.__class__.__name__, 300)
 
 
+def _prepare_kube_namespaces(api_client, docs):
+    """每个命名空间只检查一次，失败仅阻止对应资源的下发。"""
+    logs, errors = {}, {}
+    for namespace in dict.fromkeys(doc.get("namespace") or "default"
+                                   for doc in docs):
+        try:
+            logs[namespace] = _ensure_kube_namespace(api_client, namespace)
+        except Exception as exc:  # noqa: BLE001
+            errors[namespace] = (
+                f"准备命名空间 {namespace} 失败：{_kube_error(exc)}")
+    return logs, errors
+
+
 def _kube_items(deploy_config, action, docs, source, tag=None):
     """kube 型执行入口：解析集群凭证 → 逐资源 read / init。"""
     from django.core.exceptions import ImproperlyConfigured
 
     from apps.secret.services import kube_api_client, resolve_kube_credential
+
+    from .kube_rollout import wait_for_workloads
 
     if not deploy_config.kube_cluster:
         return [_kube_item(target, "failed",
@@ -1141,17 +1186,31 @@ def _kube_items(deploy_config, action, docs, source, tag=None):
     results = []
     try:
         with kube_api_client(conf) as api_client:
+            namespace_logs, namespace_errors = {}, {}
+            if action == "service_init":
+                namespace_logs, namespace_errors = _prepare_kube_namespaces(
+                    api_client, docs)
             for target in docs:
+                namespace = target.get("namespace") or "default"
+                if namespace in namespace_errors:
+                    results.append(_kube_item(
+                        target, "failed", message=namespace_errors[namespace]))
+                    continue
                 try:
                     if action == "service_init":
-                        results.append(_init_kube(deploy_config, target,
-                                                  api_client, tag=tag))
+                        row = _init_kube(deploy_config, target, api_client,
+                                         tag=tag)
                     else:
-                        results.append(_read_kube(deploy_config, target,
-                                                  api_client, action))
+                        row = _read_kube(deploy_config, target, api_client,
+                                         action)
                 except Exception as exc:  # noqa: BLE001 单资源失败不影响其余
-                    results.append(_kube_item(
-                        target, "failed", message=_kube_error(exc)))
+                    row = _kube_item(target, "failed", message=_kube_error(exc))
+                namespace_log = namespace_logs.pop(namespace, "")
+                if namespace_log:
+                    row["log"] = f"{namespace_log}\n{row['log']}".rstrip()
+                results.append(row)
+            if action == "service_init":
+                wait_for_workloads(api_client, docs, results)
     except Exception as exc:  # noqa: BLE001 连不上集群时逐项说明原因
         message = _kube_error(exc)
         return [_kube_item(target, "failed",
@@ -1229,6 +1288,12 @@ def _summary(results):
         "failed": sum(1 for row in results if row["status"] == "failed"),
         "changed": sum(1 for row in results if row.get("changed")),
     }
+
+
+def workload_failed(action, release_type, results):
+    return action == "service_init" and release_type == "kube" and any(
+        row["status"] == "failed" and row["target"].lower().startswith(
+            ("deployment/", "statefulset/")) for row in results)
 
 
 def _result_message(action, summary, saved, inconsistent):
@@ -1319,6 +1384,8 @@ def execute(deploy_config, action, *, hosts=None, docs=None, config_path=None,
 
     summary = _summary(results)
     message = _result_message(action, summary, saved, inconsistent)
+    if workload_failed(action, app.release_type, results):
+        message = "服务初始化失败，工作负载未确认就绪，请查看执行日志"
     for row in results:
         row.pop("writeback_yaml", None)
     return {

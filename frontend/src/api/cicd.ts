@@ -566,6 +566,7 @@ export interface ProvisionVersion {
 
 /** 初始化弹窗上下文：默认服务名/路径与目标列表 */
 export interface ProvisionContext {
+  can_view_history: boolean;
   app: number;
   app_name: string;
   project: string;
@@ -618,6 +619,7 @@ export interface ProvisionSummary {
 }
 
 export interface ProvisionResult {
+  record_id?: number;
   action: ProvisionAction;
   action_label: string;
   release_type: "server" | "kube";
@@ -631,6 +633,40 @@ export interface ProvisionResult {
 export const getProvisionContext = (deployConfigId: number) =>
   http.get<R<ProvisionContext>, any>(
     `${base}/deploy-configs/${deployConfigId}/provision-context/`
+  );
+
+export interface ProvisionRecord {
+  id: number;
+  action: ProvisionAction;
+  operator: string;
+  started_at: string;
+  finished_at: string | null;
+  status: "building" | "built" | "running" | "success" | "partial" | "failed";
+  status_label: string;
+  version: string;
+  message: string;
+  build_id: number | null;
+}
+
+export interface ProvisionRecordDetail extends ProvisionRecord {
+  build_log: string;
+  result: ProvisionResult | null;
+}
+
+export const getProvisionHistory = (
+  id: number,
+  action: ProvisionAction,
+  page: number,
+  page_size: number
+) =>
+  http.get<R<{ total: number; list: ProvisionRecord[] }>, any>(
+    `${base}/deploy-configs/${id}/provision-history/`,
+    { params: { action, page, page_size } }
+  );
+
+export const getProvisionRecord = (id: number, recordId: number) =>
+  http.get<R<ProvisionRecordDetail>, any>(
+    `${base}/deploy-configs/${id}/provision-history/${recordId}/`
   );
 
 /** 执行初始化动作：默认对全部目标执行（hosts / docs 不传即全量）
@@ -651,6 +687,7 @@ export const runProvision = (
     config_path?: string;
     tag_branch?: string;
     build_version?: string;
+    build_record_id?: number;
   }
 ) =>
   http.post<R<ProvisionResult>, any>(
@@ -666,11 +703,12 @@ export const runProvision = (
  */
 export const buildProvisionVersion = (
   deployConfigId: number,
-  tag_branch: string
+  tag_branch: string,
+  build_version?: string
 ) =>
   http.post<R<ReleaseRecord>, any>(
     `${base}/deploy-configs/${deployConfigId}/build/`,
-    { data: { tag_branch } }
+    { data: { tag_branch, build_version } }
   );
 
 // ---------------- 构建区域 ----------------

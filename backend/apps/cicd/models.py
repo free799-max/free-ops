@@ -977,6 +977,37 @@ class ReleaseRecord(models.Model):
         return f"{self.plan.name} #{self.jenkins_build_number or '-'}"
 
 
+class ProvisionRecord(models.Model):
+    """某条部署配置的一次初始化操作，打包和服务下发共用同一条记录。"""
+
+    deploy_config = models.ForeignKey(
+        AppDeployConfig, on_delete=models.CASCADE,
+        related_name="provision_records", verbose_name="部署配置")
+    action = models.CharField("操作", max_length=24, choices=[
+        ("config_compare", "配置比对"), ("config_writeback", "配置回写"),
+        ("service_init", "服务初始化")])
+    operator = models.CharField("执行人", max_length=150)
+    started_at = models.DateTimeField("开始时间", auto_now_add=True)
+    finished_at = models.DateTimeField("结束时间", null=True, blank=True)
+    status = models.CharField("状态", max_length=16, default="running", choices=[
+        ("building", "已触发构建"), ("built", "已构建，未初始化"),
+        ("running", "执行中"), ("success", "成功"),
+        ("partial", "部分成功"), ("failed", "失败")])
+    version = models.CharField("构建版本", max_length=512, blank=True)
+    build = models.OneToOneField(
+        ReleaseRecord, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="provision_record", verbose_name="构建记录")
+    build_log = models.TextField("构建日志", blank=True)
+    build_offset = models.PositiveBigIntegerField("构建日志偏移", default=0)
+    message = models.TextField("执行摘要", blank=True)
+    result = models.JSONField("执行结果", default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-id"]
+        indexes = [models.Index(fields=["deploy_config", "action", "-id"],
+                                name="cicd_provision_history")]
+
+
 class ObjectStorage(models.Model):
     """对象存储（MinIO/S3）：发布产物上传与临时下载链接的存储配置。
 

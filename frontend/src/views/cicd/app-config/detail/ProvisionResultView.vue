@@ -124,16 +124,15 @@ interface KubeSection {
 const kubeSections = computed<KubeSection[]>(() =>
   props.result.results.map(item => {
     const failed = item.status !== "success";
-    const isInit = props.result.action === "service_init";
     return {
       label: item.target_label || item.target,
       state: stateLabel(item),
       tagType: failed ? "error" : item.changed ? "warning" : "success",
       error: failed ? item.message || "执行失败" : "",
-      note: !failed && item.diff ? item.message || "" : "",
+      note: !failed ? item.message || "" : "",
       lines:
         !failed && item.diff ? diffLines(item.diff.replace(/\n+$/, "")) : [],
-      log: !failed && isInit && item.log ? item.log : ""
+      log: item.log || ""
     };
   })
 );

@@ -2470,7 +2470,7 @@ class ProvisionVersionTests(TestCase):
             plan=auto_plan, action="build", status="success",
             tag_branch="origin/dev")
         context = provisioning.provision_context(self.dc)
-        self.assertEqual(context["plans"], [])
+        self.assertEqual([p["id"] for p in context["plans"]], [self.plan.id])
         self.assertEqual([v["tag_branch"] for v in context["versions"]],
                          ["origin/dev"])
 
@@ -2667,6 +2667,105 @@ class ProvisionServerExecutorTests(SimpleTestCase):
                 "/etc/supervisor/conf.d/order.conf", "order", [])
         self.assertEqual(runner.call_args_list[1].args[2], "shell")
         self.assertIn("supervisorctl", runner.call_args_list[1].args[3])
+
+
+class ProvisionNamespaceTests(SimpleTestCase):
+    """模拟集群返回值，验证命名空间和资源的实际操作顺序。"""
+
+    def setUp(self):
+        from kubernetes.client.exceptions import ApiException
+
+        self.missing = ApiException(status=404, reason="Not Found")
+        self.forbidden = ApiException(status=403, reason="Forbidden")
+        self.core = mock.Mock()
+        self.core.read_namespaced_service.side_effect = self.missing
+        self.core.read_namespaced_config_map.side_effect = self.missing
+        self.config = SimpleNamespace(kube_cluster="c1", manifest_docs=[
+            {"kind": kind, "name": "demo-java",
+             "yaml": f"apiVersion: v1\nkind: {kind}\nmetadata:\n"
+                     "  name: demo-java\n  namespace: demo-project\n"}
+            for kind in ("Service", "ConfigMap")
+        ])
+
+    def run_items(self, action="service_init"):
+        with mock.patch("apps.secret.services.resolve_kube_credential",
+                        return_value=({}, None)), \
+                mock.patch("apps.secret.services.kube_api_client"), \
+                mock.patch("kubernetes.client.CoreV1Api", return_value=self.core):
+            return provisioning._kube_items(
+                self.config, action, provisioning.resolve_kube_docs(self.config),
+                "test")
+
+    def test_create_missing_namespace_once_before_resources(self):
+        self.core.read_namespace.side_effect = self.missing
+        rows = self.run_items()
+        self.assertEqual([row["status"] for row in rows], ["success", "success"])
+        self.assertEqual([call[0] for call in self.core.method_calls], [
+            "read_namespace", "create_namespace",
+            "read_namespaced_service", "create_namespaced_service",
+            "read_namespaced_config_map", "create_namespaced_config_map",
+        ])
+        self.core.read_namespace.assert_called_once_with(
+            name="demo-project", _request_timeout=provisioning.KUBE_TIMEOUT)
+        self.core.create_namespace.assert_called_once_with(
+            body={"apiVersion": "v1", "kind": "Namespace",
+                  "metadata": {"name": "demo-project"}},
+            _request_timeout=provisioning.KUBE_TIMEOUT)
+        self.assertIn("已创建命名空间 demo-project", rows[0]["log"])
+        self.assertIn("创建 Service/demo-java", rows[0]["log"])
+        self.assertNotIn("已创建命名空间", rows[1]["log"])
+
+    def test_existing_namespace_is_reused(self):
+        rows = self.run_items()
+        self.core.read_namespace.assert_called_once()
+        self.core.create_namespace.assert_not_called()
+        self.assertIn("命名空间 demo-project 已存在", rows[0]["log"])
+        self.assertTrue(all(row["status"] == "success" for row in rows))
+
+    def test_concurrent_creation_rechecks_namespace(self):
+        from kubernetes.client.exceptions import ApiException
+
+        self.core.read_namespace.side_effect = [self.missing, mock.Mock()]
+        self.core.create_namespace.side_effect = ApiException(status=409)
+        rows = self.run_items()
+        self.assertEqual(self.core.read_namespace.call_count, 2)
+        self.core.create_namespace.assert_called_once()
+        self.assertTrue(all(row["status"] == "success" for row in rows))
+
+    def test_read_forbidden_does_not_create(self):
+        self.core.read_namespace.side_effect = self.forbidden
+        rows = self.run_items()
+        self.assertEqual([c[0] for c in self.core.method_calls], ["read_namespace"])
+        for row in rows:
+            self.assertEqual(row["status"], "failed")
+            self.assertIn("demo-project", row["message"])
+            self.assertIn("403", row["message"])
+
+    def test_create_forbidden_only_blocks_affected_namespace(self):
+        self.config.manifest_docs[1]["yaml"] = (
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo-java\n")
+        self.core.read_namespace.side_effect = [self.missing, mock.Mock()]
+        self.core.create_namespace.side_effect = self.forbidden
+        first, second = self.run_items()
+        self.assertEqual(first["status"], "failed")
+        self.assertIn("403", first["message"])
+        self.core.read_namespaced_service.assert_not_called()
+        self.assertEqual(second["status"], "success")
+        self.assertEqual(self.core.create_namespaced_config_map.call_args.kwargs[
+            "namespace"], "default")
+
+    def test_terminating_namespace_blocks_resources(self):
+        self.core.read_namespace.return_value.status.phase = "Terminating"
+        rows = self.run_items()
+        self.assertIn("正在删除", rows[0]["message"])
+        self.assertEqual([c[0] for c in self.core.method_calls], ["read_namespace"])
+
+    def test_compare_and_writeback_do_not_touch_namespaces(self):
+        for action in ("config_compare", "config_writeback"):
+            with self.subTest(action=action):
+                self.run_items(action)
+                self.core.read_namespace.assert_not_called()
+                self.core.create_namespace.assert_not_called()
 
 
 class ProvisionKubeExecutorTests(SimpleTestCase):

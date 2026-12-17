@@ -23,6 +23,7 @@ from .models import (
     ObjectStorage,
     Pipeline,
     PipelineAtomicNode,
+    ProvisionRecord,
     ReleasePlan,
     ReleaseRecord,
 )
@@ -880,6 +881,25 @@ class ReleasePlanSerializer(serializers.ModelSerializer):
 
     def validate_deploy_hosts(self, value):
         return normalize_deploy_hosts(value)
+
+
+class ProvisionRecordSerializer(serializers.ModelSerializer):
+    status_label = serializers.CharField(source="get_status_display")
+
+    class Meta:
+        model = ProvisionRecord
+        fields = ("id", "action", "operator", "started_at", "finished_at",
+                  "status", "status_label", "version", "message", "build_id")
+
+
+class ProvisionRecordDetailSerializer(ProvisionRecordSerializer):
+    result = serializers.SerializerMethodField()
+
+    def get_result(self, obj):
+        return obj.result or None
+
+    class Meta(ProvisionRecordSerializer.Meta):
+        fields = ProvisionRecordSerializer.Meta.fields + ("result", "build_log")
 
 
 class ReleaseRecordSerializer(serializers.ModelSerializer):
