@@ -127,14 +127,14 @@ const modules: PlatformModule[] = [
     key: "ticket",
     name: "工单系统",
     desc: "运维工单提交、审批与流转跟踪",
-    path: "/ticket/mine",
+    path: "/ticket/create",
     features: [
-      { name: "我的工单", status: "doing", path: "/ticket/mine" },
-      { name: "工单管理", status: "doing", path: "/ticket/manage" },
-      { name: "工单分类", status: "doing", path: "/ticket/category" },
-      { name: "流程定义", status: "doing", path: "/ticket/process" },
-      { name: "审批中心", status: "doing", path: "/ticket/approval" },
-      { name: "工单统计", status: "doing", path: "/ticket/stats" }
+      { name: "提交工单", status: "doing", path: "/ticket/create" },
+      { name: "工单中心", status: "doing", path: "/ticket/list" },
+      { name: "工单配置", status: "doing", path: "/ticket/config" },
+      { name: "工单统计", status: "doing", path: "/ticket/stats" },
+      { name: "审批中心", status: "doing", path: "/workflow/tasks" },
+      { name: "流程管理", status: "doing", path: "/workflow/definitions" }
     ]
   }
 ];
@@ -206,8 +206,8 @@ function toggleNote(key: string) {
 }
 
 function onFeature(m: PlatformModule, f: ModuleFeature) {
-  if (f.status === "done") {
-    if (f.path) router.push(f.path);
+  if (f.status === "done" || f.path) {
+    go(f.path);
     return;
   }
   if (f.status === "doing") {
@@ -225,16 +225,28 @@ function go(path?: string) {
 <template>
   <div class="page welcome">
     <div class="hero">
-      <a
-        class="hero-gitee"
-        href="https://gitee.com/chengcuichao/free-ops"
-        target="_blank"
-        rel="noopener noreferrer"
-        title="Gitee 项目仓库"
-      >
-        <IconifyIconOnline icon="simple-icons:gitee" width="15" />
-        <span>Gitee</span>
-      </a>
+      <div class="hero-links">
+        <a
+          class="hero-link"
+          href="https://github.com/free799-max/free-ops"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="GitHub 项目仓库"
+        >
+          <IconifyIconOnline icon="simple-icons:github" width="15" />
+          <span>GitHub</span>
+        </a>
+        <a
+          class="hero-link"
+          href="https://gitee.com/chengcuichao/free-ops"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Gitee 项目仓库"
+        >
+          <IconifyIconOnline icon="simple-icons:gitee" width="15" />
+          <span>Gitee</span>
+        </a>
+      </div>
       <h1 class="hero-title">FreeOps 运维平台</h1>
       <p class="hero-desc">
         以可配置 CMDB
@@ -344,7 +356,7 @@ function go(path?: string) {
                 :class="f.status === 'doing' ? 'dot-doing' : 'dot-hollow'"
               />
               <span class="row-name">{{ f.name }}</span>
-              <n-icon v-if="f.status === 'done'" :size="13" class="row-arrow">
+              <n-icon v-if="f.path" :size="13" class="row-arrow">
                 <ArrowForwardOutline />
               </n-icon>
             </div>
@@ -457,12 +469,17 @@ function go(path?: string) {
   letter-spacing: -0.01em;
 }
 
-/* 右上角 Gitee 入口 */
-.hero-gitee {
+/* 右上角项目仓库入口 */
+.hero-links {
   position: absolute;
   top: 20px;
   right: 24px;
   z-index: 2;
+  display: flex;
+  gap: 8px;
+}
+
+.hero-link {
   display: inline-flex;
   gap: 6px;
   align-items: center;
@@ -478,7 +495,7 @@ function go(path?: string) {
     transform 0.15s ease;
 }
 
-.hero-gitee:hover {
+.hero-link:hover {
   color: #fff;
   background: rgba(255, 255, 255, 0.22);
   transform: translateY(-1px);
@@ -882,7 +899,7 @@ function go(path?: string) {
     transform 0.15s ease;
 }
 
-.row-done:hover .row-arrow {
+.feature-row:hover .row-arrow {
   opacity: 1;
   transform: translateX(2px);
 }

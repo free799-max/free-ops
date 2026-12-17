@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref, watch } from "vue";
-import { NCheckbox, NSwitch, NTag } from "naive-ui";
+import { NSwitch } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
 import { message } from "@/utils/message";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
@@ -46,10 +46,25 @@ const modelPerms = ref<any[]>([]);
 const fieldPerms = ref<any[]>([]);
 
 const selectedRoleId = ref<number | null>(null);
+const roleKeyword = ref("");
 
 const currentRole = computed(
   () => roles.value.find(r => r.id === selectedRoleId.value) || null
 );
+
+const filteredRoles = computed(() => {
+  const kw = roleKeyword.value.trim().toLowerCase();
+  if (!kw) return roles.value;
+  return roles.value.filter(r =>
+    [r.name, r.code, r.description || ""].some(v =>
+      v.toLowerCase().includes(kw)
+    )
+  );
+});
+
+function roleInitial(name: string) {
+  return name.trim().slice(0, 1).toUpperCase() || "R";
+}
 
 async function loadBase() {
   const [r, m, mp, fp] = await Promise.all([
@@ -175,22 +190,70 @@ const matrixDirty = computed(
     ) !== matrixSnapshot
 );
 
+const groupPalette = [
+  { color: "#4f46e5", background: "rgba(79, 70, 229, 0.09)" },
+  { color: "#0284c7", background: "rgba(2, 132, 199, 0.09)" },
+  { color: "#059669", background: "rgba(5, 150, 105, 0.09)" },
+  { color: "#d97706", background: "rgba(217, 119, 6, 0.1)" },
+  { color: "#7c3aed", background: "rgba(124, 58, 237, 0.09)" },
+  { color: "#db2777", background: "rgba(219, 39, 119, 0.09)" }
+];
+
+const groupOptions = computed(() => {
+  const counts = new Map<string, number>();
+  models.value.forEach(m => {
+    const key = m.group_name || "未分组";
+    counts.set(key, (counts.get(key) || 0) + 1);
+  });
+  return Array.from(counts.entries()).map(([key, count], index) => ({
+    key,
+    label: key,
+    count,
+    color: groupPalette[index % groupPalette.length]
+  }));
+});
+
+const activeGroup = ref("all");
+
+function groupStyle(name?: string) {
+  const key = name || "未分组";
+  return (
+    groupOptions.value.find(g => g.key === key)?.color || groupPalette[0]
+  );
+}
+
 const filteredMatrix = computed(() => {
   const kw = keyword.value.trim().toLowerCase();
-  if (!kw) return matrix.value;
-  return matrix.value.filter(
-    r =>
+  return matrix.value.filter(r => {
+    const group = r.model.group_name || "未分组";
+    if (activeGroup.value !== "all" && group !== activeGroup.value)
+      return false;
+    if (!kw) return true;
+    return (
       r.model.name.toLowerCase().includes(kw) ||
       r.model.code.toLowerCase().includes(kw) ||
-      (r.model.group_name || "").toLowerCase().includes(kw)
-  );
+      group.toLowerCase().includes(kw)
+    );
+  });
 });
+
+const permissionDefs: { key: PermKey; label: string }[] = [
+  { key: "can_view", label: "查看" },
+  { key: "can_add", label: "新增" },
+  { key: "can_change", label: "编辑" },
+  { key: "can_delete", label: "删除" }
+];
 
 /** 某权限列在当前筛选结果下是否已全部开启 */
 function columnAllOn(key: PermKey) {
   return (
-    filteredMatrix.value.length > 0 && filteredMatrix.value.every(r => r[key])
+    filteredMatrix.value.length > 0 &&
+    filteredMatrix.value.every(r => r[key])
   );
+}
+
+function columnSome(key: PermKey) {
+  return !columnAllOn(key) && filteredMatrix.value.some(r => r[key]);
 }
 
 function toggleColumn(key: PermKey, on: boolean) {
@@ -198,6 +261,10 @@ function toggleColumn(key: PermKey, on: boolean) {
   matrix.value.forEach(r => {
     if (ids.has(r.model.id)) r[key] = on;
   });
+}
+
+function setPerm(row: MatrixRow, key: PermKey, value: boolean) {
+  row[key] = value;
 }
 
 const savingMatrix = ref(false);
@@ -225,114 +292,6 @@ async function saveMatrix() {
     savingMatrix.value = false;
   }
 }
-
-function permHeader(title: string, key: PermKey) {
-  return () =>
-    h(
-      "div",
-      {
-        style:
-          "display: flex; gap: 6px; align-items: center; justify-content: center;"
-      },
-      [
-        h("span", null, title),
-        h(NCheckbox, {
-          size: "small",
-          checked: columnAllOn(key),
-          "onUpdate:checked": (v: boolean) => toggleColumn(key, v)
-        })
-      ]
-    );
-}
-
-function permSwitch(row: MatrixRow, key: PermKey) {
-  return h(NSwitch, {
-    size: "small",
-    value: row[key],
-    "onUpdate:value": (v: boolean) => {
-      row[key] = v;
-    }
-  });
-}
-
-const matrixColumns: DataTableColumns<MatrixRow> = [
-  {
-    title: "模型",
-    key: "model",
-    minWidth: 180,
-    render(row) {
-      return h("span", null, [
-        row.model.name,
-        h(
-          "span",
-          {
-            style:
-              "font-size: 12px; color: var(--text-muted); margin-left: 6px;"
-          },
-          row.model.code
-        )
-      ]);
-    }
-  },
-  {
-    title: "分组",
-    key: "group",
-    width: 120,
-    render(row) {
-      return row.model.group_name
-        ? h(
-            NTag,
-            { size: "small", bordered: false },
-            { default: () => row.model.group_name }
-          )
-        : "-";
-    }
-  },
-  {
-    key: "can_view",
-    width: 100,
-    align: "center",
-    title: permHeader("查看", "can_view"),
-    render: row => permSwitch(row, "can_view")
-  },
-  {
-    key: "can_add",
-    width: 100,
-    align: "center",
-    title: permHeader("新增", "can_add"),
-    render: row => permSwitch(row, "can_add")
-  },
-  {
-    key: "can_change",
-    width: 100,
-    align: "center",
-    title: permHeader("编辑", "can_change"),
-    render: row => permSwitch(row, "can_change")
-  },
-  {
-    key: "can_delete",
-    width: 100,
-    align: "center",
-    title: permHeader("删除", "can_delete"),
-    render: row => permSwitch(row, "can_delete")
-  },
-  {
-    title: "字段权限",
-    key: "actions",
-    width: 100,
-    align: "center",
-    render(row) {
-      return h(
-        "a",
-        {
-          style: "color: var(--primary); cursor: pointer; font-size: 13px;",
-          onClick: () => openFieldDrawer(row.model)
-        },
-        "配置"
-      );
-    }
-  }
-];
 
 // ---------------- 字段权限抽屉 ----------------
 
@@ -444,6 +403,10 @@ const fieldColumns: DataTableColumns<FieldRow> = [
 const AddIcon = useRenderIcon("ri:add-line");
 const EditIcon = useRenderIcon("ri:edit-2-line");
 const DeleteIcon = useRenderIcon("ri:delete-bin-6-line");
+const SearchIcon = useRenderIcon("ri:search-line");
+const SaveIcon = useRenderIcon("ri:save-3-line");
+const SettingsIcon = useRenderIcon("ri:settings-4-line");
+const InfoIcon = useRenderIcon("ri:information-line");
 
 onMounted(loadBase);
 </script>
@@ -453,31 +416,81 @@ onMounted(loadBase);
     <!-- 左侧：角色管理 -->
     <aside class="role-panel">
       <div class="role-panel-header">
-        <span class="role-panel-title">角色</span>
-        <n-button quaternary circle size="small" @click="openRoleCreate">
+        <div class="role-panel-heading">
+          <span class="role-panel-title">角色列表</span>
+          <span class="role-panel-subtitle">共 {{ roles.length }} 个角色</span>
+        </div>
+        <n-button
+          type="primary"
+          secondary
+          size="small"
+          aria-label="新建角色"
+          @click="openRoleCreate"
+        >
           <template #icon>
             <n-icon :component="AddIcon" />
           </template>
+          新建
         </n-button>
+      </div>
+
+      <div class="role-search">
+        <n-input
+          v-model:value="roleKeyword"
+          size="small"
+          clearable
+          placeholder="搜索角色名称或编码"
+          aria-label="搜索角色"
+        >
+          <template #prefix>
+            <n-icon :component="SearchIcon" />
+          </template>
+        </n-input>
       </div>
 
       <div class="role-list">
         <div
-          v-for="role in roles"
+          v-for="role in filteredRoles"
           :key="role.id"
           class="role-item"
           :class="{ active: role.id === selectedRoleId }"
-          @click="selectedRoleId = role.id"
         >
-          <div class="role-item-main">
-            <div class="role-item-name">
-              <span class="ellipsis">{{ role.name }}</span>
-              <n-tag v-if="role.is_builtin" size="tiny" type="info">内置</n-tag>
-            </div>
-            <div class="role-item-code ellipsis">{{ role.code }}</div>
-          </div>
+          <button
+            type="button"
+            class="role-item-main"
+            :aria-pressed="role.id === selectedRoleId"
+            @click="selectedRoleId = role.id"
+          >
+            <span class="role-avatar" :class="{ active: role.id === selectedRoleId }">
+              {{ roleInitial(role.name) }}
+            </span>
+            <span class="role-item-text">
+              <span class="role-item-name">
+                <span class="ellipsis">{{ role.name }}</span>
+                <n-tag
+                  v-if="role.is_builtin"
+                  size="tiny"
+                  type="info"
+                  :bordered="false"
+                >
+                  内置
+                </n-tag>
+              </span>
+              <span class="role-item-code ellipsis">{{ role.code }}</span>
+              <span v-if="role.description" class="role-item-desc ellipsis">
+                {{ role.description }}
+              </span>
+            </span>
+          </button>
           <div class="role-item-actions" @click.stop>
-            <n-button quaternary circle size="tiny" @click="openRoleEdit(role)">
+            <n-button
+              quaternary
+              circle
+              size="tiny"
+              title="编辑角色"
+              aria-label="编辑角色"
+              @click="openRoleEdit(role)"
+            >
               <template #icon>
                 <n-icon :component="EditIcon" />
               </template>
@@ -489,6 +502,8 @@ onMounted(loadBase);
                   circle
                   size="tiny"
                   type="error"
+                  title="删除角色"
+                  aria-label="删除角色"
                   :disabled="role.is_builtin"
                 >
                   <template #icon>
@@ -500,58 +515,222 @@ onMounted(loadBase);
             </n-popconfirm>
           </div>
         </div>
-        <n-empty v-if="!roles.length" description="暂无角色" size="small" />
+        <n-empty
+          v-if="!filteredRoles.length"
+          :description="roleKeyword ? '没有匹配的角色' : '暂无角色'"
+          size="small"
+        />
       </div>
 
-      <p class="role-panel-note">
-        菜单权限请在
-        <router-link to="/system/roles">系统管理 - 角色管理</router-link>
-        中配置
-      </p>
+      <div class="role-panel-note">
+        <n-icon :component="InfoIcon" :size="14" />
+        <span>
+          菜单权限请前往
+          <router-link to="/system/roles">系统管理 · 角色管理</router-link>
+          配置
+        </span>
+      </div>
     </aside>
 
     <!-- 右侧：权限配置 -->
     <section class="perm-content">
       <template v-if="currentRole">
-        <div class="page-header">
-          <div class="perm-title">
-            <h2>{{ currentRole.name }}</h2>
-            <span class="perm-title-code">{{ currentRole.code }}</span>
+        <div class="workspace-card">
+          <header class="workspace-header">
+            <div class="header-main">
+              <div class="role-identity">
+                <div class="role-hero-avatar">
+                  {{ roleInitial(currentRole.name) }}
+                </div>
+                <div class="identity-text">
+                  <div class="role-title-row">
+                    <h2>{{ currentRole.name }}</h2>
+                    <n-tag
+                      v-if="currentRole.is_builtin"
+                      size="small"
+                      type="info"
+                      :bordered="false"
+                    >
+                      内置角色
+                    </n-tag>
+                    <span v-if="matrixDirty" class="dirty-badge">
+                      <i />未保存
+                    </span>
+                  </div>
+                  <div class="role-meta-row">
+                    <span class="role-code">{{ currentRole.code }}</span>
+                    <span class="meta-sep" />
+                    <span class="role-desc">
+                      {{ currentRole.description || "暂无角色描述" }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <n-button
+                type="primary"
+                :loading="savingMatrix"
+                :disabled="!matrixDirty"
+                class="save-btn"
+                @click="saveMatrix"
+              >
+                <template #icon>
+                  <n-icon :component="SaveIcon" />
+                </template>
+                保存权限
+              </n-button>
+            </div>
+          </header>
+
+          <div class="matrix-toolbar">
+            <div class="toolbar-left">
+              <span class="matrix-title">模型权限</span>
+              <div class="group-tabs" role="group" aria-label="按模型分组筛选">
+                <button
+                  type="button"
+                  class="group-tab"
+                  :class="{ active: activeGroup === 'all' }"
+                  :aria-pressed="activeGroup === 'all'"
+                  @click="activeGroup = 'all'"
+                >
+                  全部
+                  <span>{{ matrix.length }}</span>
+                </button>
+                <button
+                  v-for="group in groupOptions"
+                  :key="group.key"
+                  type="button"
+                  class="group-tab"
+                  :class="{ active: activeGroup === group.key }"
+                  :aria-pressed="activeGroup === group.key"
+                  @click="activeGroup = group.key"
+                >
+                  <i :style="{ background: group.color.color }" />
+                  {{ group.label }}
+                  <span>{{ group.count }}</span>
+                </button>
+              </div>
+            </div>
+            <div class="toolbar-right">
+              <span class="matrix-count">
+                {{ filteredMatrix.length }} / {{ matrix.length }} 个模型
+              </span>
+              <n-input
+                v-model:value="keyword"
+                size="small"
+                clearable
+                placeholder="搜索模型名称 / 编码 / 分组"
+                aria-label="搜索模型"
+                class="model-search"
+              >
+                <template #prefix>
+                  <n-icon :component="SearchIcon" />
+                </template>
+              </n-input>
+            </div>
           </div>
-          <div class="perm-header-actions">
-            <n-input
-              v-model:value="keyword"
-              size="small"
-              clearable
-              placeholder="搜索模型名称 / 编码 / 分组"
-              style="width: 220px"
-            />
-            <n-button
-              type="primary"
-              size="small"
-              :loading="savingMatrix"
-              :disabled="!matrixDirty"
-              @click="saveMatrix"
-            >
-              保存权限
-            </n-button>
+
+          <div class="table-scroll">
+            <table class="perm-table">
+              <colgroup>
+                <col />
+                <col class="col-group" />
+                <col v-for="item in permissionDefs" :key="item.key" class="col-perm" />
+                <col class="col-action" />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th class="th-model">模型</th>
+                  <th class="th-group">分组</th>
+                  <th
+                    v-for="item in permissionDefs"
+                    :key="item.key"
+                    class="th-perm"
+                  >
+                    <div class="perm-col-head">
+                      <span>{{ item.label }}</span>
+                      <n-checkbox
+                        size="small"
+                        :checked="columnAllOn(item.key)"
+                        :indeterminate="columnSome(item.key)"
+                        :aria-label="`全选当前筛选结果的${item.label}权限`"
+                        @update:checked="v => toggleColumn(item.key, v)"
+                      />
+                    </div>
+                  </th>
+                  <th class="th-action">字段权限</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in filteredMatrix" :key="row.model.id">
+                  <td>
+                    <div class="model-cell">
+                      <span
+                        class="model-avatar"
+                        :style="groupStyle(row.model.group_name)"
+                      >
+                        {{ row.model.name.slice(0, 1) }}
+                      </span>
+                      <div class="model-text">
+                        <span class="model-name">{{ row.model.name }}</span>
+                        <span class="model-code">{{ row.model.code }}</span>
+                      </div>
+                    </div>
+                  </td>
+                  <td>
+                    <span
+                      class="group-pill"
+                      :style="groupStyle(row.model.group_name)"
+                    >
+                      {{ row.model.group_name || "未分组" }}
+                    </span>
+                  </td>
+                  <td
+                    v-for="item in permissionDefs"
+                    :key="item.key"
+                    class="perm-cell"
+                  >
+                    <n-switch
+                      size="small"
+                      :value="row[item.key]"
+                      :aria-label="`${row.model.name}${item.label}权限`"
+                      @update:value="v => setPerm(row, item.key, v)"
+                    />
+                  </td>
+                  <td class="action-cell">
+                    <n-button
+                      size="small"
+                      quaternary
+                      type="primary"
+                      class="field-btn"
+                      @click="openFieldDrawer(row.model)"
+                    >
+                      <template #icon>
+                        <n-icon :component="SettingsIcon" />
+                      </template>
+                      配置
+                    </n-button>
+                  </td>
+                </tr>
+                <tr v-if="!filteredMatrix.length">
+                  <td colspan="7" class="empty-row">
+                    <n-empty description="没有匹配的模型" size="small" />
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
-        <p class="note">
-          「查看」决定该角色成员能否在「模型订阅」中订阅此模型（订阅后即可查看数据）；超级管理员拥有全部权限，无需配置。行内「字段权限」可逐模型配置字段读写。
-        </p>
-
-        <n-data-table
-          :columns="matrixColumns"
-          :data="filteredMatrix"
-          :row-key="(row: MatrixRow) => row.model.id"
-          striped
-          flex-height
-          class="matrix-table"
-          size="small"
-        />
       </template>
-      <n-empty v-else description="请选择或创建一个角色" class="perm-empty" />
+      <div v-else class="empty-state">
+        <n-empty description="请选择或创建一个角色">
+          <template #extra>
+            <n-button type="primary" secondary size="small" @click="openRoleCreate">
+              新建角色
+            </n-button>
+          </template>
+        </n-empty>
+      </div>
     </section>
 
     <!-- 角色新建/编辑弹窗 -->
@@ -593,20 +772,26 @@ onMounted(loadBase);
     </n-modal>
 
     <!-- 字段权限抽屉 -->
-    <n-drawer v-model:show="drawerShow" :width="440">
-      <n-drawer-content :title="`字段权限 - ${drawerModel?.name ?? ''}`">
-        <p class="drawer-note">
-          控制角色「{{ currentRole?.name }}」对模型「{{
-            drawerModel?.name
-          }}」各字段的读写；无配置默认可读可写。
-        </p>
-        <n-data-table
-          :columns="fieldColumns"
-          :data="fieldRows"
-          :row-key="(row: FieldRow) => row.field"
-          :max-height="480"
-          size="small"
-        />
+    <n-drawer v-model:show="drawerShow" :width="500">
+      <n-drawer-content :title="`字段权限 · ${drawerModel?.name ?? ''}`">
+        <div class="drawer-note">
+          <n-icon :component="InfoIcon" :size="16" />
+          <span>
+            控制角色「{{ currentRole?.name }}」对模型「{{
+              drawerModel?.name
+            }}」各字段的读写权限；未单独配置时默认可读可写。
+          </span>
+        </div>
+        <div class="field-table-wrap">
+          <n-data-table
+            :columns="fieldColumns"
+            :data="fieldRows"
+            :row-key="(row: FieldRow) => row.field"
+            :bordered="false"
+            :max-height="480"
+            size="small"
+          />
+        </div>
         <template #footer>
           <div class="dialog-footer">
             <n-button @click="drawerShow = false">取消</n-button>
@@ -629,38 +814,68 @@ onMounted(loadBase);
 .perm-page {
   display: flex;
   flex-direction: row;
-  gap: 0;
+  gap: 16px;
   /* 60px 导航栏 + 内容区上下 padding，与其他页面一致底部留白 */
   height: calc(100vh - 60px - 28px);
   padding: 0;
   overflow: hidden;
+  background: transparent;
+  border-radius: 0;
+  box-shadow: none;
 }
 
 /* 左侧角色面板 */
 .role-panel {
   display: flex;
   flex-direction: column;
-  width: 240px;
-  min-width: 240px;
-  border-right: 1px solid var(--border-color, #eef0f5);
+  width: 272px;
+  min-width: 272px;
+  overflow: hidden;
+  background: var(--db-bg-surface);
+  border: 1px solid var(--db-border-light);
+  border-radius: var(--db-radius-card);
+  box-shadow: var(--db-shadow-card);
 }
 
 .role-panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 12px 10px 16px;
+  gap: 12px;
+  padding: 18px 16px 12px;
+}
+
+.role-panel-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 
 .role-panel-title {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 700;
   color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.role-panel-subtitle {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.role-search {
+  padding: 0 14px 12px;
+}
+
+.role-search :deep(.n-input) {
+  background: var(--db-bg-inset);
+  border-radius: 10px;
 }
 
 .role-list {
   flex: 1;
-  padding: 0 8px;
+  padding: 2px 10px 10px;
   overflow-y: auto;
 }
 
@@ -668,23 +883,71 @@ onMounted(loadBase);
   position: relative;
   display: flex;
   align-items: center;
-  padding: 8px 10px;
-  margin-bottom: 2px;
-  cursor: pointer;
-  border-radius: 8px;
-  transition: background 0.15s;
+  margin-bottom: 4px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease;
 }
 
 .role-item:hover {
-  background: var(--primary-light);
+  background: var(--db-bg-hover);
 }
 
 .role-item.active {
-  background: var(--primary-light);
+  background: var(--db-primary-mist);
 }
 
 .role-item-main {
+  display: flex;
   flex: 1;
+  gap: 10px;
+  align-items: center;
+  min-width: 0;
+  padding: 10px 4px 10px 10px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 10px;
+}
+
+.role-item-main:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.role-avatar {
+  display: grid;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  background: var(--db-bg-inset);
+  border: 1px solid var(--db-border-light);
+  border-radius: 10px;
+  place-items: center;
+  transition:
+    color 0.15s ease,
+    background 0.15s ease;
+}
+
+.role-avatar.active {
+  color: #fff;
+  background: linear-gradient(135deg, #4f46e5, #6366f1);
+  border-color: transparent;
+}
+
+.role-item-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
 
@@ -692,110 +955,598 @@ onMounted(loadBase);
   display: flex;
   gap: 6px;
   align-items: center;
+  min-width: 0;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-primary);
 }
 
 .role-item-code {
-  margin-top: 2px;
-  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
+.role-item-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
 .ellipsis {
+  display: block;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .role-item-actions {
-  display: none;
+  display: flex;
   flex-shrink: 0;
+  gap: 0;
+  padding-right: 4px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
 }
 
-.role-item:hover .role-item-actions {
-  display: flex;
+.role-item:hover .role-item-actions,
+.role-item:focus-within .role-item-actions,
+.role-item.active .role-item-actions {
+  opacity: 1;
 }
 
 .role-panel-note {
-  padding: 10px 16px;
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.6;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 12px 16px;
+  font-size: 11.5px;
+  line-height: 1.65;
   color: var(--text-muted);
-  border-top: 1px solid var(--border-color, #eef0f5);
+  background: var(--db-bg-inset);
+  border-top: 1px solid var(--db-border-light);
+}
+
+.role-panel-note .n-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--text-secondary);
 }
 
 .role-panel-note a {
+  font-weight: 600;
   color: var(--primary);
   text-decoration: none;
 }
 
-/* 右侧权限区 */
+.role-panel-note a:hover {
+  text-decoration: underline;
+}
+
+/* 右侧权限工作区 */
 .perm-content {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.workspace-card {
   display: flex;
   flex: 1;
   flex-direction: column;
   min-width: 0;
-  padding: 14px 20px 20px;
-  overflow: hidden;
-}
-
-.matrix-table {
-  flex: 1;
   min-height: 0;
-  margin-top: 10px;
+  overflow: hidden;
+  background: var(--db-bg-surface);
+  border: 1px solid var(--db-border-light);
+  border-radius: var(--db-radius-card);
+  box-shadow: var(--db-shadow-card);
 }
 
-.note {
-  margin: 4px 0 0;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.drawer-note {
-  margin: 0 0 12px;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--text-muted);
-}
-
-.perm-content .page-header {
+.workspace-header {
   display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px 22px 16px;
+  background: linear-gradient(
+    135deg,
+    rgba(79, 70, 229, 0.075) 0%,
+    rgba(124, 58, 237, 0.035) 44%,
+    rgba(255, 255, 255, 0) 78%
+  );
+  border-bottom: 1px solid var(--db-border-light);
+}
+
+.header-main {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 6px;
 }
 
-.perm-title {
+.role-identity {
   display: flex;
+  gap: 13px;
+  align-items: center;
+  min-width: 0;
+}
+
+.role-hero-avatar {
+  display: grid;
+  flex-shrink: 0;
+  width: 46px;
+  height: 46px;
+  font-size: 19px;
+  font-weight: 700;
+  color: #fff;
+  background: linear-gradient(135deg, #4f46e5, #7c3aed);
+  border-radius: 13px;
+  box-shadow: 0 6px 14px rgba(79, 70, 229, 0.2);
+  place-items: center;
+}
+
+.identity-text {
+  min-width: 0;
+}
+
+.role-title-row {
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
-  align-items: baseline;
+  align-items: center;
 }
 
-.perm-title h2 {
+.perm-page .role-title-row h2 {
   margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--text-primary);
+  letter-spacing: -0.02em;
 }
 
-.perm-title-code {
-  font-size: 12px;
-  color: var(--text-muted);
+.dirty-badge {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #b45309;
+  background: var(--db-warning-soft);
+  border-radius: 999px;
 }
 
-.perm-header-actions {
+.dirty-badge i {
+  width: 6px;
+  height: 6px;
+  background: var(--db-warning);
+  border-radius: 50%;
+}
+
+.role-meta-row {
   display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.role-code {
+  padding: 2px 7px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--primary);
+  background: rgba(255, 255, 255, 0.7);
+  border: 1px solid var(--db-primary-border);
+  border-radius: 6px;
+}
+
+.meta-sep {
+  width: 3px;
+  height: 3px;
+  background: var(--text-muted);
+  border-radius: 50%;
+}
+
+.role-desc {
+  max-width: 520px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.save-btn {
+  min-height: 34px;
+  padding: 0 16px;
+  border-radius: 10px;
+}
+
+/* 筛选工具栏 */
+.matrix-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 20px;
+  border-bottom: 1px solid var(--db-border-light);
+}
+
+.toolbar-left {
+  display: flex;
+  flex: 1;
+  gap: 13px;
+  align-items: center;
+  min-width: 0;
+}
+
+.matrix-title {
+  flex-shrink: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.group-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  overflow-x: auto;
+  background: #f2f4f8;
+  border-radius: 10px;
+}
+
+.group-tab {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 5px;
+  align-items: center;
+  padding: 5px 9px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+  transition:
+    color 0.15s ease,
+    background 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.group-tab:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.6);
+}
+
+.group-tab.active {
+  font-weight: 600;
+  color: var(--primary);
+  background: var(--bg-card);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+.group-tab:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
+.group-tab i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.group-tab span {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.65;
+}
+
+.toolbar-right {
+  display: flex;
+  flex-shrink: 0;
   gap: 10px;
   align-items: center;
 }
 
-.perm-empty {
-  margin-top: 120px;
+.matrix-count {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.model-search {
+  width: 220px;
+}
+
+.model-search :deep(.n-input) {
+  background: var(--db-bg-inset);
+  border-radius: 9px;
+}
+
+/* 自定义权限矩阵表格 */
+.table-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.perm-table {
+  width: 100%;
+  min-width: 840px;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.perm-table .col-group {
+  width: 132px;
+}
+
+.perm-table .col-perm {
+  width: 94px;
+}
+
+.perm-table .col-action {
+  width: 112px;
+}
+
+.perm-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 10px 16px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-align: left;
+  white-space: nowrap;
+  background: #f8fafc;
+  border-bottom: 1px solid var(--db-border-light);
+}
+
+.perm-table .th-group {
+  padding-left: 8px;
+}
+
+.perm-table .th-perm,
+.perm-table .th-action {
+  text-align: center;
+}
+
+.perm-table td {
+  padding: 9px 16px;
+  font-size: 13px;
+  vertical-align: middle;
+  background: var(--db-bg-surface);
+  border-bottom: 1px solid #f4f6fa;
+  transition: background 0.12s ease;
+}
+
+.perm-table tbody tr:hover td {
+  background: #fafbff;
+}
+
+.perm-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.model-cell {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-width: 0;
+}
+
+.model-avatar {
+  display: grid;
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 9px;
+  place-items: center;
+}
+
+.model-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.model-name {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-code {
+  overflow: hidden;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  border-radius: 999px;
+}
+
+.perm-col-head {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+}
+
+.perm-col-head :deep(.n-checkbox) {
+  --n-size: 14px;
+  opacity: 0.5;
+  transition: opacity 0.15s ease;
+}
+
+.perm-col-head:hover :deep(.n-checkbox) {
+  opacity: 1;
+}
+
+.perm-cell {
+  padding-right: 4px !important;
+  padding-left: 4px !important;
+  text-align: center;
+}
+
+.action-cell {
+  padding-right: 10px !important;
+  padding-left: 10px !important;
+  text-align: center;
+}
+
+.field-btn {
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.empty-row td {
+  padding: 44px 0 !important;
+}
+
+/* 字段权限抽屉 */
+.drawer-note {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  padding: 11px 13px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-secondary);
+  background: var(--db-primary-mist);
+  border: 1px solid var(--db-primary-border);
+  border-radius: 12px;
+}
+
+.drawer-note .n-icon {
+  flex-shrink: 0;
+  margin-top: 3px;
+  color: var(--primary);
+}
+
+.field-table-wrap {
+  overflow: hidden;
+  border: 1px solid var(--db-border-light);
+  border-radius: 12px;
+}
+
+.empty-state {
+  display: grid;
+  flex: 1;
+  background: var(--db-bg-surface);
+  border: 1px solid var(--db-border-light);
+  border-radius: var(--db-radius-card);
+  box-shadow: var(--db-shadow-card);
+  place-items: center;
 }
 
 .dialog-footer {
   display: flex;
   gap: 12px;
   justify-content: flex-end;
+}
+
+@media (width <= 1160px) {
+  .role-panel {
+    width: 236px;
+    min-width: 236px;
+  }
+
+  .matrix-count {
+    display: none;
+  }
+
+  .role-desc {
+    max-width: 340px;
+  }
+}
+
+@media (width <= 920px) {
+  .perm-page {
+    flex-direction: column;
+    height: auto;
+    overflow: visible;
+  }
+
+  .role-panel {
+    width: 100%;
+    min-width: 0;
+    max-height: 320px;
+  }
+
+  .role-list {
+    max-height: 180px;
+  }
+
+  .perm-content {
+    overflow: visible;
+  }
+
+  .workspace-card {
+    min-height: 480px;
+  }
+
+  .table-scroll {
+    max-height: 560px;
+  }
+}
+
+@media (width <= 620px) {
+  .workspace-header {
+    padding: 16px;
+  }
+
+  .matrix-toolbar {
+    padding: 10px 14px;
+  }
+
+  .toolbar-left {
+    flex-wrap: wrap;
+  }
+
+  .toolbar-right {
+    width: 100%;
+  }
+
+  .model-search {
+    flex: 1;
+    width: auto;
+  }
+
+  .role-desc {
+    max-width: 210px;
+  }
 }
 </style>
