@@ -15,7 +15,11 @@ class ApiResponseRenderer(JSONRenderer):
         if (
             response is not None
             and response.status_code < 400
-            and not (isinstance(data, dict) and "code" in data)
+            and not (
+                isinstance(data, dict)
+                and "code" in data
+                and "message" in data
+            )
         ):
             data = {"code": 0, "message": "success", "data": data}
         return super().render(data, accepted_media_type, renderer_context)

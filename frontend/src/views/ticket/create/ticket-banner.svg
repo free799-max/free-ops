@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380 168" fill="none">
+  <defs>
+    <linearGradient id="cover" x1="0" y1="0" x2=".9" y2="1">
+      <stop stop-color="#a5b4fc"/>
+      <stop offset="1" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="paper" x1=".3" y1="0" x2=".8" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#eef2ff"/>
+    </linearGradient>
+    <pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#a5b4fc" opacity=".55"/>
+    </pattern>
+  </defs>
+  <rect x="80" y="30" width="72" height="60" fill="url(#dots)"/>
+  <rect x="270" y="98" width="60" height="48" fill="url(#dots)"/>
+  <ellipse cx="194" cy="86" rx="167" ry="46" stroke="#c7d2fe" transform="rotate(-12 194 86)"/>
+  <circle cx="196" cy="86" r="77" fill="#c7d2fe" opacity=".45"/>
+  <g transform="translate(134 28) rotate(-10 53 60)">
+    <rect x="4" y="7" width="104" height="120" rx="13" fill="#818cf8" opacity=".2"/>
+    <rect width="104" height="120" rx="13" fill="url(#cover)"/>
+    <rect x="9" y="9" width="86" height="100" rx="7" fill="url(#paper)"/>
+    <rect x="32" y="-4" width="40" height="19" rx="6" fill="#4f46e5"/>
+    <path d="M44 5h16" stroke="#a5b4fc" stroke-width="4" stroke-linecap="round"/>
+    <path d="M24 32h37" stroke="#6366f1" stroke-width="6" stroke-linecap="round"/>
+    <path d="M43 52h36M43 69h27M43 86h33" stroke="#c7d2fe" stroke-width="5" stroke-linecap="round"/>
+    <path d="m23 51 4 4 7-8m-11 21 4 4 7-8m-11 21 4 4 7-8" stroke="#818cf8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <path d="M62 129c29 9 69 7 106-3 26-7 44-16 62-29" stroke="#818cf8" stroke-width="2" stroke-dasharray="4 6" stroke-linecap="round"/>
+  <g stroke-linejoin="round" stroke-width="3">
+    <path d="m209 79 91-41-38 80-17-28z" fill="#6366f1" stroke="#6366f1"/>
+    <path d="m209 79 91-41-63 47z" fill="#a5b4fc" stroke="#a5b4fc"/>
+    <path d="m237 85 63-47-55 54-9 16z" fill="#4338ca" stroke="#4338ca"/>
+  </g>
+  <path d="m105 71 3 9 9 3-9 3-3 9-3-9-9-3 9-3zm170-53 2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="#818cf8"/>
+  <circle cx="66" cy="102" r="5" fill="#a5b4fc"/>
+  <circle cx="321" cy="82" r="5" fill="#fff"/>
+</svg>

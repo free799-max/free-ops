@@ -1,328 +1,434 @@
 import { http } from "@/utils/http";
+import type { FormSchema, IdLabelOption, UserOption } from "@/api/workflow";
 
 /** 后端统一响应 */
 type R<T = any> = { code: number; message: string; data: T };
+type Paged<T> = { total: number; list: T[] };
 
 const base = "/api/ticket";
 
-// ---------------- 类型定义 ----------------
+export type TicketPriority = "urgent" | "high" | "medium" | "low";
+export type TicketStatus =
+  | "pending_approval"
+  | "open"
+  | "in_progress"
+  | "pending"
+  | "resolved"
+  | "closed"
+  | "canceled"
+  | "rejected";
 
-export type TicketPriority = "low" | "normal" | "high" | "urgent";
-export type TicketStatus = "running" | "completed" | "rejected" | "canceled";
-export type TicketRecordAction =
-  | "submit"
-  | "approve"
-  | "reject"
-  | "transfer"
-  | "urge"
-  | "cancel"
-  | "comment"
-  | "cc";
+export type TicketCategory =
+  | "incident"
+  | "problem"
+  | "change"
+  | "release"
+  | "service_request"
+  | "access"
+  | "other";
 
-export const PRIORITY_OPTIONS: { label: string; value: TicketPriority }[] = [
-  { label: "低", value: "low" },
-  { label: "中", value: "normal" },
-  { label: "高", value: "high" },
-  { label: "紧急", value: "urgent" }
-];
+export const PRIORITY_LABELS: Record<string, string> = {
+  urgent: "紧急",
+  high: "高",
+  medium: "中",
+  low: "低"
+};
 
-export const PRIORITY_TAG_TYPE: Record<string, any> = {
-  low: "default",
-  normal: "info",
+export const STATUS_LABELS: Record<string, string> = {
+  pending_approval: "审批中",
+  open: "待处理",
+  in_progress: "处理中",
+  pending: "挂起",
+  resolved: "已解决",
+  closed: "已关闭",
+  canceled: "已取消",
+  rejected: "已驳回"
+};
+
+export const STATUS_TAG_TYPE: Record<string, "default" | "info" | "success" | "warning" | "error"> = {
+  pending_approval: "warning",
+  open: "info",
+  in_progress: "info",
+  pending: "warning",
+  resolved: "success",
+  closed: "default",
+  canceled: "default",
+  rejected: "error"
+};
+
+export const PRIORITY_TAG_TYPE: Record<string, "default" | "info" | "success" | "warning" | "error"> = {
+  urgent: "error",
   high: "warning",
-  urgent: "error"
+  medium: "info",
+  low: "default"
 };
 
-export const STATUS_OPTIONS: { label: string; value: TicketStatus }[] = [
-  { label: "审批中", value: "running" },
-  { label: "已完成", value: "completed" },
-  { label: "已拒绝", value: "rejected" },
-  { label: "已撤销", value: "canceled" }
-];
-
-export const STATUS_TAG_TYPE: Record<string, any> = {
-  running: "info",
-  completed: "success",
-  rejected: "error",
-  canceled: "default"
+export const CATEGORY_LABELS: Record<string, string> = {
+  incident: "故障",
+  problem: "问题",
+  change: "变更",
+  release: "发布",
+  service_request: "服务请求",
+  access: "权限申请",
+  other: "其他"
 };
 
-export interface TicketCategory {
+export interface BusinessCalendar {
+  id: number;
+  name: string;
+  timezone: string;
+  workdays: number[];
+  work_hours: string[][];
+  holidays: string[];
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SLAPolicy {
+  id: number;
+  name: string;
+  description?: string;
+  calendar?: number | null;
+  calendar_name?: string;
+  response_rules: Record<string, number>;
+  resolve_rules: Record<string, number>;
+  pause_statuses?: string[];
+  escalation_rules?: any[];
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TicketType {
   id: number;
   code: string;
   name: string;
-  icon: string;
-  order: number;
-  description: string;
-  enabled: boolean;
+  category: TicketCategory;
+  category_label?: string;
+  description?: string;
+  icon?: string;
+  workflow_definition?: number | null;
+  workflow_name?: string;
+  workflow_version?: number | null;
+  workflow_status?: string;
+  form?: number | null;
+  form_name?: string;
+  sla_policy?: number | null;
+  sla_name?: string;
+  default_priority: TicketPriority;
+  priority_label?: string;
+  assignment_config?: Record<string, any>;
+  assignee_group_name?: string;
+  assignee_name?: string;
+  handler_role_codes?: string[];
+  notify_channels?: number[];
+  notify_channel_names?: string[];
+  is_active: boolean;
+  sort: number;
+  form_schema?: FormSchema;
+  start_select_nodes?: Array<{ id: string; name: string }>;
+  created_at?: string;
+  updated_at?: string;
 }
 
-export interface FormField {
-  /** 英文字段标识 */
-  key: string;
-  label: string;
-  type: "text" | "textarea" | "number" | "select" | "date";
-  required: boolean;
-  /** select 类型的选项 */
-  options?: string[];
-}
-
-export interface FlowNodeData {
-  label?: string;
-  nodeType?: "start" | "approval" | "cc" | "end" | string;
-  /** 审批人类型：指定用户 / 指定角色 */
-  assigneeType?: "user" | "role";
-  /** 审批人 / 抄送人 id 列表 */
-  assignees?: number[];
-  [key: string]: unknown;
-}
-
-export interface FlowNode {
-  id: string;
-  type?: string;
-  position: { x: number; y: number };
-  data: FlowNodeData;
-  [key: string]: unknown;
-}
-
-export interface FlowEdge {
-  id: string;
-  source: string;
-  target: string;
-  [key: string]: unknown;
-}
-
-export interface FlowStructure {
-  nodes: FlowNode[];
-  edges: FlowEdge[];
-}
-
-export interface TicketProcess {
+export interface TicketAssignmentRule {
   id: number;
   name: string;
-  category: number;
-  category_name: string;
-  description: string;
-  form_fields: FormField[];
-  structure: FlowStructure;
-  version: number;
-  is_active: boolean;
-  notify_channels: number[];
-  created_by_name: string;
-  updated_at: string;
+  sort: number;
+  conditions: Record<string, any>;
+  assignee?: number | null;
+  assignee_name?: string;
+  assignee_group?: number | null;
+  assignee_group_name?: string;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
 }
 
-export interface TicketListItem {
+export interface Ticket {
   id: number;
-  sn: string;
+  ticket_no: string;
+  type: number;
+  type_name?: string;
+  type_category?: string;
   title: string;
-  category: number;
-  category_name: string;
-  process_name: string;
-  process_version: number;
-  priority: TicketPriority;
-  priority_label: string;
   status: TicketStatus;
-  status_label: string;
-  current_node_name: string;
-  current_assignee_names: string[];
-  creator: number;
-  creator_name: string;
-  created_at: string;
-  updated_at: string;
-  finished_at: string | null;
+  status_label?: string;
+  priority: TicketPriority;
+  priority_label?: string;
+  impact?: string;
+  urgency?: string;
+  source?: string;
+  reporter?: number | null;
+  reporter_name?: string;
+  assignee?: number | null;
+  assignee_name?: string;
+  assignee_group?: number | null;
+  assignee_group_name?: string;
+  project?: number | null;
+  project_name?: string;
+  alert?: number | null;
+  workflow_instance?: number | null;
+  workflow_instance_status?: string;
+  workflow_status?: string;
+  sla_policy?: number | null;
+  response_due_at?: string | null;
+  resolve_due_at?: string | null;
+  first_response_at?: string | null;
+  resolved_at?: string | null;
+  closed_at?: string | null;
+  response_breached?: boolean;
+  resolve_breached?: boolean;
+  sla_breached?: boolean;
+  is_overdue?: boolean;
+  description?: string;
+  form_data?: Record<string, any>;
+  form_schema_snapshot?: FormSchema;
+  source_key?: string;
+  source_payload?: Record<string, any>;
+  pending_reason?: string;
+  pending_note?: string;
+  sla_paused_at?: string | null;
+  sla_paused_seconds?: number;
+  reopen_count?: number;
+  satisfaction_score?: number | null;
+  satisfaction_comment?: string;
+  closed_by_name?: string;
+  timeline?: TicketTimelineItem[];
+  comments?: TicketComment[];
+  attachments?: TicketAttachment[];
+  links?: TicketLink[];
+  ticket_assets?: TicketAsset[];
+  allowed_actions?: Record<string, boolean>;
+  created_at?: string;
+  updated_at?: string;
 }
 
-export interface TicketRecord {
+export interface TicketTimelineItem {
   id: number;
-  node_name: string;
-  action: TicketRecordAction;
-  action_label: string;
-  operator_name: string;
-  comment: string;
-  created_at: string;
+  actor_name?: string;
+  event_type: string;
+  summary: string;
+  detail?: Record<string, any>;
+  created_at?: string;
 }
 
-export interface TicketDetail extends TicketListItem {
-  form_schema: FormField[];
-  form_data: Record<string, any>;
-  flow_snapshot: FlowStructure;
-  records: TicketRecord[];
-  /** 当前用户可执行的动作，如 approve / reject / transfer / cancel / urge / comment */
-  my_actions: string[];
+export interface TicketAttachment {
+  id: number;
+  ticket: number;
+  comment?: number | null;
+  uploader?: number | null;
+  uploader_name?: string;
+  original_name: string;
+  content_type?: string;
+  size?: number;
+  download_url: string;
+  created_at?: string;
 }
 
-export interface TicketListQuery {
-  scope?: "mine" | "done" | "cc" | "manage";
-  status?: TicketStatus | "";
-  category?: number | null;
-  priority?: TicketPriority | "";
-  search?: string;
-  created_after?: string;
-  created_before?: string;
-  page?: number;
-  page_size?: number;
+export interface TicketComment {
+  id: number;
+  ticket: number;
+  author?: number | null;
+  author_name?: string;
+  content: string;
+  is_internal: boolean;
+  attachments?: TicketAttachment[];
+  created_at?: string;
+  updated_at?: string;
 }
+
+export interface TicketLink {
+  id: number;
+  from_ticket: number;
+  from_ticket_no?: string;
+  to_ticket: number;
+  to_ticket_no?: string;
+  to_ticket_title?: string;
+  to_ticket_status?: string;
+  link_type: string;
+  created_by_name?: string;
+  created_at?: string;
+}
+
+export interface TicketAsset {
+  id: number;
+  ticket: number;
+  asset: number;
+  asset_name?: string;
+  model_code?: string;
+  relation: string;
+  created_at?: string;
+}
+
+export const TICKET_STATUS_OPTIONS = [
+  { label: "审批中", value: "pending_approval" },
+  { label: "待处理", value: "open" },
+  { label: "处理中", value: "in_progress" },
+  { label: "挂起", value: "pending" },
+  { label: "已解决", value: "resolved" },
+  { label: "已关闭", value: "closed" },
+  { label: "已取消", value: "canceled" },
+  { label: "已驳回", value: "rejected" }
+];
 
 export interface TicketNotification {
   id: number;
-  ticket: number;
-  type: string;
   title: string;
   content: string;
+  type: string;
+  ticket?: number | null;
+  ticket_no?: string;
+  task_id?: number | null;
   is_read: boolean;
-  created_at: string;
+  created_at?: string;
 }
 
-export interface TicketStatsOverview {
+export interface TicketStats {
   total: number;
-  running: number;
-  completed: number;
-  rejected: number;
-  canceled: number;
-  today_created: number;
-  avg_hours: number;
-  by_status: { status: string; label: string; count: number }[];
-  by_category: { name: string; count: number }[];
-  by_priority: { priority: string; label: string; count: number }[];
-  trend: { date: string; created: number; completed: number }[];
-  top_handlers: { name: string; count: number }[];
+  active: number;
+  overdue: number;
+  my_assigned: number;
+  my_reported: number;
+  unassigned: number;
+  recent_created: number;
+  recent_resolved: number;
+  by_status: Array<{ status: string; count: number }>;
+  by_priority: Array<{ priority: string; count: number }>;
+  by_type: Array<{ type_id: number; name: string; category: string; count: number }>;
 }
 
-// ---------------- 分类 ----------------
-
-/** 分类列表（不分页，返回数组） */
-export const getCategories = () =>
-  http.get<R<TicketCategory[]>, any>(`${base}/categories/`);
-
-export const createCategory = (data: Partial<TicketCategory>) =>
-  http.post<R<TicketCategory>, any>(`${base}/categories/`, { data });
-
-export const updateCategory = (id: number, data: Partial<TicketCategory>) =>
-  http.request<R<TicketCategory>>("patch", `${base}/categories/${id}/`, {
-    data
-  });
-
-export const deleteCategory = (id: number) =>
-  http.request<R>("delete", `${base}/categories/${id}/`);
-
-// ---------------- 流程 ----------------
-
-export const getProcesses = (params?: {
-  category?: number | null;
-  is_active?: boolean | string;
+export interface ListQuery {
+  page?: number;
+  page_size?: number;
   search?: string;
-  page?: number;
-  page_size?: number;
-}) =>
-  http.get<R<{ total: number; list: TicketProcess[] }>, any>(
-    `${base}/processes/`,
-    { params }
-  );
+  ordering?: string;
+  [key: string]: any;
+}
 
-export const getProcess = (id: number) =>
-  http.get<R<TicketProcess>, any>(`${base}/processes/${id}/`);
+function crud<T>(path: string) {
+  return {
+    list: (params?: ListQuery) =>
+      http.get<R<Paged<T>>, any>(`${base}/${path}/`, { params }),
+    get: (id: number) => http.get<R<T>, any>(`${base}/${path}/${id}/`),
+    create: (data: Partial<T>) =>
+      http.post<R<T>, any>(`${base}/${path}/`, { data }),
+    update: (id: number, data: Partial<T>) =>
+      http.request<R<T>>("patch", `${base}/${path}/${id}/`, { data }),
+    remove: (id: number) =>
+      http.request<R>("delete", `${base}/${path}/${id}/`)
+  };
+}
 
-export const createProcess = (data: {
-  name: string;
-  category: number;
-  description?: string;
-}) => http.post<R<TicketProcess>, any>(`${base}/processes/`, { data });
+export const ticketCalendars = crud<BusinessCalendar>("calendars");
+export const ticketSlaPolicies = crud<SLAPolicy>("sla-policies");
+export const ticketTypes = crud<TicketType>("types");
+export const ticketAssignmentRules = crud<TicketAssignmentRule>("assignment-rules");
 
-export const updateProcess = (id: number, data: Partial<TicketProcess>) =>
-  http.request<R<TicketProcess>>("patch", `${base}/processes/${id}/`, {
-    data
+export const ticketApi = {
+  list: (params?: ListQuery) =>
+    http.get<R<Paged<Ticket>>, any>(`${base}/tickets/`, { params }),
+  get: (id: number) => http.get<R<Ticket>, any>(`${base}/tickets/${id}/`),
+  create: (data: Record<string, any>) =>
+    http.post<R<Ticket>, any>(`${base}/tickets/`, { data }),
+  update: (id: number, data: Record<string, any>) =>
+    http.request<R<Ticket>>("patch", `${base}/tickets/${id}/`, { data }),
+  claim: (id: number) =>
+    http.post<R<Ticket>, any>(`${base}/tickets/${id}/claim/`),
+  assign: (
+    id: number,
+    data: { assignee_id?: number | null; group_id?: number | null; comment?: string }
+  ) => http.post<R<Ticket>, any>(`${base}/tickets/${id}/assign/`, { data }),
+  pending: (id: number, data: { reason?: string; note?: string }) =>
+    http.post<R<Ticket>, any>(`${base}/tickets/${id}/pending/`, { data }),
+  resume: (id: number) =>
+    http.post<R<Ticket>, any>(`${base}/tickets/${id}/resume/`),
+  resolve: (id: number, note = "") =>
+    http.post<R<Ticket>, any>(`${base}/tickets/${id}/resolve/`, {
+      data: { note }
+    }),
+  close: (id: number, comment = "") =>
+    http.post<R<Ticket>, any>(`${base}/tickets/${id}/close/`, {
+      data: { comment }
+    }),
+  reopen: (id: number, reason = "") =>
+    http.post<R<Ticket>, any>(`${base}/tickets/${id}/reopen/`, {
+      data: { reason }
+    }),
+  cancel: (id: number, reason = "") =>
+    http.post<R<Ticket>, any>(`${base}/tickets/${id}/cancel/`, {
+      data: { reason }
+    }),
+  comments: {
+    list: (id: number) =>
+      http.get<R<TicketComment[]>, any>(`${base}/tickets/${id}/comments/`),
+    create: (id: number, data: { content: string; is_internal?: boolean }) =>
+      http.post<R<TicketComment>, any>(`${base}/tickets/${id}/comments/`, { data })
+  },
+  attachments: {
+    list: (id: number) =>
+      http.get<R<TicketAttachment[]>, any>(`${base}/tickets/${id}/attachments/`),
+    upload: (id: number, file: File, commentId?: number | null) => {
+      const formData = new FormData();
+      formData.append("file", file);
+      if (commentId) formData.append("comment_id", String(commentId));
+      return http.post<R<TicketAttachment>, any>(
+        `${base}/tickets/${id}/attachments/`,
+        {
+          data: formData,
+          headers: { "Content-Type": "multipart/form-data" }
+        }
+      );
+    }
+  },
+  timeline: (id: number) =>
+    http.get<R<TicketTimelineItem[]>, any>(`${base}/tickets/${id}/timeline/`),
+  links: {
+    list: (id: number) =>
+      http.get<R<TicketLink[]>, any>(`${base}/tickets/${id}/links/`),
+    create: (id: number, data: { to_ticket: number; link_type?: string }) =>
+      http.post<R<TicketLink>, any>(`${base}/tickets/${id}/links/`, { data })
+  },
+  assets: {
+    list: (id: number) =>
+      http.get<R<TicketAsset[]>, any>(`${base}/tickets/${id}/assets/`),
+    add: (id: number, data: { asset_id: number; relation?: string }) =>
+      http.post<R<TicketAsset>, any>(`${base}/tickets/${id}/assets/`, { data }),
+    remove: (id: number, assetId: number, relation = "affected") =>
+      http.request<R>("delete", `${base}/tickets/${id}/assets/`, {
+        data: { asset_id: assetId, relation }
+      })
+  },
+  stats: () => http.get<R<TicketStats>, any>(`${base}/stats/overview/`),
+  intakeAlert: (data: Record<string, any>) =>
+    http.post<R<{ created: boolean; ticket: Ticket }>, any>(`${base}/intake/alert/`, {
+      data
+    }),
+  downloadAttachment: (attachmentId: number) =>
+    http.request<Blob>("get", `${base}/attachments/${attachmentId}/download/`, {
+      responseType: "blob"
+    })
+};
+
+export const getNotifications = (params?: ListQuery) =>
+  http.get<R<Paged<TicketNotification>>, any>("/api/ticket/notifications/", {
+    params
   });
-
-export const deleteProcess = (id: number) =>
-  http.request<R>("delete", `${base}/processes/${id}/`);
-
-export const validateProcess = (id: number, structure?: FlowStructure) =>
-  http.post<R<{ valid: boolean; errors: string[] }>, any>(
-    `${base}/processes/${id}/validate/`,
-    { data: structure ? { structure } : {} }
-  );
-
-// ---------------- 工单 ----------------
-
-export const getTickets = (params: TicketListQuery) =>
-  http.get<R<{ total: number; list: TicketListItem[] }>, any>(
-    `${base}/tickets/`,
-    { params }
-  );
-
-export const createTicket = (data: {
-  process: number;
-  title: string;
-  priority: TicketPriority;
-  form_data: Record<string, any>;
-}) => http.post<R<TicketDetail>, any>(`${base}/tickets/`, { data });
-
-export const getTicket = (id: number) =>
-  http.get<R<TicketDetail>, any>(`${base}/tickets/${id}/`);
-
-export const approveTicket = (id: number, comment = "") =>
-  http.post<R, any>(`${base}/tickets/${id}/approve/`, { data: { comment } });
-
-export const rejectTicket = (id: number, comment: string) =>
-  http.post<R, any>(`${base}/tickets/${id}/reject/`, { data: { comment } });
-
-export const transferTicket = (id: number, targetUser: number, comment = "") =>
-  http.post<R, any>(`${base}/tickets/${id}/transfer/`, {
-    data: { target_user: targetUser, comment }
-  });
-
-export const cancelTicket = (id: number) =>
-  http.post<R, any>(`${base}/tickets/${id}/cancel/`);
-
-export const urgeTicket = (id: number) =>
-  http.post<R, any>(`${base}/tickets/${id}/urge/`);
-
-export const commentTicket = (id: number, comment: string) =>
-  http.post<R, any>(`${base}/tickets/${id}/comment/`, { data: { comment } });
-
-// ---------------- 审批 ----------------
-
-export const getTodoApprovals = (params?: {
-  page?: number;
-  page_size?: number;
-}) =>
-  http.get<R<{ total: number; list: TicketListItem[] }>, any>(
-    `${base}/approvals/todo/`,
-    { params }
-  );
-
-export const getDoneApprovals = (params?: {
-  page?: number;
-  page_size?: number;
-}) =>
-  http.get<R<{ total: number; list: TicketListItem[] }>, any>(
-    `${base}/approvals/done/`,
-    { params }
-  );
-
-// ---------------- 通知 ----------------
-
-export const getNotifications = (params?: {
-  is_read?: boolean | string;
-  page?: number;
-  page_size?: number;
-}) =>
-  http.get<R<{ total: number; list: TicketNotification[] }>, any>(
-    `${base}/notifications/`,
-    { params }
-  );
 
 export const getUnreadCount = () =>
-  http.get<R<{ count: number }>, any>(`${base}/notifications/unread-count/`);
+  http.get<R<{ count: number }>, any>("/api/ticket/notifications/unread_count/");
 
 export const readNotification = (id: number) =>
-  http.post<R, any>(`${base}/notifications/${id}/read/`);
+  http.post<R<TicketNotification>, any>(`/api/ticket/notifications/${id}/read/`);
 
 export const readAllNotifications = () =>
-  http.post<R, any>(`${base}/notifications/read-all/`);
+  http.post<R<{ ok: boolean }>, any>("/api/ticket/notifications/read_all/");
 
-// ---------------- 统计 ----------------
+export const getNotifyChannels = () =>
+  http.get<R<Paged<{ id: number; name: string; channel_type: string; enabled: boolean }>>, any>(
+    "/api/notify/channels/",
+    { params: { page_size: 200 } }
+  );
 
-export const getTicketStats = () =>
-  http.get<R<TicketStatsOverview>, any>(`${base}/stats/overview/`);
+export type { IdLabelOption, UserOption };

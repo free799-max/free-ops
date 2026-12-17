@@ -71,11 +71,12 @@ async function onItemClick(item: TicketNotification) {
     }
   }
   popoverShow.value = false;
-  // 待办 / 催办类通知跳审批中心，其余跳我的工单
-  if (item.type === "todo" || item.type === "urge") {
-    router.push("/ticket/approval");
+  if (item.ticket) {
+    router.push(`/ticket/detail/${item.ticket}`);
+  } else if (item.type === "todo" || item.type === "urge") {
+    router.push("/workflow/tasks");
   } else {
-    router.push("/ticket/mine");
+    router.push("/ticket/list");
   }
 }
 

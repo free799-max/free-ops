@@ -30,6 +30,7 @@ INSTALLED_APPS = [
     "apps.cmdb",
     "apps.cicd",
     "apps.notify",
+    "apps.workflow",
     "apps.ticket",
     "apps.secret",
     "apps.task",
@@ -97,6 +98,8 @@ USE_TZ = True
 
 STATIC_URL = "static/"
 STATIC_ROOT = os.environ.get("DJANGO_STATIC_ROOT", str(BASE_DIR / "static"))
+MEDIA_URL = "/media/"
+MEDIA_ROOT = BASE_DIR / "data" / "media"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # ===== 任务模块 =====

@@ -1,413 +1,538 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, ref, shallowRef } from "vue";
 import { useRouter } from "vue-router";
-import { message } from "@/utils/message";
+import { NButton, NEmpty, NIcon, NInput, NSpin } from "naive-ui";
+import Search from "~icons/ri/search-line";
+import ArrowRight from "~icons/ri/arrow-right-line";
+import Incident from "~icons/ri/alarm-warning-line";
+import Problem from "~icons/ri/bug-line";
+import Change from "~icons/ri/git-pull-request-line";
+import Release from "~icons/ri/rocket-2-line";
+import Service from "~icons/ri/customer-service-2-line";
+import Access from "~icons/ri/shield-keyhole-line";
+import Other from "~icons/ri/apps-2-line";
+import Workflow from "~icons/ri/flow-chart";
+import Flag from "~icons/ri/flag-line";
 import {
-  createTicket,
-  getCategories,
-  getProcesses,
-  PRIORITY_OPTIONS,
-  type FormField,
+  CATEGORY_LABELS,
+  PRIORITY_LABELS,
+  ticketTypes,
   type TicketCategory,
-  type TicketPriority,
-  type TicketProcess
+  type TicketType
 } from "@/api/ticket";
-import { IconifyIconOnline } from "@/components/ReIcon";
+import TicketFormDrawer from "./TicketFormDrawer.vue";
 
 defineOptions({ name: "TicketCreate" });
 
 const router = useRouter();
-
-// ---------------- ① 分类 ----------------
-
-const categories = ref<TicketCategory[]>([]);
-const loadingCategories = ref(false);
+const categoryIcons = {
+  incident: Incident,
+  problem: Problem,
+  change: Change,
+  release: Release,
+  service_request: Service,
+  access: Access,
+  other: Other
+};
+const loading = ref(true);
+const failed = ref(false);
+const types = shallowRef<TicketType[]>([]);
+const keyword = ref("");
 const category = ref<TicketCategory | null>(null);
+const selected = shallowRef<TicketType | null>(null);
 
-const enabledCategories = computed(() =>
-  categories.value.filter(c => c.enabled)
-);
-
-async function loadCategories() {
-  loadingCategories.value = true;
-  try {
-    const r = await getCategories();
-    categories.value = r.data || [];
-  } finally {
-    loadingCategories.value = false;
+// 以配置的排序为准，分类按其中第一个工单类型的顺序展示。
+const groups = computed(() => {
+  const byCategory = new Map<TicketCategory, TicketType[]>();
+  for (const item of types.value) {
+    const items = byCategory.get(item.category) ?? [];
+    items.push(item);
+    byCategory.set(item.category, items);
   }
-}
-
-function pickCategory(c: TicketCategory) {
-  category.value = c;
-  process.value = null;
-  loadProcesses(c.id);
-}
-
-// ---------------- ② 流程 ----------------
-
-const processes = ref<TicketProcess[]>([]);
-const loadingProcesses = ref(false);
-const process = ref<TicketProcess | null>(null);
-
-async function loadProcesses(categoryId: number) {
-  loadingProcesses.value = true;
-  try {
-    const r = await getProcesses({
-      category: categoryId,
-      is_active: "true",
-      page: 1,
-      page_size: 200
-    });
-    processes.value = r.data?.list || [];
-  } finally {
-    loadingProcesses.value = false;
-  }
-}
-
-function pickProcess(p: TicketProcess) {
-  process.value = p;
-  initFormData(p.form_fields || []);
-}
-
-// ---------------- ③ 表单 ----------------
-
-const form = reactive({
-  title: "",
-  priority: "normal" as TicketPriority
+  return Array.from(byCategory, ([key, items]) => ({
+    key,
+    label: CATEGORY_LABELS[key] || items[0].category_label || key,
+    items
+  }));
 });
 
-const formData = ref<Record<string, any>>({});
+const visibleGroups = computed(() => {
+  const query = keyword.value.trim().toLowerCase();
+  const filtered = groups.value.filter(
+    group => !category.value || group.key === category.value
+  );
+  if (!query) return filtered;
+  return filtered
+    .map(group => ({
+      ...group,
+      items: group.items.filter(item =>
+        [group.label, item.name, item.code, item.description]
+          .join(" ")
+          .toLowerCase()
+          .includes(query)
+      )
+    }))
+    .filter(group => group.items.length);
+});
 
-function initFormData(fields: FormField[]) {
-  const data: Record<string, any> = {};
-  for (const f of fields) {
-    data[f.key] = f.type === "number" ? null : f.type === "select" ? null : "";
-  }
-  formData.value = data;
+function resetFilters() {
+  keyword.value = "";
+  category.value = null;
 }
 
-function validate(): string | null {
-  if (!form.title.trim()) return "请填写工单标题";
-  for (const f of process.value?.form_fields || []) {
-    if (!f.required) continue;
-    const v = formData.value[f.key];
-    if (v === null || v === undefined || v === "") {
-      return `请填写「${f.label}」`;
-    }
-  }
-  return null;
-}
-
-const submitting = ref(false);
-
-async function submit() {
-  if (!process.value) return;
-  const err = validate();
-  if (err) {
-    message(err, { type: "warning" });
-    return;
-  }
-  submitting.value = true;
+async function loadTypes() {
+  loading.value = true;
+  failed.value = false;
   try {
-    await createTicket({
-      process: process.value.id,
-      title: form.title.trim(),
-      priority: form.priority,
-      form_data: formData.value
-    });
-    message("工单已提交", { type: "success" });
-    router.push("/ticket/mine");
+    const items: TicketType[] = [];
+    for (let page = 1; ; page++) {
+      const { data } = await ticketTypes.list({
+        page,
+        page_size: 200,
+        is_active: true,
+        ordering: "sort,id"
+      });
+      items.push(...data.list);
+      if (!data.list.length || items.length >= data.total) break;
+    }
+    types.value = items.filter(item => item.is_active);
+  } catch {
+    failed.value = true;
   } finally {
-    submitting.value = false;
+    loading.value = false;
   }
 }
 
-onMounted(loadCategories);
+onMounted(loadTypes);
 </script>
 
 <template>
-  <div class="page">
-    <div class="page-header">
-      <h2>提交工单</h2>
-    </div>
-
-    <!-- ① 选择分类 -->
-    <div class="section">
-      <div class="section-title">① 选择工单分类</div>
-      <n-spin :show="loadingCategories">
-        <div v-if="enabledCategories.length" class="category-grid">
-          <div
-            v-for="c in enabledCategories"
-            :key="c.id"
-            class="category-card"
-            :class="{ active: category?.id === c.id }"
-            @click="pickCategory(c)"
-          >
-            <span class="category-icon">
-              <IconifyIconOnline :icon="c.icon || 'ri:file-list-3-line'" />
-            </span>
-            <div class="category-info">
-              <div class="category-name">{{ c.name }}</div>
-              <div class="category-desc">{{ c.description || c.code }}</div>
-            </div>
-          </div>
-        </div>
-        <n-empty
-          v-else-if="!loadingCategories"
-          description="暂无可用分类，请联系管理员在「工单分类」中创建"
-          class="block-empty"
-        />
-      </n-spin>
-    </div>
-
-    <!-- ② 选择流程 -->
-    <div v-if="category" class="section">
-      <div class="section-title">② 选择「{{ category.name }}」下的流程</div>
-      <n-spin :show="loadingProcesses">
-        <div v-if="processes.length" class="process-list">
-          <div
-            v-for="p in processes"
-            :key="p.id"
-            class="process-item"
-            :class="{ active: process?.id === p.id }"
-            @click="pickProcess(p)"
-          >
-            <div class="process-main">
-              <span class="process-name">{{ p.name }}</span>
-              <n-tag size="tiny" :bordered="false">v{{ p.version }}</n-tag>
-            </div>
-            <div class="process-desc">{{ p.description || "暂无描述" }}</div>
-          </div>
-        </div>
-        <n-empty
-          v-else-if="!loadingProcesses"
-          description="该分类下暂无启用的流程，请联系管理员在「流程定义」中配置"
-          class="block-empty"
-        />
-      </n-spin>
-    </div>
-
-    <!-- ③ 填写表单 -->
-    <div v-if="process" class="section">
-      <div class="section-title">③ 填写「{{ process.name }}」工单信息</div>
-      <n-form
-        label-placement="left"
-        label-width="110px"
-        class="ticket-form"
-        require-mark-placement="left"
+  <div class="catalog">
+    <header class="catalog-header">
+      <h1>提交工单</h1>
+      <p>选择需要的服务，填写并提交工单。</p>
+      <n-input
+        v-model:value="keyword"
+        class="search"
+        size="large"
+        clearable
+        placeholder="搜索工单类型、分类或描述"
+        :input-props="{ 'aria-label': '搜索工单类型、分类或描述' }"
       >
-        <n-form-item label="工单标题" required>
-          <n-input
-            v-model:value="form.title"
-            maxlength="100"
-            show-count
-            placeholder="一句话说明你的需求"
-          />
-        </n-form-item>
-        <n-form-item label="优先级" required>
-          <n-radio-group v-model:value="form.priority">
-            <n-radio-button
-              v-for="o in PRIORITY_OPTIONS"
-              :key="o.value"
-              :value="o.value"
-            >
-              {{ o.label }}
-            </n-radio-button>
-          </n-radio-group>
-        </n-form-item>
-        <n-form-item
-          v-for="f in process.form_fields || []"
-          :key="f.key"
-          :label="f.label"
-          :required="f.required"
-        >
-          <n-input
-            v-if="f.type === 'text'"
-            v-model:value="formData[f.key]"
-            :placeholder="`请输入${f.label}`"
-          />
-          <n-input
-            v-else-if="f.type === 'textarea'"
-            v-model:value="formData[f.key]"
-            type="textarea"
-            :autosize="{ minRows: 3 }"
-            :placeholder="`请输入${f.label}`"
-          />
-          <n-input-number
-            v-else-if="f.type === 'number'"
-            v-model:value="formData[f.key]"
-            class="full-width"
-            :placeholder="`请输入${f.label}`"
-          />
-          <n-select
-            v-else-if="f.type === 'select'"
-            v-model:value="formData[f.key]"
-            :options="(f.options || []).map(o => ({ label: o, value: o }))"
-            clearable
-            :placeholder="`请选择${f.label}`"
-          />
-          <n-date-picker
-            v-else-if="f.type === 'date'"
-            v-model:formatted-value="formData[f.key]"
-            type="date"
-            value-format="yyyy-MM-dd"
-            class="full-width"
-            :placeholder="`请选择${f.label}`"
-          />
-          <n-input
-            v-else
-            v-model:value="formData[f.key]"
-            :placeholder="`请输入${f.label}`"
-          />
-        </n-form-item>
-      </n-form>
+        <template #prefix>
+          <n-icon :size="18"><Search /></n-icon>
+        </template>
+      </n-input>
+    </header>
 
-      <div class="submit-bar">
-        <n-button @click="router.push('/ticket/mine')">取消</n-button>
-        <n-button type="primary" :loading="submitting" @click="submit">
-          提交工单
-        </n-button>
+    <div v-if="loading" class="state"><n-spin size="large" /></div>
+    <n-empty v-else-if="failed" class="state" description="工单类型加载失败">
+      <template #extra>
+        <n-button @click="loadTypes">重新加载</n-button>
+      </template>
+    </n-empty>
+    <n-empty
+      v-else-if="!types.length"
+      class="state"
+      description="暂无启用的工单类型"
+    >
+      <template #extra>
+        <n-button @click="router.push('/ticket/config')">前往工单配置</n-button>
+      </template>
+    </n-empty>
+    <template v-else>
+      <div class="filters" role="group" aria-label="工单分类">
+        <button
+          type="button"
+          :aria-pressed="!category"
+          @click="category = null"
+        >
+          全部 <span>{{ types.length }}</span>
+        </button>
+        <button
+          v-for="group in groups"
+          :key="group.key"
+          type="button"
+          :aria-pressed="category === group.key"
+          @click="category = group.key"
+        >
+          {{ group.label }} <span>{{ group.items.length }}</span>
+        </button>
       </div>
-    </div>
+
+      <n-empty
+        v-if="!visibleGroups.length"
+        class="state"
+        description="没有匹配的工单类型"
+      >
+        <template #extra>
+          <n-button @click="resetFilters">清除筛选</n-button>
+        </template>
+      </n-empty>
+      <div v-else class="groups">
+        <section
+          v-for="group in visibleGroups"
+          :key="group.key"
+          class="category"
+          :class="[group.key, { multiple: group.items.length > 1 }]"
+        >
+          <h2>
+            <span class="category-icon">
+              <component
+                :is="categoryIcons[group.key] || Other"
+                aria-hidden="true"
+              />
+            </span>
+            {{ group.label }}
+            <small>{{ group.items.length }} 项</small>
+          </h2>
+          <button
+            v-for="item in group.items"
+            :key="item.id"
+            class="type-card"
+            type="button"
+            aria-haspopup="dialog"
+            @click="selected = item"
+          >
+            <strong>{{ item.name }}</strong>
+            <span v-if="item.description" class="description">{{
+              item.description
+            }}</span>
+            <span class="meta">
+              <span
+                ><Workflow aria-hidden="true" />{{
+                  item.workflow_name || "无需审批"
+                }}</span
+              >
+              <span
+                ><Flag aria-hidden="true" />默认优先级 ·
+                {{ PRIORITY_LABELS[item.default_priority] }}</span
+              >
+            </span>
+            <span class="action" aria-hidden="true"><ArrowRight /></span>
+          </button>
+        </section>
+      </div>
+    </template>
+
+    <TicketFormDrawer
+      v-if="selected"
+      :type="selected"
+      @closed="selected = null"
+    />
   </div>
 </template>
 
 <style scoped>
-.page-header {
-  margin-bottom: 16px;
+.catalog {
+  max-width: 1400px;
+  margin: 0 auto;
+  container-type: inline-size;
+  color: var(--text-primary);
 }
 
-.section {
-  padding: 18px 20px;
-  margin-bottom: 14px;
-  background: var(--bg-card, #fff);
-  border-radius: var(--radius, 8px);
-  box-shadow: var(--shadow-sm);
+.catalog-header {
+  padding: 24px 32px;
+  background:
+    url("./ticket-banner.svg") right 6% center / min(38%, 378px) auto no-repeat,
+    linear-gradient(108deg, var(--bg-card) 12%, #f2f3ff 64%, #e2e7ff);
+  border: 1px solid var(--border);
+  border-radius: var(--db-radius-card);
 }
 
-.section-title {
-  margin-bottom: 14px;
+h1 {
+  font-size: 24px;
+  line-height: 1.4;
+}
+
+.catalog-header p {
+  margin: 4px 0 16px;
   font-size: 14px;
-  font-weight: 600;
+  color: var(--db-text-secondary);
 }
 
-.block-empty {
-  padding: 24px 0;
+.search {
+  --n-border-radius: 10px !important;
+  width: min(100%, 460px);
+  box-shadow: var(--shadow-md);
 }
 
-.category-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 12px;
+.search .n-icon {
+  color: var(--text-secondary);
 }
 
-.category-card {
+.state {
   display: flex;
-  gap: 12px;
-  align-items: center;
-  padding: 14px;
-  cursor: pointer;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
-  border-radius: 8px;
-  transition:
-    border-color 0.15s,
-    box-shadow 0.15s;
-}
-
-.category-card:hover {
-  border-color: var(--primary-color, #18a058);
-}
-
-.category-card.active {
-  border-color: var(--primary-color, #18a058);
-  box-shadow: 0 0 0 2px rgb(24 160 88 / 12%);
-}
-
-.category-icon {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
-  font-size: 18px;
-  color: var(--primary-color, #18a058);
-  background: rgb(24 160 88 / 10%);
-  border-radius: 8px;
+  min-height: 250px;
+  padding: 72px 0;
 }
 
-.category-info {
-  min-width: 0;
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 20px 0 16px;
 }
 
-.category-name {
-  font-size: 13px;
-  font-weight: 600;
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  transition:
+    background-color 0.16s,
+    color 0.16s;
 }
 
-.category-desc {
-  margin-top: 2px;
-  overflow: hidden;
+button:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.filters button {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 16px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--db-text-body);
+  background: var(--bg-card);
+  border: 1px solid var(--db-border);
+  border-radius: 20px;
+}
+
+.filters button:hover {
+  color: var(--primary);
+  border-color: currentColor;
+}
+
+.filters button[aria-pressed="true"] {
+  color: white;
+  outline-offset: 2px;
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.filters span {
   font-size: 12px;
-  color: var(--text-muted, #909399);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
 }
 
-.process-list {
+.groups {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.category {
+  --accent: var(--primary);
+
+  overflow: hidden;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--db-radius-card);
+  box-shadow: var(--db-shadow-card);
+}
+
+@container (width > 760px) {
+  .category.multiple:only-child {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-column: 1 / -1;
+  }
+
+  .category.multiple:only-child h2 {
+    grid-column: 1 / -1;
+  }
+
+  .category.multiple:only-child .type-card:nth-of-type(even) {
+    border-left: 1px solid var(--db-border-light);
+  }
+}
+
+.incident {
+  --accent: var(--db-error);
+}
+
+.problem {
+  --accent: #d97706;
+}
+
+.change {
+  --accent: #2563eb;
+}
+
+.release {
+  --accent: #0891b2;
+}
+
+.access {
+  --accent: var(--db-purple);
+}
+
+.service_request {
+  --accent: #059669;
+}
+
+.other {
+  --accent: var(--db-text-secondary);
+}
+
+h2 {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 14px 20px;
+  font-size: 16px;
+  background: linear-gradient(
+    100deg,
+    color-mix(in srgb, var(--accent) 6%, transparent),
+    transparent
+  );
+}
+
+.category-icon,
+.action {
+  display: inline-grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  font-size: 20px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-radius: 10px;
+}
+
+small {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.type-card {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
+  width: 100%;
+  padding: 16px 68px 18px 22px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  border-top: 1px solid var(--db-border-light);
 }
 
-.process-item {
-  padding: 12px 14px;
-  cursor: pointer;
-  border: 1px solid var(--el-border-color-lighter, #ebeef5);
-  border-radius: 8px;
-  transition: border-color 0.15s;
+.type-card:is(:hover, :focus-visible) {
+  color: var(--primary);
+  background: var(--db-primary-mist);
 }
 
-.process-item:hover {
-  border-color: var(--primary-color, #18a058);
-}
-
-.process-item.active {
-  border-color: var(--primary-color, #18a058);
-  box-shadow: 0 0 0 2px rgb(24 160 88 / 12%);
-}
-
-.process-main {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
-.process-name {
-  font-size: 13px;
+.type-card strong {
+  font-size: 16px;
   font-weight: 600;
 }
 
-.process-desc {
-  margin-top: 4px;
-  font-size: 12px;
-  color: var(--text-muted, #909399);
+.description {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--db-text-body);
 }
 
-.ticket-form {
-  max-width: 720px;
-}
-
-.full-width {
-  width: 100%;
-}
-
-.submit-bar {
+.meta {
   display: flex;
-  gap: 12px;
-  justify-content: flex-end;
-  max-width: 720px;
-  padding-top: 8px;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.meta span {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+}
+
+.meta svg {
+  flex-shrink: 0;
+  font-size: 15px;
+}
+
+.action {
+  position: absolute;
+  top: 50%;
+  right: 20px;
+  font-size: 18px;
+  color: var(--primary);
+  background: var(--primary-light);
+  border-radius: 50%;
+  transform: translateY(-50%);
+}
+
+.type-card:is(:hover, :focus-visible) .action {
+  color: white;
+  background: var(--primary);
+}
+
+@container (max-width: 760px) {
+  .catalog-header {
+    padding: 20px;
+    background-position:
+      right top,
+      center;
+    background-size:
+      180px auto,
+      cover;
+  }
+
+  .groups {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container (max-width: 440px) {
+  .catalog-header {
+    padding: 16px;
+    background-size:
+      110px auto,
+      cover;
+  }
+
+  h1 {
+    font-size: 20px;
+  }
+
+  .catalog-header p {
+    max-width: calc(100% - 76px);
+    font-size: 13px;
+  }
+
+  .filters button {
+    padding: 7px 12px;
+  }
+
+  .type-card {
+    padding: 14px 54px 16px 16px;
+  }
+
+  .action {
+    right: 12px;
+  }
+
+  h2 {
+    padding: 12px 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button {
+    transition: none;
+  }
 }
 </style>
