@@ -29,7 +29,10 @@
 
 - **流水线**：可视化流水线编排与执行
 - **应用管理**：应用模板、应用配置、应用发布
-- **配置初始化**：应用配置详情支持配置比对 / 配置回写 / 服务初始化——服务器逐台比对线上配置文件并下发、纳入 systemd/supervisor 管理，容器按资源清单比对并 create/replace 到集群，连接凭证统一取自凭证管理
+- **配置初始化**支持配置比对、配置回写和服务初始化。服务器逐台比对并下发配置文件，纳入 systemd/supervisor 管理。容器服务初始化时，先检查清单中指定的命名空间，缺失时自动创建，再下发资源。集群凭证需要对 `namespaces` 有 `get` 权限，自动创建时还需要 `create` 权限。连接凭证统一取自凭证管理。
+  - 管理员进入各操作页签时默认看到最近一次结果，点击「执行历史」可分页查阅本部署配置下的操作记录。历史保留执行人、时间、状态、版本、配置差异和目标日志，省略配置原文及 Secret 差异。服务初始化会保存已拉取的 Jenkins 构建日志，最多保留末尾 20 万字符。
+  - 资源下发后，平台等待 Deployment 和 StatefulSet 就绪，整批最长等待 120 秒。失败时最多检查 3 个异常 Pod，展示告警事件和容器日志。每次读取最多 80 行、8 KiB，重启过的容器还会读取上一次运行的日志。
+  - 启动诊断需要对 `replicasets`、`pods` 和 `events` 有 `list` 权限，对 `pods/log` 有 `get` 权限。缺少权限时，执行日志会显示读取失败的原因。
 - **配置中心**：基本配置、构建环境、资源映射，内置变量与管理配置示例
 - **Jenkins 集成**：后端对接 Jenkins 执行构建部署
 
@@ -176,6 +179,8 @@ cd frontend && pnpm typecheck
 | `/api/cicd/...` | 流水线 / 应用配置 / 发布 / 构建环境 |
 | `GET /api/cicd/deploy-configs/{id}/provision-context/` | 初始化弹窗上下文（默认服务名/配置文件路径、目标主机或资源清单） |
 | `POST /api/cicd/deploy-configs/{id}/provision/` | 执行配置比对 / 配置回写 / 服务初始化（默认全部目标，管理员） |
+| `GET /api/cicd/deploy-configs/{id}/provision-history/?action=config_compare` | 按操作分页查询执行历史（管理员） |
+| `GET /api/cicd/deploy-configs/{id}/provision-history/{record_id}/` | 查看执行结果、差异和日志（管理员） |
 | `POST /api/cicd/deploy-configs/{id}/build/` | 服务初始化按所选标签/分支打包（无发布计划时自动创建内部计划，管理员） |
 | `/api/secret/secrets/` | 密钥库 CRUD（加密存储，列表/详情不回传明文） |
 | `POST /api/secret/secrets/{id}/reveal/` | 查看密钥明文（记录审计） |
