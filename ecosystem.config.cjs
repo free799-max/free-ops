@@ -67,6 +67,36 @@ module.exports = {
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
       merge_logs: true
     },
+    // 工作流 Worker：处理审批事件队列、超时提醒和延迟节点
+    {
+      name: 'free-ops-workflow-worker',
+      script: '/usr/bin/bash',
+      args: ['-c', '.venv/bin/python -u manage.py workflow_worker --interval 2'],
+      cwd: '/home/free/code/free-ops/backend',
+      interpreter: 'none',
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '300M',
+      error_file: './logs/pm2-workflow-worker-error.log',
+      out_file: './logs/pm2-workflow-worker-out.log',
+      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+      merge_logs: true
+    },
+    // 工单 Worker：扫描 SLA 超时并触发升级
+    {
+      name: 'free-ops-ticket-worker',
+      script: '/usr/bin/bash',
+      args: ['-c', '.venv/bin/python -u manage.py ticket_worker --interval 30'],
+      cwd: '/home/free/code/free-ops/backend',
+      interpreter: 'none',
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '300M',
+      error_file: './logs/pm2-ticket-worker-error.log',
+      out_file: './logs/pm2-ticket-worker-out.log',
+      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+      merge_logs: true
+    },
     // 监控 Worker：刷新监控对象状态、求值告警规则并发送通知
     {
       name: 'free-ops-monitor-worker',
