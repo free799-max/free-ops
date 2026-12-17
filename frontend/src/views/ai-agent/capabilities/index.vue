@@ -1,370 +1,662 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
 import { useUserStoreHook } from "@/store/modules/user";
+import Assistant from "~icons/ri/sparkling-2-line";
+import Settings from "~icons/ri/settings-3-line";
+import Database from "~icons/ri/database-2-line";
+import Rocket from "~icons/ri/rocket-2-line";
+import Model from "~icons/ri/box-3-line";
+import Search from "~icons/ri/search-2-line";
+import Links from "~icons/ri/node-tree";
+import Graph from "~icons/ri/organization-chart";
+import Apps from "~icons/ri/apps-2-line";
+import Branch from "~icons/ri/git-branch-line";
+import History from "~icons/ri/file-list-3-line";
+import Release from "~icons/ri/upload-cloud-2-line";
+import User from "~icons/ri/user-3-line";
+import Team from "~icons/ri/team-line";
+import Ask from "~icons/ri/chat-3-line";
+import Arrow from "~icons/ri/arrow-right-up-line";
+import Chevron from "~icons/ri/arrow-down-s-line";
+import Ticket from "~icons/ri/coupon-3-line";
+import Monitor from "~icons/ri/pulse-line";
+import Shield from "~icons/ri/shield-check-line";
 
 defineOptions({ name: "AiAgentCapabilities" });
 
 const router = useRouter();
 const isAdmin = computed(() => useUserStoreHook().roles.includes("admin"));
+const showTools = ref(false);
 
-interface Capability {
-  name: string;
-  tool: string;
-  description: string;
-  example: string;
-  permission: "登录用户" | "项目成员" | "管理员";
-}
-
-interface Domain {
-  key: string;
-  title: string;
-  subtitle: string;
-  status: "ready" | "planned";
-  capabilities: Capability[];
-}
-
-const domains: Domain[] = [
+const domains = [
   {
     key: "cmdb",
     title: "CMDB 资产与关系",
-    subtitle: "模型、实例、字段权限、关系遍历",
-    status: "ready",
+    icon: Database,
     capabilities: [
       {
         name: "资产模型",
-        tool: "cmdb_list_models / cmdb_describe_model",
-        description:
-          "列出可查询的模型与字段，确认有哪些资产类型、字段含义和枚举值",
-        example: "平台里有哪些资产模型？虚拟机有哪些字段？",
-        permission: "登录用户"
+        icon: Model,
+        tools: ["cmdb_list_models", "cmdb_describe_model"],
+        description: "查看可访问的资产模型、字段含义和枚举值。",
+        example: "虚拟机模型有哪些字段？"
       },
       {
         name: "资产查询",
-        tool: "cmdb_query_instances / cmdb_get_instance",
-        description:
-          "按模型 + 字段条件查询实例，支持模糊、比较、组合条件与分页",
-        example: "电商项目下有哪些云主机，CPU 大于 8 核的有几台？",
-        permission: "登录用户"
+        icon: Search,
+        tools: ["cmdb_query_instances", "cmdb_get_instance"],
+        description: "按模型和字段查实例，支持模糊匹配、组合筛选和分页。",
+        example: "电商项目下有几台 CPU 超过 8 核的云主机？"
       },
       {
         name: "关联关系",
-        tool: "cmdb_instance_relations",
-        description: "查询实例的出入向关系，区分包含、运行于、属于等方向",
-        example: "这台主机关联了哪些系统？",
-        permission: "登录用户"
+        icon: Links,
+        tools: ["cmdb_instance_relations"],
+        description: "查看资产之间的包含、运行和归属关系，区分关联方向。",
+        example: "这台主机关联了哪些系统？"
       },
       {
         name: "关系图遍历",
-        tool: "cmdb_relation_graph",
-        description: "从实例出发做 1~2 跳遍历，返回节点与边，最多 30 个节点",
-        example: "这个项目下面有哪些系统和主机？",
-        permission: "登录用户"
+        icon: Graph,
+        tools: ["cmdb_relation_graph"],
+        description: "追踪资产的 1 至 2 层关系，最多返回 30 个节点。",
+        example: "这个项目下有哪些系统和主机？"
       }
     ]
   },
   {
     key: "cicd",
     title: "CI/CD 发布",
-    subtitle: "应用、分支、发布历史、日志与发布确认",
-    status: "ready",
+    icon: Rocket,
     capabilities: [
       {
         name: "应用与部署配置",
-        tool: "cicd_list_apps / cicd_get_app",
-        description:
-          "搜索应用，查看部署环境、目标主机、流水线；环境变量只读取 key",
-        example: "order-api 部署在哪些环境？测试环境有几台机器？",
-        permission: "登录用户"
+        icon: Apps,
+        tools: ["cicd_list_apps", "cicd_get_app"],
+        description: "查看应用部署、主机和流水线，环境变量仅显示键名。",
+        example: "order-api 的测试环境有几台机器？"
       },
       {
         name: "分支与版本",
-        tool: "cicd_list_git_refs",
-        description: "查询可发布的分支、标签与 commit 前 8 位",
-        example: "order-api 有哪些分支可以发？",
-        permission: "登录用户"
+        icon: Branch,
+        tools: ["cicd_list_git_refs"],
+        description: "查询可发布的分支、标签和提交哈希的前 8 位。",
+        example: "order-api 有哪些分支可以发布？"
       },
       {
-        name: "发布历史与日志",
-        tool: "cicd_release_history / cicd_get_release / cicd_release_log",
-        description:
-          "按应用、环境、状态、时间查发布记录，增量读取 Jenkins 日志",
-        example: "order-api 最近 5 次发布结果如何？看一下失败那次日志",
-        permission: "登录用户"
+        name: "发布单、历史与日志",
+        icon: History,
+        tools: [
+          "cicd_list_release_plans",
+          "cicd_release_history",
+          "cicd_get_release",
+          "cicd_release_log"
+        ],
+        description: "查询发布单和发布记录，按需读取 Jenkins 日志。",
+        example: "查看 order-api 最近 5 次发布中失败的日志。"
       },
       {
         name: "发布预览与执行",
-        tool: "cicd_prepare_release + 确认接口",
-        description:
-          "只读预检环境、主机、生产构建前置条件，生成确认卡片；确认后才触发构建",
-        example: "把 order-api 发布到 test，用 origin/master",
-        permission: "项目成员"
+        icon: Release,
+        tools: ["cicd_prepare_release"],
+        membersOnly: true,
+        description: "预检环境、主机和构建条件，确认预览后再发布。",
+        example: "把 order-api 的 origin/master 分支发布到 test。"
       }
     ]
-  },
+  }
+].map(domain => ({
+  ...domain,
+  toolCount: domain.capabilities.reduce(
+    (sum, item) => sum + item.tools.length,
+    0
+  )
+}));
+
+const toolCount = domains.reduce((sum, domain) => sum + domain.toolCount, 0);
+const capabilityCount = domains.reduce(
+  (sum, domain) => sum + domain.capabilities.length,
+  0
+);
+
+const planned = [
   {
-    key: "ticket",
     title: "工单",
-    subtitle: "工单分类、提交与进度查询",
-    status: "planned",
+    icon: Ticket,
     capabilities: [
       {
         name: "工单提交",
-        tool: "create_ticket（规划中）",
-        description: "按分类创建工单，提交前预览并二次确认",
-        example: "帮我提一个变更工单",
-        permission: "项目成员"
+        tools: ["create_ticket"],
+        membersOnly: true,
+        description: "按分类创建工单，提交前预览并二次确认。",
+        example: "帮我提一个变更工单。"
       },
       {
         name: "工单查询",
-        tool: "my_tickets / ticket_detail（规划中）",
-        description: "查询我提交的工单、审批进度与处理人",
-        example: "我提交的工单到哪一步了？",
-        permission: "登录用户"
+        tools: ["my_tickets", "ticket_detail"],
+        description: "查询我提交的工单、审批进度与处理人。",
+        example: "我提交的工单到哪一步了？"
       }
     ]
   },
   {
-    key: "monitor",
     title: "监控",
-    subtitle: "指标、告警与日志检索",
-    status: "planned",
+    icon: Monitor,
     capabilities: [
       {
         name: "监控概览",
-        tool: "overview / query_metric（规划中）",
-        description: "查询基础、中间件、应用监控的关键指标与趋势",
-        example: "今天有哪些主机 CPU 超过 80%？",
-        permission: "登录用户"
+        tools: ["overview", "query_metric"],
+        description: "查询基础设施、中间件和应用的关键指标与趋势。",
+        example: "今天有哪些主机的 CPU 使用率超过 80%？"
       },
       {
         name: "告警与日志",
-        tool: "active_alerts / query_logs（规划中）",
-        description: "查询活跃告警，按应用与关键字检索日志",
-        example: "现在有哪些告警？order-api 最近有什么报错？",
-        permission: "登录用户"
+        tools: ["active_alerts", "query_logs"],
+        description: "查询活跃告警，按应用与关键字检索日志。",
+        example: "看一下最近的告警情况。"
       }
     ]
   }
 ];
 
-const readyCount = computed(() =>
-  domains
-    .filter(domain => domain.status === "ready")
-    .reduce((total, domain) => total + domain.capabilities.length, 0)
-);
-const toolCount = computed(() => 13);
-
-function openChat() {
-  window.dispatchEvent(new Event("agent-chat:open"));
+function openChat(example?: string) {
+  window.dispatchEvent(new CustomEvent("agent-chat:open", { detail: example }));
 }
 </script>
 
 <template>
-  <div class="page mon-page">
-    <div class="mon-header">
-      <div>
-        <h2 class="mon-title">AI Agent 接入能力</h2>
-        <div class="mon-sub">
-          当前已接入 CMDB 与 CI/CD 两个域，共
-          {{ toolCount }} 个工具；工具调用受登录身份与
-          项目权限约束，全部记录审计
-        </div>
-      </div>
-      <div class="mon-toolbar">
-        <n-button
-          v-if="isAdmin"
-          size="small"
-          @click="router.push('/ai-agent/models')"
-        >
-          模型配置
-        </n-button>
-        <n-button size="small" type="primary" @click="openChat">
+  <div class="capabilities">
+    <header class="hero">
+      <h1>AI Agent 接入能力</h1>
+      <p class="overview">
+        已接入 <strong>{{ domains.length }}</strong> 个业务域，提供
+        <strong>{{ capabilityCount }}</strong> 项能力，共
+        <strong>{{ toolCount }}</strong> 个工具
+      </p>
+      <div class="actions">
+        <n-button type="primary" @click="openChat()">
+          <template #icon><Assistant aria-hidden="true" /></template>
           打开 AI 助手
         </n-button>
+        <n-button
+          v-if="isAdmin"
+          class="config"
+          @click="router.push('/ai-agent/models')"
+        >
+          <template #icon><Settings aria-hidden="true" /></template>
+          模型配置
+        </n-button>
+      </div>
+    </header>
+
+    <div class="toolbar">
+      <h2>能力目录</h2>
+      <div class="tool-toggle">
+        显示工具名
+        <n-switch
+          v-model:value="showTools"
+          size="small"
+          aria-label="显示工具名"
+        />
       </div>
     </div>
 
-    <div class="summary-grid">
-      <div class="summary-card">
-        <div class="summary-label">已接入工具</div>
-        <div class="summary-value">{{ toolCount }}</div>
-        <div class="summary-hint">CMDB 6 · CI/CD 7</div>
-      </div>
-      <div class="summary-card">
-        <div class="summary-label">覆盖业务域</div>
-        <div class="summary-value">2 / 4</div>
-        <div class="summary-hint">工单、监控规划中</div>
-      </div>
-      <div class="summary-card">
-        <div class="summary-label">发布权限</div>
-        <div class="summary-value">按项目</div>
-        <div class="summary-hint">管理员或项目成员</div>
-      </div>
-      <div class="summary-card">
-        <div class="summary-label">审计</div>
-        <div class="summary-value">全量</div>
-        <div class="summary-hint">工具参数与结果摘要</div>
-      </div>
-    </div>
-
-    <div class="domain-list">
-      <section v-for="domain in domains" :key="domain.key" class="domain-card">
-        <div class="domain-head">
-          <div>
-            <div class="domain-title">
-              {{ domain.title }}
-              <n-tag
-                v-if="domain.status === 'ready'"
-                size="tiny"
-                type="success"
-                :bordered="false"
+    <div class="domains">
+      <section
+        v-for="domain in domains"
+        :key="domain.key"
+        class="domain"
+        :class="domain.key"
+        :style="{ '--rows': domain.capabilities.length + 1 }"
+      >
+        <header class="domain-head">
+          <span class="domain-icon"
+            ><component :is="domain.icon" aria-hidden="true"
+          /></span>
+          <h3>{{ domain.title }}</h3>
+          <span class="count">{{ domain.toolCount }} 个工具</span>
+          <span class="status">已接入</span>
+        </header>
+        <article v-for="item in domain.capabilities" :key="item.name">
+          <component :is="item.icon" class="item-icon" aria-hidden="true" />
+          <div class="item-body">
+            <div class="item-heading">
+              <h4>{{ item.name }}</h4>
+              <span v-if="item.membersOnly" class="access restricted"
+                ><Team aria-hidden="true" />项目成员</span
               >
-                已接入
-              </n-tag>
-              <n-tag v-else size="tiny" :bordered="false">规划中</n-tag>
+              <span v-else class="access"
+                ><User aria-hidden="true" />登录用户</span
+              >
             </div>
-            <div class="domain-sub">{{ domain.subtitle }}</div>
+            <p>{{ item.description }}</p>
+            <div v-if="showTools" class="tools">
+              <code v-for="tool in item.tools" :key="tool">{{ tool }}</code>
+            </div>
+            <button
+              type="button"
+              class="example"
+              title="在 AI 助手中编辑此问题"
+              @click="openChat(item.example)"
+            >
+              <Ask aria-hidden="true" />
+              <span>{{ item.example }}</span>
+              <Arrow aria-hidden="true" />
+            </button>
           </div>
-          <span class="domain-count">{{ domain.capabilities.length }} 项</span>
-        </div>
-
-        <div class="capability-grid">
-          <div
-            v-for="capability in domain.capabilities"
-            :key="capability.name"
-            class="capability"
-          >
-            <div class="capability-head">
-              <span class="capability-name">{{ capability.name }}</span>
-              <n-tag size="tiny" :bordered="false">{{
-                capability.permission
-              }}</n-tag>
-            </div>
-            <div class="capability-desc">{{ capability.description }}</div>
-            <div class="capability-tool">{{ capability.tool }}</div>
-            <div class="capability-example">
-              <span class="quote">"</span>{{ capability.example
-              }}<span class="quote">"</span>
-            </div>
-          </div>
-        </div>
+        </article>
       </section>
     </div>
 
-    <n-alert type="info" :bordered="false">
-      想接入更多能力？工具层按「一个 Python 函数 =
-      一个工具」扩展，新增工单、监控只需
-      增加工具描述与权限校验，无需改前端。发布类工具一律走「预览 → 用户确认 →
-      执行」。
-    </n-alert>
+    <div class="domains upcoming">
+      <details v-for="domain in planned" :key="domain.title" class="domain">
+        <summary>
+          <component :is="domain.icon" aria-hidden="true" />
+          <h3>{{ domain.title }}</h3>
+          <span>规划中</span>
+          <Chevron class="chevron" aria-hidden="true" />
+        </summary>
+        <article v-for="item in domain.capabilities" :key="item.name">
+          <div class="item-body">
+            <div class="item-heading">
+              <h4>{{ item.name }}</h4>
+              <span class="access">{{
+                item.membersOnly ? "项目成员" : "登录用户"
+              }}</span>
+            </div>
+            <p>{{ item.description }}</p>
+            <div v-if="showTools" class="tools">
+              <code v-for="tool in item.tools" :key="tool">{{ tool }}</code>
+            </div>
+            <p>示例：{{ item.example }}</p>
+          </div>
+        </article>
+      </details>
+    </div>
+
+    <footer>
+      <Shield aria-hidden="true" />
+      <span
+        >工具调用遵循登录用户权限，审计记录包含调用参数和结果摘要。仅管理员或项目成员可发布，执行前需确认。</span
+      >
+    </footer>
   </div>
 </template>
 
-<style scoped src="../../monitor/monitor.css"></style>
-
 <style scoped>
-.summary-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 12px;
+.capabilities {
+  max-width: 1440px;
+  padding-bottom: 60px;
+  margin: 0 auto;
+  container-type: inline-size;
+  color: var(--text-primary);
 }
-.summary-card {
-  padding: 14px 16px;
-  background: #fafbfc;
-  border: 1px solid #e9ecf2;
-  border-radius: 10px;
+
+.hero {
+  padding: 24px 32px;
+  background:
+    url("./agent-network.svg") right 6% center / min(49%, 480px) auto no-repeat,
+    linear-gradient(110deg, white, #f1f2ff 48%, #e3e7ff 82%, #e6eeff);
+  border: 1px solid var(--border);
+  border-radius: var(--db-radius-card);
 }
-.summary-label {
-  font-size: 12px;
-  color: #8a8a8a;
+
+h1 {
+  font-size: 25px;
+  line-height: 1.4;
+  letter-spacing: -0.02em;
 }
-.summary-value {
-  margin-top: 4px;
-  font-size: 20px;
-  font-weight: 600;
-  color: #222;
+
+.overview {
+  margin: 6px 0 18px;
+  font-size: 14px;
+  color: var(--db-text-body);
+  text-wrap: balance;
 }
-.summary-hint {
-  margin-top: 2px;
-  font-size: 11px;
-  color: #a0a4ad;
+
+strong {
+  font-size: 16px;
+  color: var(--primary);
 }
-.domain-list {
+
+.actions,
+.toolbar,
+.tool-toggle,
+.domain-head,
+.domain-icon,
+.status,
+.item-heading,
+.access,
+.example,
+summary,
+footer {
   display: flex;
-  flex-direction: column;
-  gap: 14px;
+  gap: 10px;
+  align-items: center;
 }
-.domain-card {
-  padding: 16px;
-  background: #fff;
-  border: 1px solid #e9ecf2;
+
+.actions {
+  flex-wrap: wrap;
+}
+
+.actions .n-button {
+  --n-border-radius: 8px !important;
+}
+
+.config {
+  background: var(--bg-card);
+}
+
+.toolbar {
+  justify-content: space-between;
+  margin: 20px 2px 12px;
+}
+
+h2 {
+  font-size: 18px;
+}
+
+.tool-toggle {
+  font-size: 13px;
+  color: var(--db-text-body);
+}
+
+.domains {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 var(--db-gap-card);
+}
+
+.domain {
+  --accent: #2464db;
+  --tint: #eff6ff;
+
+  overflow: hidden;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--db-radius-card);
+  box-shadow: var(--db-shadow-card);
+}
+
+.cicd {
+  --accent: var(--primary);
+  --tint: #f2f1ff;
+}
+
+.domain-head {
+  padding: 16px 20px;
+  background: linear-gradient(105deg, var(--tint), var(--bg-card));
+  border-bottom: 1px solid var(--db-border-light);
+}
+
+.domain-icon {
+  flex-shrink: 0;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  font-size: 21px;
+  color: white;
+  background: var(--accent);
   border-radius: 10px;
 }
-.domain-head {
+
+h3 {
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.count,
+.access,
+summary span {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.status {
+  gap: 6px;
+  padding: 3px 9px;
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 500;
+  color: #047857;
+  white-space: nowrap;
+  background: var(--db-success-soft);
+  border-radius: 20px;
+}
+
+.status::before {
+  width: 6px;
+  height: 6px;
+  content: "";
+  background: var(--db-success);
+  border-radius: 50%;
+}
+
+article {
   display: flex;
   gap: 12px;
   align-items: flex-start;
-  justify-content: space-between;
-  margin-bottom: 12px;
+  padding: 16px 0;
+  margin: 0 20px;
 }
-.domain-title {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  font-size: 14px;
+
+article + article,
+summary + article {
+  border-top: 1px solid var(--db-border-light);
+}
+
+.item-icon {
+  flex-shrink: 0;
+  margin: 3px 0 0 8px;
+  font-size: 20px;
+  color: var(--accent);
+}
+
+.item-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.item-heading {
+  justify-content: space-between;
+}
+
+h4 {
+  font-size: 15px;
   font-weight: 600;
-  color: #333;
 }
-.domain-sub {
-  margin-top: 2px;
-  font-size: 12px;
-  color: #8a8a8a;
+
+.access {
+  flex-shrink: 0;
+  gap: 4px;
 }
-.domain-count {
-  font-size: 12px;
-  color: #a0a4ad;
+
+.restricted {
+  color: #a15a08;
 }
-.capability-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-  gap: 12px;
-}
-.capability {
-  padding: 12px;
-  background: #fafbfc;
-  border: 1px solid #eef0f4;
-  border-radius: 8px;
-}
-.capability-head {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  justify-content: space-between;
-}
-.capability-name {
+
+article p,
+footer {
   font-size: 13px;
-  font-weight: 600;
-  color: #333;
+  line-height: 1.65;
+  color: #526078;
 }
-.capability-desc {
-  margin-top: 6px;
-  font-size: 12px;
+
+article p {
+  margin-top: 4px;
+  text-wrap: pretty;
+}
+
+.example {
+  gap: 6px;
+  max-width: 100%;
+  margin-top: 7px;
+  font: inherit;
+  font-size: 13px;
   line-height: 1.6;
-  color: #555;
+  color: var(--accent);
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  border: none;
+  border-radius: 4px;
 }
-.capability-tool {
-  margin-top: 6px;
-  font-family: Consolas, "JetBrains Mono", Menlo, monospace;
-  font-size: 11px;
-  color: #8a8a8a;
+
+.example:hover span {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
-.capability-example {
-  margin-top: 6px;
+
+.tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+code {
+  padding: 2px 6px;
   font-size: 12px;
-  color: #4f46e5;
+  color: #475569;
+  overflow-wrap: anywhere;
+  background: var(--db-bg-hover);
+  border-radius: 4px;
 }
-.quote {
-  color: #b9bbf3;
+
+.upcoming {
+  align-items: start;
+  margin-top: 16px;
+}
+
+summary {
+  padding: 16px 20px;
+  color: var(--db-text-body);
+  cursor: pointer;
+  list-style: none;
+}
+
+summary::-webkit-details-marker {
+  display: none;
+}
+
+summary h3 {
+  font-size: 15px;
+}
+
+summary svg {
+  font-size: 19px;
+  color: var(--text-secondary);
+}
+
+.example:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 3px;
+}
+
+summary:focus-visible {
+  outline-offset: -3px;
+}
+
+summary:hover {
+  background: var(--db-bg-inset);
+}
+
+.chevron {
+  margin-left: auto;
+}
+
+details[open] .chevron {
+  transform: rotate(180deg);
+}
+
+footer {
+  align-items: flex-start;
+  margin: 16px 4px 0;
+}
+
+footer svg {
+  margin-top: 3px;
+}
+
+footer svg,
+.example svg {
+  flex-shrink: 0;
+  font-size: 16px;
+}
+
+.access svg {
+  font-size: 14px;
+}
+
+@container (width >= 860px) {
+  section.domain {
+    display: grid;
+    grid-template-rows: subgrid;
+    grid-row: span var(--rows);
+    row-gap: 0;
+  }
+}
+
+@container (width < 860px) {
+  .domains {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: var(--db-gap-card);
+  }
+
+  .hero {
+    background-position: right center;
+  }
+}
+
+@container (width < 620px) {
+  .hero {
+    padding: 20px;
+    background-size: 0, cover;
+  }
+
+  h1 {
+    font-size: 22px;
+  }
+
+  .domain-head,
+  summary {
+    gap: 8px;
+    padding: 14px;
+  }
+
+  article {
+    gap: 8px;
+    margin: 0 14px;
+  }
+
+  .item-icon {
+    margin-left: 0;
+  }
+
+  .example {
+    min-height: 44px;
+    margin: 0 0 -8px;
+  }
+}
+
+@container (width < 390px) {
+  .hero {
+    padding: 16px 12px;
+  }
+
+  .actions {
+    gap: 6px;
+  }
+
+  .actions .n-button {
+    padding: 0 10px;
+  }
+
+  .count,
+  .item-icon {
+    display: none;
+  }
 }
 </style>

@@ -7,6 +7,7 @@ import {
   ref,
   watch
 } from "vue";
+import { useDialog } from "naive-ui";
 import SparklingIcon from "~icons/ri/sparkling-2-line";
 import RiAddLine from "~icons/ri/add-line";
 import RiHistoryLine from "~icons/ri/history-line";
@@ -31,6 +32,8 @@ const { width } = useWindowSize();
 const isAdmin = computed(() => useUserStoreHook().roles.includes("admin"));
 const chat = useAgentChat();
 const show = ref(false);
+const draft = ref("");
+const dialog = useDialog();
 const loaded = ref(false);
 const modelReady = ref(true);
 const scrollRef = ref<HTMLElement | null>(null);
@@ -109,8 +112,23 @@ function goModelConfig() {
   router.push("/ai-agent/models");
 }
 
-function handleExternalOpen() {
+function handleExternalOpen(event: Event) {
   open();
+  const example = event instanceof CustomEvent ? event.detail : null;
+  if (typeof example !== "string" || example === draft.value) return;
+  if (!draft.value.trim()) {
+    draft.value = example;
+    return;
+  }
+  dialog.warning({
+    title: "替换未发送的内容？",
+    content: "输入框中已有草稿，使用示例会覆盖这段内容。",
+    negativeText: "保留草稿",
+    positiveText: "使用示例",
+    onPositiveClick: () => {
+      draft.value = example;
+    }
+  });
 }
 
 onMounted(() => {
@@ -258,7 +276,12 @@ watch(
       </div>
 
       <div class="panel-foot">
-        <Composer :busy="chat.busy.value" @send="onSend" @stop="chat.stop" />
+        <Composer
+          v-model="draft"
+          :busy="chat.busy.value"
+          @send="onSend"
+          @stop="chat.stop"
+        />
         <div class="disclaimer">AI 生成内容仅供参考，执行前请核对</div>
       </div>
     </div>

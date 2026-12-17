@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 184" fill="none">
+  <defs>
+    <linearGradient id="side">
+      <stop stop-color="#989bff"/>
+      <stop offset=".48" stop-color="#6964f3"/>
+      <stop offset=".54" stop-color="#5047df"/>
+      <stop offset="1" stop-color="#3931b9"/>
+    </linearGradient>
+    <linearGradient id="top" x1="0" y1="0" x2="1" y2=".75">
+      <stop stop-color="#92ceff"/>
+      <stop offset=".48" stop-color="#847aff"/>
+      <stop offset="1" stop-color="#5144eb"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="white"/>
+      <stop offset="1" stop-color="#c7d2ff"/>
+    </linearGradient>
+    <pattern id="grid" width="72" height="36" patternUnits="userSpaceOnUse">
+      <path d="M0 0 72 36M0 36 72 0" stroke="#9ba5f8" stroke-opacity=".29" stroke-width=".8"/>
+    </pattern>
+    <radialGradient id="fade">
+      <stop offset=".5" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="edges"><rect width="480" height="184" fill="url(#fade)"/></mask>
+    <filter id="shadow" x="-50%" y="-100%" width="200%" height="300%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <path id="tile" d="M-68 -6 -11 -35 Q0 -40 11 -35 L68 -6 Q80 0 68 6 L11 35 Q0 40 -11 35 L-68 6 Q-80 0 -68 -6Z"/>
+    <path id="rim" d="M-74 0V10 Q-74 13 -68 16 L-11 45 Q0 50 11 45 L68 16 Q74 13 74 10V0Z"/>
+    <g id="panel">
+      <use href="#rim" fill="#a5adf8"/>
+      <use href="#tile" fill="url(#glass)" stroke="white" stroke-width="1.5"/>
+    </g>
+    <g id="icon">
+      <rect x="-21" y="-15" width="42" height="42" rx="12" fill="#7d88ee" opacity=".32" filter="url(#shadow)"/>
+      <rect x="-21" y="-18" width="42" height="42" rx="12" fill="#b6bdfa"/>
+      <rect x="-21" y="-21" width="42" height="42" rx="12" fill="url(#glass)" stroke="white" stroke-width="2"/>
+    </g>
+  </defs>
+  <rect width="480" height="184" fill="url(#grid)" mask="url(#edges)"/>
+  <g stroke="#909afa" stroke-width="1.7" stroke-linejoin="round">
+    <path d="M56 99 114 128 226 72M105 41 227 102M259 95 375 37 427 63M264 93 384 153 442 124"/>
+    <path d="M29 75 79 50 150 86M324 93 410 50M172 119 112 149M308 121 365 93 429 125" stroke-dasharray="4 5"/>
+  </g>
+  <g fill="#7974f6" stroke="white" stroke-width="2">
+    <circle cx="56" cy="99" r="4"/><circle cx="427" cy="63" r="4"/>
+    <circle cx="442" cy="124" r="4"/><circle cx="114" cy="128" r="4"/>
+    <circle cx="320" cy="117" r="4"/><circle cx="151" cy="64" r="4"/>
+  </g>
+  <g transform="translate(242 111)">
+    <use href="#tile" y="16" fill="#6861e6" opacity=".41" filter="url(#shadow)"/>
+    <use href="#panel"/>
+    <use href="#rim" y="-23" fill="url(#side)"/>
+    <use href="#tile" y="-23" fill="#827bff" stroke="#dedfff"/>
+    <use href="#panel" y="-39"/>
+    <use href="#rim" y="-55" fill="url(#side)"/>
+    <use href="#tile" y="-55" fill="url(#top)" stroke="#edefff" stroke-width="1.5"/>
+    <path d="M-5 -76Q-2 -59 23 -55Q-2 -51 -5 -34Q-9 -51 -34 -55Q-9 -59 -5 -76Z" fill="white"/>
+    <path d="M20 -72Q21 -66 31 -64Q21 -63 20 -56Q18 -63 9 -64Q18 -66 20 -72Z" fill="#e2f6ff"/>
+    <path d="M39 24 55 16M60 13.5 64 11.5" stroke="#f7f8ff" stroke-width="2.4" stroke-linecap="round"/>
+  </g>
+  <g stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(104 44) rotate(-10)">
+      <use href="#icon"/>
+      <g stroke="#4b77ed">
+        <ellipse cy="-7" rx="10" ry="4"/>
+        <path d="M-10 -7V7C-10 13 10 13 10 7V-7M-10 0C-10 6 10 6 10 0"/>
+      </g>
+    </g>
+    <g transform="translate(375 41) rotate(10)">
+      <use href="#icon"/>
+      <path d="m-7 -6 -6 6 6 6M7 -6 13 0 7 6M3 -10 -3 10" stroke="#6952eb"/>
+    </g>
+    <g transform="translate(382 136) rotate(-8) scale(.85)">
+      <use href="#icon"/>
+      <path d="M-12 0H-6L-2 -10 3 10 7 0H13" stroke="#4b77ed"/>
+    </g>
+    <g transform="translate(137 132) rotate(8) scale(.8)">
+      <use href="#icon"/>
+      <g stroke="#6952eb">
+        <path d="M-8 -5V5M-8 4C-8 -3 8 4 8 -5"/>
+        <circle cx="-8" cy="-8" r="3"/><circle cx="-8" cy="8" r="3"/><circle cx="8" cy="-8" r="3"/>
+      </g>
+    </g>
+  </g>
+</svg>

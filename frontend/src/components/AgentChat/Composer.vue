@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { ref } from "vue";
 import RiArrowUpLine from "~icons/ri/arrow-up-line";
 import RiStopCircleLine from "~icons/ri/stop-circle-line";
 
@@ -10,7 +9,7 @@ const emit = defineEmits<{
   stop: [];
 }>();
 
-const text = ref("");
+const text = defineModel<string>({ required: true });
 
 function submit() {
   const content = text.value.trim();
