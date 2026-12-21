@@ -1,11 +1,11 @@
 import { markRaw, type Component } from "vue";
 
-import IconCmdb from "~icons/ri/database-2-line";
-import IconCicd from "~icons/ri/rocket-line";
-import IconTicket from "~icons/ri/file-list-3-line";
-import IconTask from "~icons/ri/task-line";
-import IconMonitor from "~icons/ri/line-chart-line";
-import IconSystem from "~icons/ri/settings-3-line";
+import IconCmdb from "~icons/solar/layers-bold-duotone";
+import IconCicd from "~icons/solar/rocket-2-bold-duotone";
+import IconTicket from "~icons/solar/ticket-bold-duotone";
+import IconTask from "~icons/solar/play-circle-bold-duotone";
+import IconMonitor from "~icons/solar/pulse-2-bold-duotone";
+import IconSystem from "~icons/solar/settings-bold-duotone";
 
 export type AppModuleKey =
   | "cmdb"

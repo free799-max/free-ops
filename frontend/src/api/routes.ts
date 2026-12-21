@@ -83,6 +83,8 @@ export const getAsyncRoutes = async (): Promise<Result> => {
         meta: {
           icon: "ri:archive-line",
           title: "资产数据",
+          // 仅订阅一个分组时也保留可折叠的资产入口
+          showParent: true,
           rank: 1,
           module: "cmdb"
         },

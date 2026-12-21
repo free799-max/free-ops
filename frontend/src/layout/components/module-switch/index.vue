@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { posix } from "path-browserify";
-import { NIcon } from "naive-ui";
+import { NIconWrapper } from "naive-ui";
 import { useRoute, useRouter } from "vue-router";
 import { isUrl } from "@pureadmin/utils";
 import { computed, h, watch } from "vue";
@@ -47,6 +47,13 @@ function findFirstLeafPath(list: any[], basePath = ""): string | null {
   return null;
 }
 
+const dropdownTheme = {
+  borderRadius: "10px",
+  optionHeightMedium: "40px",
+  optionIconPrefixWidthMedium: "48px",
+  optionSuffixWidthMedium: "20px"
+};
+
 const options = computed<DropdownOption[]>(() =>
   // 只展示过滤后 wholeMenus 中仍存在可见菜单的模块（如系统管理对非管理员自动隐藏）
   appModules
@@ -54,7 +61,18 @@ const options = computed<DropdownOption[]>(() =>
     .map(m => ({
       label: m.title,
       key: m.key,
-      icon: () => h(NIcon, { color: m.color }, { default: () => h(m.icon) }),
+      icon: () =>
+        h(
+          NIconWrapper,
+          {
+            size: 28,
+            borderRadius: 8,
+            color: `${m.color}14`,
+            iconColor: m.color,
+            "aria-hidden": true
+          },
+          { default: () => h(m.icon, { width: 18, height: 18 }) }
+        ),
       props:
         m.key === moduleStore.currentModule
           ? { style: { color: m.color, fontWeight: 600 } }
@@ -92,14 +110,23 @@ watch(
   <n-dropdown
     trigger="click"
     placement="bottom-start"
+    :theme-overrides="dropdownTheme"
     :options="options"
     @select="handleSelect"
   >
-    <div class="module-trigger">
-      <n-icon :size="22" :color="currentModule.color">
-        <component :is="currentModule.icon" />
-      </n-icon>
-    </div>
+    <button
+      type="button"
+      class="module-trigger"
+      :aria-label="`切换模块，当前为 ${currentModule.title}`"
+      :style="{ color: currentModule.color }"
+    >
+      <component
+        :is="currentModule.icon"
+        width="22"
+        height="22"
+        aria-hidden="true"
+      />
+    </button>
   </n-dropdown>
 </template>
 
@@ -113,11 +140,14 @@ watch(
   margin-right: 8px;
   cursor: pointer;
   user-select: none;
+  background: transparent;
+  border: 0;
   border-radius: 8px;
   transition: background 0.15s;
 }
 
-.module-trigger:hover {
-  background: var(--primary-light);
+.module-trigger:hover,
+.module-trigger:focus-visible {
+  background: color-mix(in srgb, currentColor 10%, transparent);
 }
 </style>

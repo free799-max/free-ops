@@ -13,6 +13,62 @@ import type { MenuOption } from "naive-ui";
 
 import MenuFold from "~icons/ri/menu-fold-line";
 import MenuUnfold from "~icons/ri/menu-unfold-line";
+import GitBranch from "~icons/ri/git-branch-line";
+import Apps from "~icons/ri/apps-line";
+import Equalizer from "~icons/ri/equalizer-line";
+import Service from "~icons/ri/customer-service-2-line";
+import Dashboard from "~icons/ri/dashboard-3-line";
+import PlayCircle from "~icons/ri/play-circle-line";
+import Pulse from "~icons/ri/pulse-line";
+import Alarm from "~icons/ri/alarm-warning-line";
+import Settings from "~icons/ri/settings-3-line";
+import Key from "~icons/ri/key-2-line";
+import Sparkling from "~icons/ri/sparkling-2-line";
+import Database from "~icons/ri/database-2-line";
+import Server from "~icons/ri/server-line";
+import Briefcase from "~icons/ri/briefcase-4-line";
+import Cloud from "~icons/ri/cloud-line";
+import Building from "~icons/ri/building-2-line";
+import Stack from "~icons/ri/stack-line";
+import Refresh from "~icons/ri/refresh-line";
+import Folder from "~icons/ri/folder-3-line";
+import Box from "~icons/ri/box-3-line";
+
+const groupIconSize = 16;
+const menuLayout = {
+  iconSize: 17,
+  collapsedIconSize: 17,
+  rootIndent: 20,
+  // Naive UI 的分组子项使用一半缩进，即 12px
+  indent: 24
+};
+
+const groupIcons: Record<string, Component> = {
+  模型管理: Database,
+  资产同步: Refresh,
+  CMDB管理: Server,
+  业务: Briefcase,
+  云资源: Cloud,
+  容器平台: Box,
+  基础设施: Building,
+  中间件: Stack,
+  流水线: GitBranch,
+  应用: Apps,
+  配置: Equalizer,
+  工单服务: Service,
+  运行管理: Dashboard,
+  配置管理: Equalizer,
+  执行: PlayCircle,
+  监控: Pulse,
+  告警: Alarm,
+  系统管理: Settings,
+  凭证管理: Key,
+  "AI Agent": Sparkling
+};
+
+function groupIcon(title: string) {
+  return Object.hasOwn(groupIcons, title) ? groupIcons[title] : Folder;
+}
 
 const props = defineProps({
   /** 移动端抽屉内展示：始终展开，不显示折叠按钮 */
@@ -71,34 +127,43 @@ function buildMenuOption(item: any, basePath = ""): MenuOption {
     return {
       label: item.meta?.title,
       key: fullPath,
-      icon: renderMenuIcon(item.meta?.icon),
+      icon: renderMenuIcon(item.meta?.icon || groupIcon(item.meta?.title)),
       children: children.map((child: any) => buildMenuOption(child, fullPath))
     };
   }
 
   keyNodeMap.set(nodePath, node);
-  const icon = node.meta?.icon ?? item.meta?.icon;
+  const icon = node.meta?.icon || item.meta?.icon;
   // 资产模型菜单（meta.modelCode）按图标库的品牌色/配置色着色
   const color = node.meta?.modelCode ? modelIconColor(icon) : undefined;
   return {
     label: node.meta?.title,
     key: nodePath,
-    icon: renderMenuIcon(icon, color)
+    icon: renderMenuIcon(icon || Box, color)
   };
 }
 
 const menuOptions = computed<MenuOption[]>(() => {
   keyNodeMap.clear();
-  // 连续且 meta.menuGroup 相同的菜单项归入一个分组，分组标题以小字展示
+  // 连续且 meta.menuGroup 相同的菜单项归入一个分组
   const options: MenuOption[] = [];
   let groupLabel: string | undefined;
   let groupChildren: MenuOption[] = [];
   const flushGroup = () => {
-    if (!groupChildren.length) return;
+    if (!groupLabel || !groupChildren.length) return;
+    const label = groupLabel;
+    const Icon = groupIcon(label);
     options.push({
       type: "group",
-      label: groupLabel,
-      key: `menu-group-${groupLabel}`,
+      label: () => [
+        h(Icon, {
+          "aria-hidden": true,
+          width: groupIconSize,
+          height: groupIconSize
+        }),
+        label
+      ],
+      key: `menu-group-${label}`,
       children: groupChildren
     });
     groupChildren = [];
@@ -176,15 +241,18 @@ function handleSelect(key: string) {
   if (props.inDrawer && appStore.sidebar.opened) appStore.toggleSideBar();
 }
 
-/** naive-ui 菜单主题（与 comic-auto-ui 视觉语言一致） */
+/** 桌面侧栏与移动端抽屉共用的菜单主题 */
 const menuTheme = {
-  itemTextColor: "var(--text-secondary)",
+  fontSize: "14px",
+  itemHeight: "40px",
+  groupTextColor: "#465165",
+  itemTextColor: "#636c7c",
   itemTextColorHover: "var(--primary)",
   itemTextColorActive: "var(--primary)",
   itemTextColorActiveHover: "var(--primary)",
   itemTextColorChildActive: "var(--primary)",
   itemTextColorChildActiveHover: "var(--primary)",
-  itemIconColor: "var(--text-muted)",
+  itemIconColor: "#929bad",
   itemIconColorHover: "var(--primary)",
   itemIconColorActive: "var(--primary)",
   itemIconColorActiveHover: "var(--primary)",
@@ -246,10 +314,9 @@ const title = computed(
       <n-scrollbar class="menu-scrollbar">
         <n-menu
           v-model:expanded-keys="expandedKeys"
+          v-bind="menuLayout"
           :collapsed="collapsed"
           :collapsed-width="64"
-          :collapsed-icon-size="18"
-          :indent="20"
           accordion
           :options="menuOptions"
           :value="activeKey"
@@ -300,7 +367,7 @@ const title = computed(
 
     <n-menu
       v-model:expanded-keys="expandedKeys"
-      :indent="20"
+      v-bind="menuLayout"
       accordion
       :options="menuOptions"
       :value="activeKey"
@@ -342,6 +409,28 @@ const title = computed(
 .drawer-sider {
   height: 100%;
   background: var(--bg-page);
+}
+
+:deep(.n-menu .n-menu-item-group .n-menu-item-group-title) {
+  gap: 7px;
+  height: 32px;
+  margin: 13px 0 4px;
+  font-size: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+:deep(.n-menu .n-menu-item) {
+  margin-top: 3px;
+}
+
+:deep(.n-menu .n-menu-item-content::before) {
+  right: 10px;
+  left: 10px;
+}
+
+.sider-inner :deep(.n-menu--collapsed .n-menu-item-group-title) {
+  display: none;
 }
 
 .logo-wrap {
