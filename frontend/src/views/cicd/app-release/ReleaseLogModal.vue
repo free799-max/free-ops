@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, ref, watch, computed } from "vue";
-import { NButton, NIcon, NSpin, NSwitch, NTag } from "naive-ui";
+import { NAlert, NButton, NIcon, NSpin, NSwitch, NTag } from "naive-ui";
 import { message } from "@/utils/message";
 import {
   getReleaseRecordLog,
@@ -36,6 +36,7 @@ const RECORD_STATUS_MAP: Record<
 const TERMINAL_STATUS: ReleaseRecordStatus[] = ["success", "failed", "unknown"];
 
 const text = ref("");
+const warning = ref("");
 /** 下次拉取的起始偏移（服务端 size 回传） */
 const offset = ref(0);
 const status = ref<ReleaseRecordStatus>("pending");
@@ -61,6 +62,7 @@ async function pull() {
     const r = await getReleaseRecordLog(props.record.id, offset.value);
     const data = r.data;
     if (!data) return;
+    warning.value = data.warning || "";
     if (data.text) {
       text.value += data.text;
       if (follow.value) {
@@ -107,6 +109,7 @@ watch(
   v => {
     if (v) {
       text.value = "";
+      warning.value = "";
       offset.value = 0;
       notifiedFinished = false;
       status.value = props.record?.status || "pending";
@@ -170,6 +173,7 @@ watch(
         </n-button>
       </div>
     </template>
+    <n-alert v-if="warning" type="warning">{{ warning }}</n-alert>
     <n-spin :show="!text && status === 'pending'">
       <div ref="logContent" class="log-viewer">
         <LogView

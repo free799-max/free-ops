@@ -50,8 +50,38 @@ const DEFAULT_VARIABLES = JSON.stringify(
   2
 );
 
-const VARIABLE_HELP =
-  "可用占位符：{{region_code}} 构建区域编码（来自所属 Cloud 的构建区域）、{{runtime_code}} 构建环境编码（各语言构建版本标识，同时作 Pod 模板名）、{{region_name}} 构建区域名称、{{image}} 构建镜像、{{version}} 版本、{{category}} 类型、{{cache_host_path}}/{{cache_mount_path}} 缓存目录（构建环境中配置，留空则该卷自动丢弃）；以及「高级配置 → 模板变量」里自定义的 key。Jenkins 标签允许字母数字、中横线、下划线和点，不允许空格";
+const VARIABLE_GROUPS = [
+  {
+    title: "构建信息",
+    items: [
+      {
+        variables: ["{{region_code}}"],
+        description: "构建区域编码，来自所属 Cloud 的构建区域"
+      },
+      {
+        variables: ["{{runtime_code}}"],
+        description: "构建环境编码，标识语言及构建版本，同时作为 Pod 模板名"
+      },
+      {
+        variables: ["{{region_name}}"],
+        description: "构建区域名称"
+      },
+      { variables: ["{{image}}"], description: "构建镜像" },
+      { variables: ["{{version}}"], description: "构建版本" },
+      { variables: ["{{category}}"], description: "构建类型" }
+    ]
+  },
+  {
+    title: "缓存目录",
+    items: [
+      {
+        variables: ["{{cache_host_path}}", "{{cache_mount_path}}"],
+        description:
+          "构建环境中配置的宿主机缓存目录与容器挂载目录；留空时该卷自动丢弃"
+      }
+    ]
+  }
+];
 
 /** 工作空间目录占位符（模板里直接写字面 {{ }} 会被 Vue 误判为插值） */
 const WS_PLACEHOLDER = "{{workspace_host_path}}";
@@ -89,6 +119,7 @@ const dialog = ref(false);
 const editing = ref<JenkinsPodTemplate | null>(null);
 const saving = ref(false);
 const showAdvanced = ref(false);
+const variableHelpExpanded = ref<string[]>([]);
 const formRef = ref<FormInst | null>(null);
 const form = ref<PodTemplateForm>(blankForm());
 
@@ -168,6 +199,7 @@ function openCreate() {
   editing.value = null;
   form.value = blankForm();
   showAdvanced.value = false;
+  variableHelpExpanded.value = [];
   dialog.value = true;
 }
 
@@ -208,6 +240,7 @@ function openEdit(row: JenkinsPodTemplate) {
     description: row.description
   };
   showAdvanced.value = false;
+  variableHelpExpanded.value = [];
   dialog.value = true;
 }
 
@@ -372,8 +405,11 @@ onMounted(load);
 <template>
   <div class="section">
     <div class="section-header">
-      <span class="section-count">共 {{ rows.length }} 个 Pod 模板</span>
-      <n-button size="tiny" type="primary" secondary @click="openCreate">
+      <div class="section-heading">
+        <span class="section-title">Pod 模板</span>
+        <span class="section-count">{{ rows.length }}</span>
+      </div>
+      <n-button size="small" type="primary" secondary @click="openCreate">
         <template #icon>
           <IconifyIconOnline icon="ri:add-line" />
         </template>
@@ -432,6 +468,63 @@ onMounted(load);
         label-placement="left"
         label-width="100px"
       >
+        <n-collapse
+          v-model:expanded-names="variableHelpExpanded"
+          arrow-placement="right"
+          class="variable-help"
+        >
+          <n-collapse-item name="help">
+            <template #header>
+              <span class="variable-help-header">
+                <IconifyIconOnline
+                  icon="ri:file-list-3-line"
+                  class="variable-help-icon"
+                />
+                参数说明
+                <span class="variable-help-summary">占位符与填写规则</span>
+              </span>
+            </template>
+            <div class="variable-help-content">
+              <div
+                v-for="group in VARIABLE_GROUPS"
+                :key="group.title"
+                class="variable-help-group"
+              >
+                <div class="variable-help-group-title">{{ group.title }}</div>
+                <div class="variable-help-list">
+                  <div
+                    v-for="item in group.items"
+                    :key="item.variables.join('-')"
+                    class="variable-help-row"
+                  >
+                    <div class="variable-help-names">
+                      <code v-for="variable in item.variables" :key="variable">
+                        {{ variable }}
+                      </code>
+                    </div>
+                    <span class="variable-help-description">
+                      {{ item.description }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div class="variable-help-notes">
+                <div class="variable-help-note">
+                  <span class="variable-help-note-title">自定义变量</span>
+                  <p>
+                    可在「高级配置 → 模板变量」中定义 JSON
+                    key，并在表单中使用同名占位符。
+                  </p>
+                </div>
+                <div class="variable-help-note">
+                  <span class="variable-help-note-title">Jenkins 标签</span>
+                  <p>允许字母、数字、中横线、下划线和点，不允许空格。</p>
+                </div>
+              </div>
+            </div>
+          </n-collapse-item>
+        </n-collapse>
+
         <div class="cfg-group">
           <div class="group-title">
             <IconifyIconOnline icon="ri:information-line" class="group-icon" />
@@ -754,8 +847,6 @@ onMounted(load);
             placeholder="选填"
           />
         </n-form-item>
-
-        <p class="var-help">{{ VARIABLE_HELP }}</p>
       </n-form>
       <template #footer>
         <div class="dialog-footer">
@@ -800,34 +891,77 @@ onMounted(load);
 </template>
 
 <style scoped>
+.section {
+  overflow: hidden;
+  background: var(--bg-card, #fff);
+  border: 1px solid var(--border-color, #e5e7eb);
+  border-radius: 8px;
+}
+
 .section-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 8px;
+  min-height: 44px;
+  padding: 8px 12px;
+  background: var(--bg-page, #f5f6fa);
+  border-bottom: 1px solid var(--border-color, #e5e7eb);
+}
+
+.section-header :deep(.n-button) {
+  font-size: 12px;
+}
+
+.section-heading {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .section-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
   font-size: 12px;
-  color: var(--text-muted);
-}
-
-.rows {
-  border-top: 1px solid var(--border-color, #e5e7eb);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--primary);
+  background: var(--primary-light);
+  border-radius: 10px;
 }
 
 .row {
   display: flex;
   gap: 12px;
   align-items: center;
-  padding: 10px 4px;
+  min-height: 56px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--border-color, #e5e7eb);
+  transition: background 0.15s;
+}
+
+.row:last-child {
+  border-bottom: none;
+}
+
+.row:hover {
+  background: var(--bg-page, #f5f6fa);
 }
 
 .row-main {
   display: flex;
   flex: 1;
   flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
 
@@ -849,6 +983,7 @@ onMounted(load);
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: 12px;
+  line-height: 18px;
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -861,7 +996,7 @@ onMounted(load);
 }
 
 .empty {
-  padding: 24px 0;
+  padding: 32px 16px;
   font-size: 12px;
   color: var(--text-muted);
   text-align: center;
@@ -974,11 +1109,138 @@ onMounted(load);
   line-height: 1.6;
 }
 
-.var-help {
-  margin: 4px 0 0;
+.variable-help {
+  margin-bottom: 12px;
+  overflow: hidden;
+  background: var(--bg-page, #f5f6fa);
+  border: 1px solid var(--border-color, #e5e7eb);
+  border-radius: 6px;
+}
+
+.variable-help :deep(.n-collapse-item__header) {
+  min-height: 44px;
+  padding: 0 12px;
+}
+
+.variable-help :deep(.n-collapse-item__header-main) {
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+  min-height: 44px;
+}
+
+.variable-help :deep(.n-collapse-item__content-inner) {
+  padding: 0 12px 12px;
+}
+
+.variable-help-header {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  height: 24px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.variable-help-icon {
+  display: inline-flex;
+  align-items: center;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--primary);
+}
+
+.variable-help-summary {
+  margin-left: 4px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.variable-help-content {
   font-size: 12px;
   line-height: 1.6;
-  color: var(--text-muted);
+  color: var(--text-secondary);
+}
+
+.variable-help-group + .variable-help-group {
+  margin-top: 12px;
+}
+
+.variable-help-group-title {
+  margin-bottom: 4px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.variable-help-list {
+  overflow: hidden;
+  background: var(--bg-card, #fff);
+  border: 1px solid var(--border-color, #e5e7eb);
+  border-radius: 4px;
+}
+
+.variable-help-row {
+  display: grid;
+  grid-template-columns: minmax(220px, 0.9fr) minmax(0, 1.1fr);
+  gap: 16px;
+  align-items: start;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-color, #e5e7eb);
+}
+
+.variable-help-row:last-child {
+  border-bottom: none;
+}
+
+.variable-help-names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.variable-help-names code {
+  padding: 1px 4px;
+  font-family: "JetBrains Mono", Consolas, Menlo, monospace;
+  font-size: 11px;
+  color: var(--primary);
+  overflow-wrap: anywhere;
+  background: var(--primary-light);
+  border-radius: 3px;
+}
+
+.variable-help-description {
+  min-width: 0;
+}
+
+.variable-help-notes {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  padding-top: 12px;
+}
+
+.variable-help-note p {
+  margin: 2px 0 0;
+}
+
+.variable-help-note-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+@media (max-width: 640px) {
+  .variable-help-row,
+  .variable-help-notes {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+
+  .variable-help-summary {
+    display: none;
+  }
 }
 
 .result-rows {

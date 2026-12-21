@@ -222,7 +222,7 @@ async function save() {
 }
 
 .config-collapse {
-  margin-top: 16px;
+  margin-top: 20px;
   border-top: 1px solid var(--border-color, #e5e7eb);
 }
 
@@ -233,6 +233,6 @@ async function save() {
 }
 
 .config-collapse :deep(.n-collapse-item__content-inner) {
-  padding-top: 4px;
+  padding: 8px 0 16px;
 }
 </style>

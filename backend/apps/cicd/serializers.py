@@ -924,6 +924,7 @@ class ReleaseRecordSerializer(serializers.ModelSerializer):
             "action", "action_label",
             "tag_branch", "deploy_hosts", "status", "status_label",
             "jenkins_queue_url", "jenkins_build_url", "jenkins_build_number",
+            "log_complete",
             "params", "message", "triggered_by", "triggered_by_name",
             "triggered_at", "finished_at", "duration",
         ]

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import yaml
+from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 from rest_framework.test import APITestCase
 
@@ -1625,6 +1626,125 @@ class ReleaseRecordLogTests(APITestCase):
         self.assertEqual(record.status, "success")
         self.assertIsNotNone(record.finished_at)
 
+    @mock.patch("apps.cicd.jenkins.JenkinsClient")
+    def test_worker_archives_unopened_build_then_reads_offline(self, jenkins):
+        record = self.make_record(
+            status="pending", jenkins_queue_url="http://jenkins.local/queue/item/1/")
+        client = jenkins.return_value
+        url = "http://jenkins.local/job/a/3/"
+        client.get_queue_item.return_value = {"cancelled": False, "build_url": url}
+        client.get_build_status.side_effect = [
+            {"number": 3, "building": True, "result": None},
+            {"number": 3, "building": False, "result": "SUCCESS"},
+        ]
+        client.get_build_log.side_effect = [
+            {"text": "开始 token=abc\n", "size": 42, "more": True},
+            {"text": "完成\n", "size": 63, "more": False},
+        ]
+        call_command("release_log_worker", once=True)
+        call_command("release_log_worker", once=True)
+        self.assertEqual(client.get_build_log.call_args_list,
+                         [mock.call(url, 0), mock.call(url, 42)])
+        record.refresh_from_db()
+        self.assertTrue(record.log_complete)
+        self.pipeline.jenkins_instance = None
+        self.pipeline.save()
+        jenkins.reset_mock()
+        call_command("release_log_worker", once=True)
+        endpoint = f"/api/cicd/release-records/{record.id}/log/"
+        full = self.client.get(endpoint).data["data"]
+        self.assertEqual(full["text"], "开始 token=******\n完成\n")
+        self.assertEqual(full["status"], "success")
+        self.assertFalse(full["more"])
+        self.assertEqual(full["size"], 63)
+        self.assertEqual(self.client.get(endpoint, {"start": 42}).data["data"]["text"],
+                         "完成\n")
+        self.assertEqual(self.client.get(endpoint, {"start": 63}).data["data"]["text"], "")
+        jenkins.assert_not_called()
+
+    @mock.patch("apps.cicd.jenkins.JenkinsClient")
+    def test_backfill_keeps_original_result_and_waits_for_log_tail(self, jenkins):
+        record = self.make_record(status="failed", message="手动取消",
+                                  jenkins_build_url="http://jenkins.local/job/a/2/")
+        client = jenkins.return_value
+        client.get_build_status.return_value = {
+            "number": 2, "building": False, "result": "ABORTED",
+            "deploy_id": str(record.pk)}
+        client.get_build_log.side_effect = [
+            {"text": "first", "size": 5, "more": True},
+            {"text": "last", "size": 9, "more": False},
+        ]
+        call_command("release_log_worker", once=True)
+        record.refresh_from_db()
+        self.assertFalse(record.log_complete)
+        call_command("release_log_worker", once=True)
+        record.refresh_from_db()
+        self.assertTrue(record.log_complete)
+        self.assertEqual(record.message, "手动取消")
+        self.assertEqual(record.status, "failed")
+        data = self.client.get(f"/api/cicd/release-records/{record.pk}/log/").data["data"]
+        self.assertEqual(data["text"], "firstlast")
+
+    @mock.patch("apps.cicd.jenkins.JenkinsClient")
+    def test_reused_build_url_does_not_archive_someone_elses_log(self, jenkins):
+        record = self.make_record(status="success",
+                                  jenkins_build_url="http://jenkins.local/job/a/2/")
+        client = jenkins.return_value
+        client.get_build_status.return_value = {
+            "number": 2, "building": False, "result": "FAILURE",
+            "deploy_id": str(record.pk + 1)}
+        response = self.client.get(f"/api/cicd/release-records/{record.pk}/log/")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("暂无归档日志", response.data["message"])
+        client.get_build_log.assert_not_called()
+        record.refresh_from_db()
+        self.assertEqual(record.status, "success")
+        self.assertFalse(record.log_complete)
+
+    @mock.patch("apps.cicd.jenkins.JenkinsClient")
+    def test_concurrent_sync_and_deleted_build_keep_one_partial_copy(self, jenkins):
+        from .release_logs import sync_record
+
+        record = self.make_record(status="running",
+                                  jenkins_build_url="http://jenkins.local/job/a/2/")
+        stale = ReleaseRecord.objects.get(pk=record.pk)
+        client = jenkins.return_value
+        client.get_build_status.return_value = {
+            "number": 2, "building": True, "result": None}
+        client.get_build_log.return_value = {"text": "abc", "size": 3, "more": True}
+        sync_record(record)
+        sync_record(stale)
+        self.assertEqual(record.log_chunks.count(), 1)
+        client.get_build_status.side_effect = JenkinsError("Jenkins 返回 HTTP 404")
+        data = self.client.get(f"/api/cicd/release-records/{record.pk}/log/").data["data"]
+        self.assertEqual(data["text"], "abc")
+        self.assertTrue(data["warning"])
+        self.assertFalse(data["more"])
+        self.assertEqual(data["status"], "unknown")
+
+    @mock.patch("apps.cicd.jenkins.JenkinsClient")
+    def test_failed_log_fetch_preserves_result_and_retries(self, jenkins):
+        record = self.make_record(status="running",
+                                  jenkins_build_url="http://jenkins.local/job/a/2/")
+        client = jenkins.return_value
+        client.get_build_status.return_value = {
+            "number": 2, "building": False, "result": "FAILURE"}
+        client.get_build_log.side_effect = [
+            JenkinsError("timeout"), {"text": "error", "size": 5, "more": False}]
+        call_command("release_log_worker", once=True, stderr=mock.Mock())
+        record.refresh_from_db()
+        self.assertEqual(record.status, "failed")
+        self.assertIsNotNone(record.log_retry_at)
+        self.assertFalse(record.log_complete)
+        call_command("release_log_worker", once=True)
+        self.assertEqual(client.get_build_log.call_count, 1)
+        # 用户主动查看允许提前重试。
+        response = self.client.get(f"/api/cicd/release-records/{record.pk}/log/")
+        self.assertEqual(response.data["data"]["text"], "error")
+        record.refresh_from_db()
+        self.assertTrue(record.log_complete)
+        self.assertIsNone(record.log_retry_at)
+
     def test_log_while_queued(self):
         record = self.make_record(
             status="pending",
@@ -2244,12 +2364,17 @@ class ReleaseRecordListSyncTests(APITestCase):
             client.get_build_status.return_value = {
                 "building": False, "result": "FAILURE", "number": 3,
                 "duration": 1000, "timestamp": 1}
+            client.get_build_log.return_value = {
+                "text": "error", "size": 5, "more": False}
             resp = self.list_records()
         self.assertEqual(resp.status_code, 200, resp.data)
         self.assertEqual(resp.data["data"]["list"][0]["status"], "failed")
         record.refresh_from_db()
         self.assertEqual(record.status, "failed")
         self.assertIsNotNone(record.finished_at)
+        self.assertTrue(record.log_complete)
+        self.assertEqual(record.log_chunks.get().text, "error")
+        self.assertNotIn("log_chunks", resp.data["data"]["list"][0])
 
     def test_list_skips_terminal_records(self):
         """终态记录不再回查 Jenkins。"""

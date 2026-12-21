@@ -925,13 +925,15 @@ function actionButtonType(action: ReleaseRecordAction) {
   return "default";
 }
 
-/** 排队/执行中才可取消；有队列或构建地址才可查看日志 */
+/** 排队/执行中才可取消 */
 function canCancel(rec: ReleaseRecord) {
   return rec.status === "pending" || rec.status === "running";
 }
 
 function canViewLog(rec: ReleaseRecord) {
-  return Boolean(rec.jenkins_build_url || rec.jenkins_queue_url);
+  return Boolean(
+    rec.log_complete || rec.jenkins_build_url || rec.jenkins_queue_url
+  );
 }
 
 const nDialog = useDialog();
@@ -1414,7 +1416,9 @@ onMounted(() => {
             :loading="actionSaving"
             @click="confirmAction"
           >
-            确认{{ actionType === "release" ? "" : ACTION_MAP[actionType].label }}
+            确认{{
+              actionType === "release" ? "" : ACTION_MAP[actionType].label
+            }}
           </n-button>
         </div>
       </template>
@@ -1794,7 +1798,7 @@ onMounted(() => {
                             </template>
                           </n-button>
                         </template>
-                        查看日志
+                        {{ rec.log_complete ? "查看已归档日志" : "查看日志" }}
                       </n-tooltip>
                       <n-tooltip v-if="canCancel(rec)" trigger="hover">
                         <template #trigger>

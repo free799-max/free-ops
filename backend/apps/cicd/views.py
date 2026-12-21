@@ -14,7 +14,7 @@ from rest_framework.response import Response
 
 from config.pagination import StandardPagination
 
-from . import provision_history
+from . import provision_history, release_logs
 from .permissions import IsAdminOrProjectMember
 from .models import (
     AppConfig,
@@ -1258,38 +1258,17 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
         return [IsAdminUser()]
 
     def list(self, request, *args, **kwargs):
-        from django.utils import timezone
-
-        from .jenkins import JenkinsClient, JenkinsError
+        from .jenkins import JenkinsError
 
         queryset = self.filter_queryset(self.get_queryset())
         page = self.paginate_queryset(queryset)
         records = page if page is not None else queryset
         for record in records:
-            if record.status not in ("pending", "running"):
-                continue
-            if not record.jenkins_queue_url and not record.jenkins_build_url:
-                continue
-            plan = record.plan
-            pipeline = plan.pipeline if plan.pipeline_id else plan.app.pipeline
-            instance = pipeline.jenkins_instance if pipeline else None
-            if instance is None:
-                continue
-            client = JenkinsClient(instance)
-            try:
-                if record.jenkins_build_url:
-                    self._refresh_build(record, client)
-                else:
-                    self._refresh_queue(record, client)
-            except JenkinsError as e:
-                if "HTTP 404" not in str(e):
+            if record.status in release_logs.ACTIVE:
+                try:
+                    release_logs.sync_record(record, collect=False)
+                except JenkinsError:
                     continue
-                record.status = "unknown"
-                record.message = f"Jenkins 记录不存在：{e}"
-            record.finished_at = record.finished_at or (
-                timezone.now() if record.status in self.TERMINAL_STATUS
-                else None)
-            record.save()
 
         serializer = self.get_serializer(records, many=True)
         if page is not None:
@@ -1366,46 +1345,20 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=True, methods=["get"])
     def log(self, request, pk=None):
-        """拉取 Jenkins 构建控制台日志（增量轮询）。
-
-        查询参数 start 为日志偏移（响应的 size 字段回传）；排队中尚无
-        构建地址时先推进队列状态。返回 {text, size, more, status}，
-        拉取日志的同时回查构建状态，前端凭 status/more 停止轮询。
-        """
-        from django.utils import timezone
-
-        from .jenkins import JenkinsClient, JenkinsError
+        """从数据库增量读取发布日志，未归档完成时同步 Jenkins。"""
+        from .jenkins import JenkinsError
 
         record = self.get_object()
-        plan = record.plan
-        pipeline = plan.pipeline if plan.pipeline_id else plan.app.pipeline
-        instance = pipeline.jenkins_instance if pipeline else None
-        if instance is None:
-            return fail("发布计划未关联 Jenkins 接入平台，无法拉取日志")
-        if not record.jenkins_queue_url and not record.jenkins_build_url:
-            return fail("该记录缺少 Jenkins 队列/构建地址，无法拉取日志")
-        client = JenkinsClient(instance)
         try:
-            if not record.jenkins_build_url:
-                self._refresh_queue(record, client)
-                record.save()
-            if not record.jenkins_build_url:
-                if record.status in self.TERMINAL_STATUS:
-                    provision_history.save_build_progress(record, 0, {})
-                return ok({"text": "", "size": 0, "more": True,
-                           "status": record.status})
             start = int(request.query_params.get("start") or 0)
-            data = client.get_build_log(record.jenkins_build_url, start)
-            self._refresh_build(record, client)
-        except JenkinsError as e:
-            return fail(f"查询 Jenkins 失败：{e}")
-        record.finished_at = record.finished_at or (
-            timezone.now() if record.status in self.TERMINAL_STATUS
-            else None)
-        record.save()
-        data["status"] = record.status
-        provision_history.save_build_progress(record, start, data)
-        return ok(data)
+        except ValueError:
+            return fail("start 应为非负整数")
+        if start < 0:
+            return fail("start 应为非负整数")
+        try:
+            return ok(release_logs.read_log(record, start))
+        except JenkinsError as exc:
+            return fail(str(exc))
 
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
@@ -1435,68 +1388,18 @@ class ReleaseRecordViewSet(viewsets.ReadOnlyModelViewSet):
         record.status = "failed"
         record.message = f"已由 {request.user.username} 手动取消"
         record.finished_at = timezone.now()
-        record.save()
+        record.save(update_fields=["status", "message", "finished_at"])
         provision_history.save_build_progress(record, 0, {})
         return ok(self.get_serializer(record).data)
 
     @action(detail=True, methods=["post"])
     def refresh(self, request, pk=None):
         """回查 Jenkins 状态：排队阶段查队列项，有构建地址后查构建状态。"""
-        from django.utils import timezone
-
-        from .jenkins import JenkinsClient, JenkinsError
+        from .jenkins import JenkinsError
 
         record = self.get_object()
-        plan = record.plan
-        pipeline = plan.pipeline if plan.pipeline_id else plan.app.pipeline
-        instance = pipeline.jenkins_instance if pipeline else None
-        if instance is None:
-            return fail("发布计划未关联 Jenkins 接入平台，无法刷新状态")
-        if not record.jenkins_queue_url and not record.jenkins_build_url:
-            return fail("该记录缺少 Jenkins 队列/构建地址，无法刷新")
-        client = JenkinsClient(instance)
         try:
-            if record.jenkins_build_url:
-                self._refresh_build(record, client)
-            else:
-                self._refresh_queue(record, client)
-        except JenkinsError as e:
-            return fail(f"查询 Jenkins 失败：{e}")
-        record.finished_at = record.finished_at or (
-            timezone.now() if record.status in self.TERMINAL_STATUS
-            else None)
-        record.save()
+            release_logs.sync_record(record, collect=False)
+        except JenkinsError as exc:
+            return fail(f"查询 Jenkins 失败：{exc}")
         return ok(self.get_serializer(record).data)
-
-    @staticmethod
-    def _refresh_queue(record, client):
-        """queue 阶段：取到 executable 则进入执行中，取消则失败。"""
-        item = client.get_queue_item(record.jenkins_queue_url)
-        if item["cancelled"]:
-            record.status = "failed"
-            record.message = "构建已在 Jenkins 队列中取消"
-        elif item["build_url"]:
-            record.jenkins_build_url = item["build_url"]
-            record.status = "running"
-            match = re.search(r"/(\d+)/?$", item["build_url"])
-            if match:
-                record.jenkins_build_number = int(match.group(1))
-
-    @staticmethod
-    def _refresh_build(record, client):
-        """build 阶段：building→执行中，SUCCESS→成功，FAILURE/ABORTED→失败。"""
-        st = client.get_build_status(record.jenkins_build_url)
-        if st["number"]:
-            record.jenkins_build_number = st["number"]
-        if st["building"]:
-            record.status = "running"
-        elif st["result"] == "SUCCESS":
-            record.status = "success"
-        elif st["result"] in ("FAILURE", "ABORTED"):
-            record.status = "failed"
-            record.message = f"Jenkins 构建结果: {st['result']}"
-        else:
-            record.status = "unknown"
-            record.message = f"Jenkins 构建结果: {st['result'] or '无'}"
-
-    TERMINAL_STATUS = ("success", "failed", "unknown")

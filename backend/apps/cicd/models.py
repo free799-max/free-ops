@@ -959,6 +959,9 @@ class ReleaseRecord(models.Model):
                                          blank=True, default="")
     jenkins_build_number = models.PositiveIntegerField(
         "Jenkins 构建号", null=True, blank=True)
+    log_offset = models.PositiveBigIntegerField("Jenkins 日志偏移", default=0)
+    log_complete = models.BooleanField("日志已归档", default=False)
+    log_retry_at = models.DateTimeField("日志重试时间", null=True, blank=True)
     params = models.JSONField("触发参数快照", default=dict,
                               help_text="实际传给 Jenkins 的参数 {NAME: value}")
     message = models.TextField("信息", blank=True, default="")
@@ -975,6 +978,21 @@ class ReleaseRecord(models.Model):
 
     def __str__(self):
         return f"{self.plan.name} #{self.jenkins_build_number or '-'}"
+
+
+class ReleaseLogChunk(models.Model):
+    """按 Jenkins 返回的游标追加，避免每次轮询重写整份日志。"""
+
+    record = models.ForeignKey(ReleaseRecord, on_delete=models.CASCADE,
+                               related_name="log_chunks")
+    end = models.PositiveBigIntegerField("结束偏移")
+    text = models.TextField("日志正文", blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["record", "end"],
+                                    name="cicd_release_log_end"),
+        ]
 
 
 class ProvisionRecord(models.Model):

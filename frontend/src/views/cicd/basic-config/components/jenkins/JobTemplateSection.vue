@@ -251,8 +251,11 @@ onMounted(load);
 <template>
   <div class="section">
     <div class="section-header">
-      <span class="section-count">共 {{ rows.length }} 个模板</span>
-      <n-button size="tiny" type="primary" secondary @click="openCreate">
+      <div class="section-heading">
+        <span class="section-title">模板列表</span>
+        <span class="section-count">{{ rows.length }}</span>
+      </div>
+      <n-button size="small" type="primary" secondary @click="openCreate">
         <template #icon>
           <IconifyIconOnline icon="ri:add-line" />
         </template>
@@ -291,7 +294,9 @@ onMounted(load);
       v-model:show="dialog"
       preset="card"
       class="job-template-dialog"
-      :title="editing ? '编辑 Job 模板' : copying ? '复制 Job 模板' : '添加 Job 模板'"
+      :title="
+        editing ? '编辑 Job 模板' : copying ? '复制 Job 模板' : '添加 Job 模板'
+      "
       style="width: 720px"
     >
       <n-form
@@ -330,11 +335,7 @@ onMounted(load);
           <span />
         </div>
         <div v-for="(v, i) in form.variables" :key="i" class="var-row">
-          <n-input
-            v-model:value="v.name"
-            size="small"
-            placeholder="git_url"
-          />
+          <n-input v-model:value="v.name" size="small" placeholder="git_url" />
           <n-input
             v-model:value="v.label"
             size="small"
@@ -448,34 +449,77 @@ onMounted(load);
 </template>
 
 <style scoped>
+.section {
+  overflow: hidden;
+  background: var(--bg-card, #fff);
+  border: 1px solid var(--border-color, #e5e7eb);
+  border-radius: 8px;
+}
+
 .section-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 8px;
+  min-height: 44px;
+  padding: 8px 12px;
+  background: var(--bg-page, #f5f6fa);
+  border-bottom: 1px solid var(--border-color, #e5e7eb);
+}
+
+.section-header :deep(.n-button) {
+  font-size: 12px;
+}
+
+.section-heading {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .section-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
   font-size: 12px;
-  color: var(--text-muted);
-}
-
-.rows {
-  border-top: 1px solid var(--border-color, #e5e7eb);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--primary);
+  background: var(--primary-light);
+  border-radius: 10px;
 }
 
 .row {
   display: flex;
   gap: 12px;
   align-items: center;
-  padding: 10px 4px;
+  min-height: 56px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--border-color, #e5e7eb);
+  transition: background 0.15s;
+}
+
+.row:last-child {
+  border-bottom: none;
+}
+
+.row:hover {
+  background: var(--bg-page, #f5f6fa);
 }
 
 .row-main {
   display: flex;
   flex: 1;
   flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
 
@@ -497,6 +541,7 @@ onMounted(load);
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: 12px;
+  line-height: 18px;
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -509,7 +554,7 @@ onMounted(load);
 }
 
 .empty {
-  padding: 24px 0;
+  padding: 32px 16px;
   font-size: 12px;
   color: var(--text-muted);
   text-align: center;
@@ -556,8 +601,8 @@ onMounted(load);
 }
 
 .vars-empty {
-  margin-top: 8px;
   padding: 12px 0;
+  margin-top: 8px;
   font-size: 12px;
   color: var(--text-muted);
   text-align: center;

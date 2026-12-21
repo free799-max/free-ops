@@ -87,12 +87,16 @@ def save_build_progress(build, start, data):
         build=build, status="building").first()
     if not entry:
         return
-    if start == entry.build_offset and data.get("text"):
+    if start == entry.build_offset and data.get("size", start) > start:
         text = entry.build_log + clean(data["text"])
         if len(text) > BUILD_LOG_LIMIT:
             text = "[INFO] 较早的构建日志已截断\n" + text[-BUILD_LOG_LIMIT:]
         entry.build_log = text
         entry.build_offset = data["size"]
+    if data.get("more"):
+        # Jenkins 可能先返回构建终态，再输出最后一段日志。
+        entry.save(update_fields=["build_log", "build_offset"])
+        return
     if build.status == "success":
         entry.status = "built"
         entry.message = "构建成功，尚未执行服务初始化"

@@ -1444,6 +1444,8 @@ export interface ReleaseRecord {
   jenkins_queue_url: string | null;
   jenkins_build_url: string | null;
   jenkins_build_number: number | null;
+  /** 控制台日志已完整存入数据库 */
+  log_complete: boolean;
   /** 实际传给 Jenkins 的参数快照 */
   params: Record<string, any>;
   message: string;
@@ -1550,7 +1552,7 @@ export const refreshReleaseRecord = (id: number) =>
 export const cancelReleaseRecord = (id: number) =>
   http.post<R<ReleaseRecord>, any>(`${base}/release-records/${id}/cancel/`);
 
-/** 发布记录日志：增量拉取结果（Jenkins progressiveText） */
+/** 发布记录日志，归档完成后直接从数据库读取 */
 export interface ReleaseRecordLog {
   /** 本次新增的日志文本 */
   text: string;
@@ -1560,11 +1562,12 @@ export interface ReleaseRecordLog {
   more: boolean;
   /** 回查后的记录状态 */
   status: ReleaseRecordStatus;
+  /** 仅能读取部分归档时的提示 */
+  warning?: string;
 }
 
 /**
- * 增量拉取发布记录的 Jenkins 控制台日志；start 传上次响应的 size，
- * 拉取的同时后端回查构建状态并随响应返回 status
+ * 增量拉取发布日志，start 传上次响应的 size。
  */
 export const getReleaseRecordLog = (id: number, start = 0) =>
   http.get<R<ReleaseRecordLog>, any>(`${base}/release-records/${id}/log/`, {

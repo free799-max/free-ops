@@ -731,17 +731,32 @@ class JenkinsClient:
             raise JenkinsError("触发构建失败：Jenkins 未返回队列地址")
         return queue_url
 
+    def _get_build_json(self, url):
+        try:
+            data = self._get_url(f"{url.rstrip('/')}/api/json").json()
+        except ValueError as exc:
+            raise JenkinsError("Jenkins 未返回有效的构建信息") from exc
+        if not isinstance(data, dict):
+            raise JenkinsError("Jenkins 未返回有效的构建信息")
+        return data
+
     def get_queue_item(self, queue_url) -> dict:
         """查询队列项状态：返回 {"cancelled": bool, "build_url": str|None}。"""
-        data = self._get_url(f"{queue_url.rstrip('/')}/api/json").json()
+        data = self._get_build_json(queue_url)
         executable = data.get("executable") or {}
         return {"cancelled": bool(data.get("cancelled")),
                 "build_url": executable.get("url")}
 
     def get_build_status(self, build_url) -> dict:
-        """查询构建状态：返回 {building, result, number, duration, timestamp}。"""
-        data = self._get_url(f"{build_url.rstrip('/')}/api/json").json()
+        """同时读取触发参数 DEPLOY_ID，防止重建 Job 后构建号复用。"""
+        data = self._get_build_json(build_url)
+        deploy_id = next((
+            param.get("value") for action in data.get("actions") or []
+            for param in (action or {}).get("parameters") or []
+            if param.get("name") == "DEPLOY_ID"
+        ), None)
         return {
+            "deploy_id": deploy_id,
             "building": bool(data.get("building")),
             "result": data.get("result"),
             "number": data.get("number"),
@@ -760,9 +775,15 @@ class JenkinsClient:
             f"{build_url.rstrip('/')}/logText/progressiveText"
             f"?start={int(start)}")
         r.encoding = "utf-8"
+        try:
+            size = int(r.headers["X-Text-Size"])
+        except (KeyError, ValueError) as exc:
+            raise JenkinsError("Jenkins 未返回有效的日志偏移") from exc
+        if size < start:
+            raise JenkinsError("Jenkins 日志偏移已回退")
         return {
             "text": r.text,
-            "size": int(r.headers.get("X-Text-Size", start)),
+            "size": size,
             "more": r.headers.get("X-More-Data", "").lower() == "true",
         }
 
