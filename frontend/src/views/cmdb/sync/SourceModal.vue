@@ -5,6 +5,7 @@ import Lock from "~icons/ri/lock-line";
 import { syncApi, type Catalog, type Source } from "@/api/cmdbSync";
 import { message } from "@/utils/message";
 import SecretEditorModal from "@/views/secret/components/SecretEditorModal.vue";
+import SyncSettings from "./SyncSettings.vue";
 import RegionPicker from "./RegionPicker.vue";
 import { categoryOf } from "./filters";
 import { platforms } from "./platforms";
@@ -16,6 +17,8 @@ const props = defineProps<{
 const emit = defineEmits<{ saved: []; "refresh-catalog": [] }>();
 const show = ref(false);
 const saving = ref(false);
+const tab = ref<"connection" | "sync">("connection");
+const scheduled = ref(true);
 const secretEditorShow = ref(false);
 function emptySource(provider: string): Source {
   return {
@@ -28,7 +31,12 @@ function emptySource(provider: string): Source {
     secret: null,
     networks: [],
     excluded: [],
-    enabled: true
+    enabled: true,
+    kinds: [
+      categoryOf(provider) === "physical" ? "physical_machine" : "cloud_vm"
+    ],
+    cron: provider === "inventory" ? "" : "0 3 * * *",
+    auto_update: false
   };
 }
 const src = ref(emptySource("aliyun"));
@@ -72,6 +80,12 @@ function parseRegions(value: string) {
     .map(r => r.trim())
     .filter(Boolean);
 }
+const syncError = computed(() => {
+  if (!src.value.kinds.length) return "请至少选择一种同步资源";
+  if (scheduled.value && src.value.cron.trim().split(/\s+/).length !== 5)
+    return "请输入五段 Cron 表达式";
+  return "";
+});
 const validation = computed(() => {
   const s = src.value;
   if (!s.name.trim()) return "请输入数据源名称";
@@ -90,18 +104,21 @@ const validation = computed(() => {
       regionLabel + " 仅支持字母、数字、下划线和短横线，多个用英文逗号分隔"
     );
   if (new Set(regions).size !== regions.length) return regionLabel + " 重复";
-  return "";
+  return syncError.value;
 });
 const submitted = ref(false);
-function open(item?: Source) {
+function open(item?: Source, pane: "connection" | "sync" = "connection") {
+  tab.value = pane;
   submitted.value = false;
   src.value = item
     ? {
         ...item,
+        kinds: [...item.kinds],
         networks: [...item.networks],
         excluded: [...item.excluded]
       }
     : emptySource(props.defaultProvider || "aliyun");
+  scheduled.value = !!src.value.cron;
   show.value = true;
 }
 defineExpose({ open });
@@ -109,6 +126,7 @@ defineExpose({ open });
 function changeProvider(provider: string) {
   const { name, enabled } = src.value;
   src.value = { ...emptySource(provider), name, enabled };
+  scheduled.value = !!src.value.cron;
   submitted.value = false;
 }
 function onSecretSaved(record: { id: number }) {
@@ -119,11 +137,14 @@ function onSecretSaved(record: { id: number }) {
 }
 async function save() {
   submitted.value = true;
-  if (validation.value) return;
+  if (validation.value) {
+    tab.value = validation.value === syncError.value ? "sync" : "connection";
+    return;
+  }
   saving.value = true;
   try {
     const s = src.value;
-    await syncApi.save("sources", {
+    await syncApi.save({
       ...s,
       name: s.name.trim(),
       account: s.account.trim(),
@@ -178,7 +199,11 @@ async function save() {
         >
       </div>
     </template>
-    <div class="body">
+    <n-tabs v-model:value="tab" type="line" class="tabs">
+      <n-tab name="connection" tab="接入配置" />
+      <n-tab name="sync" tab="同步设置" />
+    </n-tabs>
+    <div v-show="tab === 'connection'" class="body">
       <n-form
         label-placement="top"
         :show-feedback="false"
@@ -292,6 +317,14 @@ async function save() {
         />
       </n-form>
     </div>
+    <div v-show="tab === 'sync'" class="body">
+      <SyncSettings
+        v-model="src"
+        v-model:scheduled="scheduled"
+        :available="Object.keys(catalog.provider_fields[src.provider] || {})"
+        :busy="saving"
+      />
+    </div>
     <template #footer>
       <div v-if="submitted && validation" role="alert" class="validation">
         {{ validation }}
@@ -301,9 +334,21 @@ async function save() {
           ><n-switch
             v-model:value="src.enabled"
             size="small"
-            aria-label="启用数据源"
-          />启用数据源</label
-        >
+            aria-label="启用数据源同步"
+            :disabled="saving"
+          />启用同步
+          <span class="schedule-hint">{{
+            !src.enabled
+              ? "已暂停"
+              : src.provider === "inventory"
+                ? "手动导入"
+                : !scheduled
+                  ? "手动执行"
+                  : src.cron === "0 3 * * *"
+                    ? "每天 03:00 采集"
+                    : "定时采集"
+          }}</span>
+        </label>
         <n-button :disabled="saving" @click="show = false">取消</n-button>
         <n-button type="primary" :loading="saving" @click="save">保存</n-button>
       </div>
@@ -372,6 +417,16 @@ async function save() {
   line-height: 16px;
   color: var(--text-secondary);
   border-left: 1px solid var(--db-border);
+}
+
+.tabs {
+  flex: none;
+  padding-inline: var(--inset);
+}
+
+.schedule-hint {
+  font-size: 12px;
+  color: var(--db-text-secondary);
 }
 
 .body {
@@ -443,6 +498,10 @@ async function save() {
 @media (width < 700px) {
   :global(.n-card.source-modal) {
     --inset: 14px;
+  }
+
+  .schedule-hint {
+    display: none;
   }
 
   .fields {

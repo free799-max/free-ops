@@ -12,9 +12,10 @@ from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 
 from apps.secret.models import Secret
+from apps.task.services.queue import request_cancel
 from apps.task.services.cron import next_run_time, CronError
 from ..models import (
-    AssetModel, ModelField, SyncSource, SyncPlatformMapping, SyncPlan, SyncRun, SyncDiff, SyncBinding, split_regions, validate_regions,
+    AssetModel, ModelField, SyncSource, SyncPlatformMapping, SyncRun, SyncDiff, SyncBinding, split_regions, validate_regions,
 )
 from .catalog import (
     EXTRA_PREFIX, FIELDS, FIELD_LABELS, KEYS, OPTIONAL_FIELDS, PROTECTED, PROVIDER_FIELDS,
@@ -83,12 +84,15 @@ class SourceSerializer(serializers.ModelSerializer):
     endpoint = serializers.URLField(default="", allow_blank=True, max_length=200)
     networks = serializers.ListField(child=serializers.CharField(), required=False)
     excluded = serializers.ListField(child=serializers.CharField(), required=False)
+    kinds = serializers.ListField(child=serializers.CharField(), allow_empty=False, required=False)
     secret_name = serializers.CharField(source="secret.name", read_only=True, default="")
 
     class Meta:
         model = SyncSource
         fields = ("id", "provider", "name", "account", "region", "endpoint",
-                  "secret", "secret_name", "enabled", "networks", "excluded")
+                  "secret", "secret_name", "enabled", "networks", "excluded",
+                  "kinds", "cron", "auto_update", "next_run")
+        read_only_fields = ("next_run",)
 
     def validate_endpoint(self, value):
         return value.rstrip("/")
@@ -129,6 +133,23 @@ class SourceSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("请选择云访问密钥")
         if "mapping" in self.initial_data:
             raise serializers.ValidationError("字段映射由接入平台统一管理")
+        allowed = PROVIDER_FIELDS[provider]
+        kinds = attrs.setdefault("kinds", source.kinds or [next(iter(allowed))])
+        if len(set(kinds)) != len(kinds) or not set(kinds).issubset(allowed):
+            raise serializers.ValidationError("请选择当前平台支持的同步范围，资源类型不可重复")
+        cron = attrs.get("cron", source.cron if self.instance else (
+            "" if provider == "inventory" else "0 3 * * *"))
+        if provider == "inventory" and cron:
+            raise serializers.ValidationError("机房清单仅支持手动导入")
+        if attrs.get("auto_update", source.auto_update) and (not cron or provider in ("inventory", "netbox")):
+            raise serializers.ValidationError("仅定时采集云资源时可以自动更新已绑定资产")
+        try:
+            next_run = next_run_time(cron, timezone.now()) if cron else None
+        except CronError as exc:
+            raise serializers.ValidationError(str(exc))
+        attrs["cron"] = cron
+        attrs["next_run"] = next_run if attrs.get("enabled", source.enabled) else None
+        attrs["operator"] = self.context["request"].user
         return attrs
 
     @transaction.atomic
@@ -136,6 +157,10 @@ class SourceSerializer(serializers.ModelSerializer):
         old_scope = instance.endpoint if instance.provider == "openstack" else instance.account
         old_regions = set(split_regions(instance.region))
         source = super().update(instance, validated_data)
+        if not source.enabled:
+            for task_id in SyncRun.objects.filter(source=source, status__in=["queued", "running"]).values_list(
+                    "task_run_id", flat=True):
+                request_cancel(task_id, "数据源已停用")
         new_scope = source.endpoint if source.provider == "openstack" else source.account
         new_regions = set(split_regions(source.region))
         if old_scope != new_scope:
@@ -155,50 +180,15 @@ class SourceSerializer(serializers.ModelSerializer):
         return source
 
 
-class PlanSerializer(serializers.ModelSerializer):
-    kinds = serializers.ListField(child=serializers.ChoiceField(choices=list(KEYS)), allow_empty=False)
-    source_name = serializers.CharField(source="source.name", read_only=True)
-
-    class Meta:
-        model = SyncPlan
-        fields = ("id", "name", "source", "source_name", "kinds", "cron",
-                  "enabled", "auto_update", "next_run")
-        read_only_fields = ("next_run",)
-
-    def validate(self, attrs):
-        if self.initial_data.get("mapping"):
-            raise serializers.ValidationError("请在数据源管理顶部配置字段映射")
-        plan = self.instance or SyncPlan()
-        source = attrs.get("source") or plan.source
-        if self.instance and source.pk != plan.source_id:
-            raise serializers.ValidationError("已保存任务不可更换数据源")
-        kinds = attrs.get("kinds", plan.kinds)
-        cron = attrs.get("cron", plan.cron)
-        if source.provider in ("inventory", "netbox"):
-            if (kinds != ["physical_machine"] or (cron and source.provider == "inventory")
-                    or attrs.get("auto_update", plan.auto_update)):
-                raise serializers.ValidationError("物理机清单仅支持人工确认，文件导入不能定时")
-        elif "physical_machine" in kinds:
-            raise serializers.ValidationError("云数据源不支持物理机清单")
-        if len(set(kinds)) != len(kinds):
-            raise serializers.ValidationError("资源类型重复")
-        try:
-            attrs["next_run"] = next_run_time(cron, timezone.now()) if cron else None
-        except CronError as exc:
-            raise serializers.ValidationError(str(exc))
-        return attrs
-
-
 class RunSerializer(serializers.ModelSerializer):
     target_models = serializers.JSONField(source="revision.target_models", default=dict, read_only=True)
-    source_name = serializers.CharField(source="plan.source.name")
-    plan_name = serializers.CharField(source="plan.name")
+    source_name = serializers.CharField(source="source.name")
     operator_name = serializers.CharField(source="operator.username", default="")
     reviewer = serializers.CharField(source="confirmed_by.username", default="")
 
     class Meta:
         model = SyncRun
-        fields = ("id", "plan", "source_name", "plan_name", "operator_name", "trigger", "status",
+        fields = ("id", "task_run", "source", "source_name", "operator_name", "trigger", "status",
                   "created_at", "finished_at", "confirmed_at", "reviewer", "summary", "error", "target_models")
 
 
@@ -209,7 +199,9 @@ class DiffSerializer(serializers.ModelSerializer):
                   "after", "reason", "applied", "change")
 
 
-class ConfigViewSet(viewsets.ModelViewSet):
+class SourceViewSet(viewsets.ModelViewSet):
+    queryset = SyncSource.objects.select_related("secret").order_by("-pk")
+    serializer_class = SourceSerializer
     permission_classes = [SyncAdmin]
     pagination_class = None
 
@@ -217,12 +209,12 @@ class ConfigViewSet(viewsets.ModelViewSet):
         try:
             instance.delete()
         except ProtectedError:
-            raise serializers.ValidationError("已有任务或历史记录，请停用以保留审计信息")
+            raise serializers.ValidationError("已有同步记录，请停用以保留审计信息")
 
-
-class SourceViewSet(ConfigViewSet):
-    queryset = SyncSource.objects.select_related("secret").order_by("-pk")
-    serializer_class = SourceSerializer
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        self.queryset = self.queryset.select_for_update(of=("self",))
+        return super().update(request, *args, **kwargs)
 
     @action(detail=False, methods=["get"])
     def catalog(self, request):
@@ -299,39 +291,28 @@ class SourceViewSet(ConfigViewSet):
     @action(detail=True, methods=["post"])
     def test(self, request, pk=None):
         source = self.get_object()
-        if not source.enabled or source.provider == "inventory":
-            raise serializers.ValidationError("仅可测试启用中的云数据源")
-        kind = request.data.get("kind", "cloud_vm")
+        if source.provider == "inventory":
+            raise serializers.ValidationError("手动导入清单无需测试连接")
+        kind = request.data.get("kind", source.kinds[0])
         if source.provider == "netbox":
             kind = "physical_machine"
         elif not isinstance(kind, str) or kind not in KEYS or kind == "physical_machine":
             raise serializers.ValidationError("无效的测试资源类型")
-        plan = SimpleNamespace(source=source, kinds=[kind])
+        source.kinds = [kind]
         try:
             with closing(collect(SimpleNamespace(
-                    plan=plan, pk="test", operator=request.user))) as rows:
+                    source=source, pk="test", operator=request.user))) as rows:
                 visible = next(rows, None) is not None
         except Exception as exc:
             raise serializers.ValidationError(safe_message(exc))
         return Response({"account": source.account, "region": source.region, "visible": visible})
 
-
-class PlanViewSet(ConfigViewSet):
-    queryset = SyncPlan.objects.select_related("source").order_by("-pk")
-    serializer_class = PlanSerializer
-
-    def perform_create(self, serializer):
-        serializer.save(operator=self.request.user)
-
-    def perform_update(self, serializer):
-        serializer.save(operator=self.request.user)
-
     @action(detail=True, methods=["post"])
     def preview(self, request, pk=None):
-        plan = self.get_object()
-        rows = request.data.get("rows") if plan.source.provider == "inventory" else []
+        source = self.get_object()
+        rows = request.data.get("rows") if source.provider == "inventory" else []
         try:
-            run = enqueue(plan.pk, request.user, rows=rows)
+            run = enqueue(source.pk, request.user, rows=rows)
         except SyncError as exc:
             raise serializers.ValidationError(str(exc))
         return Response(RunSerializer(run).data, status=202)
@@ -352,7 +333,7 @@ class RunQuery(serializers.Serializer):
 class RunViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [SyncAdmin]
     serializer_class = RunSerializer
-    queryset = SyncRun.objects.select_related("plan__source", "operator", "confirmed_by").order_by("-pk")
+    queryset = SyncRun.objects.select_related("source", "operator", "confirmed_by").order_by("-pk")
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -365,16 +346,16 @@ class RunViewSet(viewsets.ReadOnlyModelViewSet):
         if params.get("pending") == "1":
             qs = qs.filter(status="ready")
         if params.get("inventory") == "1":
-            qs = qs.filter(plan__source__provider__in=["inventory", "netbox"])
+            qs = qs.filter(source__provider__in=["inventory", "netbox"])
         if keyword := filters.get("keyword"):
-            match = (Q(plan__name__icontains=keyword) | Q(plan__source__name__icontains=keyword)
+            match = (Q(source__name__icontains=keyword)
                      | Q(operator__username__icontains=keyword))
             number = keyword.removeprefix("#")
             if number.isdecimal() and 0 < int(number) < 2**63:
                 match |= Q(pk=int(number))
             qs = qs.filter(match)
         if "source" in filters:
-            qs = qs.filter(plan__source_id=filters["source"])
+            qs = qs.filter(source_id=filters["source"])
         if "trigger" in filters:
             qs = qs.filter(trigger=filters["trigger"])
         if "status" in filters:
@@ -412,7 +393,12 @@ class RunViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         run = self.get_object()
-        updated = SyncRun.objects.filter(pk=run.pk, status__in=["queued", "running", "ready"]).update(
+        if run.status in ("queued", "running") and run.task_run_id:
+            task = request_cancel(run.task_run_id)
+            if task and task.status == "canceled":
+                return Response({"id": run.pk})
+            raise serializers.ValidationError("批次已结束，请刷新")
+        updated = SyncRun.objects.filter(pk=run.pk, status="ready").update(
             status="cancelled", finished_at=timezone.now(), input_rows=[])
         if not updated:
             raise serializers.ValidationError("该批次已结束")

@@ -11,7 +11,7 @@ from ..models import split_regions
 
 
 def collect(run):
-    source = run.plan.source
+    source = run.source
     if source.provider == "inventory":
         for row in run.input_rows:
             yield "physical_machine", row
@@ -35,7 +35,7 @@ def collect(run):
         scoped.region = region
         scoped.extra_fields = {kind: extra_names(rules) for kind, rules in
                                getattr(run, "revision", {}).get("mapping", {}).items()}
-        for kind, attrs in connector(scoped, run.plan.kinds, key, value):
+        for kind, attrs in connector(scoped, source.kinds, key, value):
             yield kind, attrs if kind == "physical_machine" else {**attrs, "region": region}
 
 

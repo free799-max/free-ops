@@ -102,14 +102,19 @@ async function confirm() {
   <n-drawer v-model:show="show" width="min(1040px, 100vw)">
     <n-drawer-content
       closable
-      :title="run ? '批次 #' + run.id + ' · ' + run.plan_name : '同步详情'"
+      :title="run ? '批次 #' + run.id + ' · ' + run.source_name : '同步详情'"
     >
       <n-space v-if="run" vertical :size="16">
         <n-space align="center"
           ><n-tag :bordered="false" type="info">{{
             statuses[run.status]
           }}</n-tag
-          >{{ run.source_name }} · {{ run.operator_name }} 发起
+          >{{ run.operator_name }} 发起
+          <router-link
+            v-if="run.task_run"
+            :to="{ path: '/task/list', query: { run: run.task_run } }"
+            >查看执行 #{{ run.task_run }} →</router-link
+          >
           <span v-if="run.reviewer"> · {{ run.reviewer }} 确认</span></n-space
         >
         <n-alert v-if="run.error" type="warning">{{ run.error }}</n-alert>

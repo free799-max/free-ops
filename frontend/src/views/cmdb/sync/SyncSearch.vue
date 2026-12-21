@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { actions, kinds, statuses, type Source } from "@/api/cmdbSync";
-import { categories, categoryOf, type SyncFilters } from "./filters";
+import { actions, statuses, type Source } from "@/api/cmdbSync";
+import { categoryOf, type SyncFilters } from "./filters";
 
 const props = defineProps<{
   section: string;
@@ -11,10 +11,8 @@ const props = defineProps<{
 const emit = defineEmits<{ search: [filters: SyncFilters] }>();
 const defaults: SyncFilters = {
   keyword: "",
-  category: null,
   provider: null,
   source: null,
-  kind: null,
   status: null,
   trigger: null,
   diff: null,
@@ -22,26 +20,15 @@ const defaults: SyncFilters = {
 };
 const draft = ref<SyncFilters>({ ...defaults });
 const isSource = props.section === "sources";
-const isPlan = props.section === "plans";
 const isReview = props.section === "review";
 const placeholder = isSource
   ? "名称 / 平台 / 账号 / 地域"
-  : isPlan
-    ? "任务名称 / 数据源"
-    : "批次 / 任务 / 数据源 / 发起人";
+  : "批次 / 数据源 / 发起人";
 const options = (items: Record<string, string>) =>
   Object.entries(items).map(([value, label]) => ({ value, label }));
 const configured = computed(() => new Set(props.sources.map(s => s.provider)));
-const categoryOptions = computed(() => {
-  const available = new Set<string>([...configured.value].map(categoryOf));
-  return categories.filter(c => available.has(c.value));
-});
 const providerOptions = computed(() =>
-  options(props.providers).filter(
-    p =>
-      configured.value.has(p.value) &&
-      (!draft.value.category || categoryOf(p.value) === draft.value.category)
-  )
+  options(props.providers).filter(p => configured.value.has(p.value))
 );
 const sourceOptions = computed(() =>
   props.sources
@@ -51,10 +38,7 @@ const sourceOptions = computed(() =>
     )
     .map(s => ({ value: s.id, label: s.name }))
 );
-const statusOptions =
-  isSource || isPlan
-    ? options({ enabled: "启用", disabled: "停用" })
-    : options(statuses);
+const statusOptions = options(statuses);
 const triggerOptions = options({ manual: "手动", cron: "定时" });
 function search() {
   emit("search", { ...draft.value, keyword: draft.value.keyword?.trim() });
@@ -78,14 +62,6 @@ function reset() {
       />
       <template v-if="isSource">
         <n-select
-          v-model:value="draft.category"
-          size="small"
-          clearable
-          placeholder="数据源分类"
-          :options="categoryOptions"
-          @update:value="draft.provider = null"
-        />
-        <n-select
           v-model:value="draft.provider"
           size="small"
           clearable
@@ -103,14 +79,6 @@ function reset() {
           :options="sourceOptions"
         />
         <n-select
-          v-if="isPlan"
-          v-model:value="draft.kind"
-          size="small"
-          clearable
-          placeholder="资源类型"
-          :options="options(kinds)"
-        />
-        <n-select
           v-if="isReview"
           v-model:value="draft.diff"
           size="small"
@@ -118,16 +86,17 @@ function reset() {
           placeholder="差异类型"
           :options="options(actions)"
         />
-        <n-select
-          v-model:value="draft.trigger"
-          size="small"
-          clearable
-          placeholder="触发方式"
-          :options="triggerOptions"
-        />
       </template>
       <n-select
-        v-if="!isReview"
+        v-if="!isSource"
+        v-model:value="draft.trigger"
+        size="small"
+        clearable
+        placeholder="触发方式"
+        :options="triggerOptions"
+      />
+      <n-select
+        v-if="!isReview && !isSource"
         v-model:value="draft.status"
         size="small"
         clearable
@@ -135,7 +104,7 @@ function reset() {
         :options="statusOptions"
       />
       <n-date-picker
-        v-if="!isPlan && !isSource"
+        v-if="!isSource"
         v-model:value="draft.range"
         type="daterange"
         size="small"

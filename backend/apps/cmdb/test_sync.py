@@ -1,6 +1,7 @@
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.core.management import call_command
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
@@ -9,14 +10,26 @@ from apps.secret.services import encode_secret_payload
 from apps.users.models import User
 from .models import (
     AssetInstance, AssetModel, InstanceChange, InstanceRelation, ModelGroup, ModelRelation,
-    ModelRelationBinding, SyncBinding, SyncPlan, SyncRun, SyncObservation,
+    ModelRelationBinding, SyncBinding, SyncSource, SyncRun, SyncObservation,
 )
 from .serializers import read_instance_values, write_instance_values
 from .sync.catalog import SyncError
 from .sync.providers import numbered_pages
-from .sync.worker import process_one, schedule
+from apps.task.runner import execute_run
+from apps.task.models import TaskRun
+from apps.task.services.queue import claim_next, reap_expired_leases
+from apps.task.services.schedule import process_due
+from .sync.worker import schedule
 
 BASE = "/api/cmdb/sync/"
+
+
+def process_one():
+    task = claim_next("test-worker", pool="cmdb")
+    if not task:
+        return False
+    execute_run(task.pk, worker_id=task.worker_id)
+    return True
 
 
 class AssetSyncTests(APITestCase):
@@ -48,18 +61,18 @@ class AssetSyncTests(APITestCase):
         self.assertEqual(res.status_code, expected, res.data)
         return res.json().get("data")
 
-    def plan(self, kinds=None, platform_mapping=None, **options):
+    def create_source(self, kinds=None, platform_mapping=None, **options):
         inventory = kinds == ["physical_machine"]
         source = self.post("sources", dict(name="test", provider="inventory" if inventory else "aws",
             account="123", region="west", secret=None if inventory else self.secret.pk,
-            networks=["10.1.0.0/24"], excluded=["10.1.0.1/32"]), 201)
+            networks=["10.1.0.0/24"], excluded=["10.1.0.1/32"],
+            kinds=kinds or ["cloud_vm"], **options), 201)
         if platform_mapping:
             self.post("sources/platform-mapping", {"provider": source["provider"], "mapping": platform_mapping})
-        return self.post("plans", dict(source=source["id"], name="sync",
-            kinds=kinds or ["cloud_vm"], **options), 201)["id"]
+        return source["id"]
 
-    def preview(self, plan, rows):
-        result = self.post(f"plans/{plan}/preview", expected=202)
+    def preview(self, source_id, rows):
+        result = self.post(f"sources/{source_id}/preview", expected=202)
         with patch.dict("apps.cmdb.sync.providers.CONNECTORS", {"aws": lambda *args: iter(rows)}):
             self.assertTrue(process_one())
         run = SyncRun.objects.get(pk=result["id"])
@@ -67,17 +80,15 @@ class AssetSyncTests(APITestCase):
         return run
 
     def test_run_queries_apply_before_pagination_and_keep_section_scope(self):
-        plan = SyncPlan.objects.get(pk=self.plan())
-        wanted = SyncRun.objects.create(plan=plan, operator=self.admin, trigger="cron", status="ready")
+        cloud = SyncSource.objects.get(pk=self.create_source())
+        wanted = SyncRun.objects.create(source=cloud, operator=self.admin, trigger="cron", status="ready")
         for external_id in ("a", "b"):
             wanted.diffs.create(action="create", kind="cloud_vm", external_id=external_id)
-        SyncRun.objects.bulk_create([SyncRun(plan=plan, status="failed") for _ in range(22)])
+        SyncRun.objects.bulk_create([SyncRun(source=cloud, status="failed") for _ in range(22)])
         source = self.post("sources", dict(
             name="上海机房", provider="inventory", account="dc", region="mgmt",
             networks=["10.1.0.0/24"]), 201)
-        physical = SyncPlan.objects.create(source_id=source["id"], name="Server List",
-                                           kinds=["physical_machine"])
-        imported = SyncRun.objects.create(plan=physical, status="ready")
+        imported = SyncRun.objects.create(source_id=source["id"], status="ready")
 
         def results(**params):
             response = self.client.get(BASE + "runs/", params)
@@ -86,13 +97,13 @@ class AssetSyncTests(APITestCase):
 
         self.assertEqual(results(status="failed", page=2)["total"], 22)
         self.assertEqual(len(results(status="failed", page=2)["list"]), 2)
-        for keyword in (f"#{wanted.pk}", "SYNC", "test", "rooT"):
-            data = results(keyword=keyword, source=plan.source_id, trigger="cron",
+        for keyword in (f"#{wanted.pk}", "TEST", "rooT"):
+            data = results(keyword=keyword, source=cloud.pk, trigger="cron",
                            start=wanted.created_at.isoformat(), end=imported.created_at.isoformat())
             self.assertEqual([r["id"] for r in data["list"]], [wanted.pk])
         self.assertEqual(results(end=wanted.created_at.isoformat())["total"], 0)
         self.assertEqual(results(inventory=1, keyword="上海")["list"][0]["id"], imported.pk)
-        self.assertEqual(results(inventory=1, source=plan.source_id)["total"], 0)
+        self.assertEqual(results(inventory=1, source=cloud.pk)["total"], 0)
         self.assertEqual(results(pending=1, status="failed")["total"], 0)
         self.assertEqual(results(pending=1, diff="create")["total"], 1)
         self.assertEqual(results(pending=1, diff="update")["total"], 0)
@@ -100,44 +111,44 @@ class AssetSyncTests(APITestCase):
             self.assertEqual(self.client.get(BASE + "runs/", params).status_code, 400)
 
     def test_sync_idempotent_audited_and_protected(self):
-        plan = self.plan()
+        source_id = self.create_source()
         rows = [("cloud_vm", dict(instance_id="i-1", name="vm", owner="bob", private_ip="10.0.1.1"))]
-        run = self.preview(plan, rows)
+        run = self.preview(source_id, rows)
         self.assertFalse(AssetInstance.objects.exists())
         self.assertTrue(SecretAccessLog.objects.filter(action="use").exists())
         self.assertNotIn("owner", run.diffs.get().attrs)
         self.post(f"runs/{run.pk}/confirm")
         self.post(f"runs/{run.pk}/confirm")
         instance = AssetInstance.objects.get()
-        again = self.preview(plan, rows)
+        again = self.preview(source_id, rows)
         self.assertEqual(again.summary["unchanged"], 1)
         self.post(f"runs/{again.pk}/confirm")
         self.assertEqual(InstanceChange.objects.count(), 1)
         rows[0][1]["name"] = "new"
-        newer = self.preview(plan, rows)
+        newer = self.preview(source_id, rows)
         self.assertEqual(newer.summary["update"], 1)
         write_instance_values(instance, {"name": "manual"})
         self.post(f"runs/{newer.pk}/confirm", expected=400)
-        self.assertEqual(self.preview(plan, rows).summary["conflict"], 1)
+        self.assertEqual(self.preview(source_id, rows).summary["conflict"], 1)
         self.assertEqual(read_instance_values(instance)["name"], "manual")
 
     def test_dependencies(self):
-        plan = self.plan(["subnet", "vpc"])
+        source_id = self.create_source(["subnet", "vpc"])
         rows = [("subnet", dict(subnet_id="s", vpc="v")), ("vpc", dict(vpc_id="v"))]
-        run = self.preview(plan, rows)
+        run = self.preview(source_id, rows)
         self.assertEqual(run.summary["create"], 2)
         self.post(f"runs/{run.pk}/confirm")
         self.assertEqual(read_instance_values(AssetInstance.objects.get(model=self.subnet))["vpc"],
                          AssetInstance.objects.get(model=self.vpc).pk)
         self.assertEqual(InstanceRelation.objects.count(), 1)
-        self.assertEqual(self.preview(plan, rows).summary["unchanged"], 2)
+        self.assertEqual(self.preview(source_id, rows).summary["unchanged"], 2)
 
     def test_subnet_reference_is_resolved_in_its_region(self):
-        plan = self.plan(["subnet", "vpc"])
-        source = SyncPlan.objects.get(pk=plan).source
+        source_id = self.create_source(["subnet", "vpc"])
+        source = SyncSource.objects.get(pk=source_id)
         source.region = "east,west"
         source.save()
-        run = self.preview(plan, [("subnet", dict(subnet_id="s", vpc="v")), ("vpc", dict(vpc_id="v"))])
+        run = self.preview(source_id, [("subnet", dict(subnet_id="s", vpc="v")), ("vpc", dict(vpc_id="v"))])
         self.assertEqual(run.summary["create"], 4)
         self.post(f"runs/{run.pk}/confirm")
         for region in ("east", "west"):
@@ -146,10 +157,10 @@ class AssetSyncTests(APITestCase):
                              records.get(kind="vpc").instance_id)
 
     def test_management_inventory(self):
-        plan = self.plan(["physical_machine"])
+        source_id = self.create_source(["physical_machine"])
         machine = AssetInstance.objects.create(model=self.pm)
         write_instance_values(machine, {"sn": "DELL01", "ip": "192.168.0.2", "name": "host"})
-        path = f"plans/{plan}/preview"
+        path = f"sources/{source_id}/preview"
         for ip in ("10.1.0.1", "192.168.1.1", "invalid"):
             self.post(path, {"rows": [{"bmc_ip": ip}]}, 400)
         self.post(path, {"rows": [{"bmc_ip": "10.1.0.3", "password": "oops"}]}, 400)
@@ -165,34 +176,172 @@ class AssetSyncTests(APITestCase):
             "data"]["_asset_sync"]["management"]["sn"], "DELL01")
 
     def test_denied_and_cancelled(self):
-        plan = self.plan()
-        run = self.post(f"plans/{plan}/preview", expected=202)
-        self.post(f"plans/{plan}/preview", expected=400)
+        source_id = self.create_source()
+        run = self.post(f"sources/{source_id}/preview", expected=202)
+        self.post(f"sources/{source_id}/preview", expected=400)
         self.post(f"runs/{run['id']}/cancel")
         self.assertFalse(process_one())
         self.client.force_authenticate(User.objects.create_user(username="x", is_staff=True))
         self.assertEqual(self.client.get(BASE + "sources/").status_code, 403)
-        self.post(f"plans/{plan}/preview", expected=403)
+        self.post(f"sources/{source_id}/preview", expected=403)
 
     def test_scope_and_credential_changes(self):
-        plan = self.plan()
-        run = self.preview(plan, [("cloud_vm", dict(instance_id="x"))])
+        source_id = self.create_source()
+        run = self.preview(source_id, [("cloud_vm", dict(instance_id="x"))])
         self.secret.save()
         self.post(f"runs/{run.pk}/confirm", expected=400)
         self.assertFalse(AssetInstance.objects.exists())
         with patch("apps.cmdb.sync.worker.collect", side_effect=RuntimeError("sample-secret")):
-            failed = self.post(f"plans/{plan}/preview", expected=202)
+            failed = self.post(f"sources/{source_id}/preview", expected=202)
             process_one()
         result = self.client.get(BASE + f"runs/{failed['id']}/").json()["data"]
         self.assertEqual(result["status"], "failed")
         self.assertNotIn("sample-secret", str(result))
         self.assertNotIn("input_rows", result)
 
+    def test_source_is_the_only_sync_switch(self):
+        pk = self.create_source(["vpc", "subnet"], enabled=False)
+        url = BASE + f"sources/{pk}/"
+        self.assertEqual(self.client.get(BASE + "plans/").status_code, 404)
+        self.assertIsNone(SyncSource.objects.get(pk=pk).next_run)
+        self.post(f"sources/{pk}/preview", expected=400)
+        data = self.client.patch(url, {"enabled": True}, format="json").json()["data"]
+        self.assertEqual(data["kinds"], ["vpc", "subnet"])
+        self.assertEqual(data["cron"], "0 3 * * *")
+        self.assertTrue(data["next_run"])
+        self.assertFalse(data["auto_update"])
+        run = self.post(f"sources/{pk}/preview", expected=202)
+        self.assertEqual(run["source"], pk)
+        SyncSource.objects.filter(pk=pk).update(next_run=timezone.now())
+        schedule()
+        self.assertEqual(SyncRun.objects.count(), 1)
+        data = self.client.patch(url, {"enabled": False}, format="json").json()["data"]
+        self.assertFalse(data["enabled"])
+        self.assertIsNone(data["next_run"])
+        self.assertEqual(SyncRun.objects.get().status, "cancelled")
+        self.assertFalse(process_one())
+        self.assertEqual(self.client.delete(url).status_code, 400)
+
+    def test_source_sync_validation_and_manual_mode(self):
+        pk = self.create_source(cron="")
+        url = BASE + f"sources/{pk}/"
+        self.assertIsNone(SyncSource.objects.get(pk=pk).next_run)
+        for payload in ({"kinds": []}, {"kinds": ["vpc", "vpc"]}, {"kinds": ["physical_machine"]},
+                        {"cron": "60 * * * *"}, {"auto_update": True}):
+            self.assertEqual(self.client.patch(url, payload, format="json").status_code, 400, payload)
+        run = self.preview(pk, [("cloud_vm", {"instance_id": "x"})])
+        self.assertEqual(self.client.patch(url, {"kinds": ["vpc"]}, format="json").status_code, 200)
+        self.post(f"runs/{run.pk}/confirm", expected=400)
+        self.assertFalse(AssetInstance.objects.exists())
+
+    def test_inventory_is_manual_and_does_not_allow_auto_update(self):
+        pk = self.create_source(["physical_machine"])
+        url = BASE + f"sources/{pk}/"
+        self.assertEqual(SyncSource.objects.get(pk=pk).cron, "")
+        for payload in ({"cron": "0 3 * * *"}, {"auto_update": True}, {"kinds": ["cloud_vm"]}):
+            self.assertEqual(self.client.patch(url, payload, format="json").status_code, 400)
+
+    def test_disable_during_collection_cancels_the_batch(self):
+        pk = self.create_source()
+        self.post(f"sources/{pk}/preview", expected=202)
+
+        def collect(run):
+            response = self.client.patch(BASE + f"sources/{pk}/", {"enabled": False}, format="json")
+            self.assertEqual(response.status_code, 200)
+            yield "cloud_vm", {"instance_id": "x"}
+
+        with patch("apps.cmdb.sync.worker.collect", collect):
+            process_one()
+        run = SyncRun.objects.get()
+        self.assertEqual(run.status, "cancelled")
+        self.assertFalse(run.diffs.exists())
+
+    def test_worker_command_dispatches_only_its_pool(self):
+        from apps.task.models import TaskWorker
+
+        pk = self.create_source()
+        self.post(f"sources/{pk}/preview", expected=202)
+        with patch("apps.task.management.commands.task_worker.close_old_connections"), patch(
+                "apps.task.management.commands.task_worker.signal.signal"), patch(
+                "apps.cmdb.sync.worker.collect", return_value=[("cloud_vm", {"instance_id": "demo"})]):
+            call_command("task_worker", once=True, worker_id="runner-a", pool="default")
+            self.assertEqual(SyncRun.objects.get().status, "queued")
+            call_command("task_worker", once=True, worker_id="runner-b", pool="cmdb")
+        task = TaskRun.objects.get()
+        self.assertEqual((task.worker_id, task.status, task.sync_run.status), ("runner-b", "success", "ready"))
+        self.assertIsNotNone(TaskWorker.objects.get(pk="runner-b").stopped_at)
+
+    def test_task_platform_schedule_retry_and_approval_boundary(self):
+        pk = self.create_source(auto_update=True)
+        SyncSource.objects.filter(pk=pk).update(next_run=timezone.now())
+        task_id, = process_due()
+        self.assertFalse(process_due())
+        self.assertIsNone(claim_next("automation"))
+        task = claim_next("cloud", pool="cmdb")
+        self.assertEqual((task.id, task.pool_id, task.trigger_type), (task_id, "cmdb", "schedule"))
+        url = f"/api/task/runs/{task.id}/"
+        execute_run(task.pk, worker_id="wrong")
+        self.assertEqual(SyncRun.objects.get().status, "queued")
+        with patch("apps.cmdb.sync.worker.collect", side_effect=RuntimeError("sample-secret")):
+            execute_run(task.pk, worker_id="cloud")
+        result = self.client.get(url).json()["data"]
+        self.assertNotIn("sample-secret", str(result))
+        self.assertEqual(result["input_snapshot"]["kinds"], ["cloud_vm"])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["sync_run_id"], SyncRun.objects.get().pk)
+        self.assertEqual(result["steps"][0]["status"], "failed")
+        retry = self.client.post(url + "retry/").json()["data"]
+        self.assertEqual(retry["retry_of"], task.pk)
+        self.assertNotEqual(retry["sync_run_id"], result["sync_run_id"])
+        self.assertEqual(retry["mode"], "plan")
+        self.assertFalse(retry["input_snapshot"]["auto_update"])
+        self.assertEqual(self.client.post(url + "retry/").status_code, 400)
+        with patch("apps.cmdb.sync.worker.collect", return_value=[("cloud_vm", {"instance_id": "x"})]):
+            self.assertTrue(process_one())
+        new = TaskRun.objects.get(pk=retry["id"])
+        self.assertEqual(new.status, "success")
+        self.assertEqual(new.sync_run.status, "ready")
+        self.assertFalse(AssetInstance.objects.exists())
+        self.assertEqual(TaskRun.objects.get(pk=task.id).status, "failed")
+
+    def test_task_platform_cancellation_reaping_and_permissions(self):
+        pk = self.create_source()
+        for event in ("task", "cmdb", "expired"):
+            data = self.post(f"sources/{pk}/preview", expected=202)
+            task = claim_next("cloud", pool="cmdb")
+            url = f"/api/task/runs/{task.pk}/"
+            if event == "expired":
+                TaskRun.objects.filter(pk=task.pk).update(lease_expires_at=timezone.now()-timedelta(minutes=1))
+                self.assertEqual(reap_expired_leases(), 1)
+            elif event == "task":
+                self.assertEqual(self.client.post(url + "cancel/").status_code, 200)
+            else:
+                self.post(f"runs/{data['id']}/cancel")
+            task.refresh_from_db()
+            self.assertEqual(task.status, "failed" if event == "expired" else "canceled")
+            self.assertEqual(task.sync_run.status, "failed" if event == "expired" else "cancelled")
+        self.client.force_authenticate(User.objects.create_user(username="staff", is_staff=True))
+        for path in (url, url+"logs/"):
+            self.assertEqual(self.client.get(path).status_code, 404)
+        self.assertEqual(self.client.get("/api/task/runs/").json()["data"]["total"], 0)
+        self.assertEqual(self.client.post(url+"retry/").status_code, 404)
+        self.assertEqual(self.client.post("/api/task/pools/cmdb/configure/", {"paused": True}).status_code, 404)
+
+    def test_inventory_retry_requires_new_file_and_no_public_rows(self):
+        pk = self.create_source(["physical_machine"])
+        rows = [{"sn": "private-row", "bmc_ip": "10.1.0.3"}]
+        result = self.post(f"sources/{pk}/preview", {"rows": rows}, 202)
+        url = f"/api/task/runs/{result['task_run']}/"
+        self.assertNotIn("private-row", str(self.client.get(url).json()))
+        self.post(f"runs/{result['id']}/cancel")
+        self.assertEqual(self.client.post(url+"retry/").status_code, 400)
+        self.assertEqual(self.client.post(url+"retry/", {"rows": rows}, format="json").status_code, 202)
+
     def test_scheduled_updates_only(self):
-        plan = self.plan(cron="0 4 * * *", auto_update=True)
-        run = self.preview(plan, [("cloud_vm", dict(instance_id="a", name="old"))])
+        source_id = self.create_source(cron="0 4 * * *", auto_update=True)
+        run = self.preview(source_id, [("cloud_vm", dict(instance_id="a", name="old"))])
         self.post(f"runs/{run.pk}/confirm")
-        SyncPlan.objects.filter(pk=plan).update(next_run=timezone.now() - timedelta(minutes=1))
+        SyncSource.objects.filter(pk=source_id).update(next_run=timezone.now() - timedelta(minutes=1))
         schedule()
         rows = [("cloud_vm", dict(instance_id="a", name="new")), ("cloud_vm", dict(instance_id="b"))]
         with patch("apps.cmdb.sync.worker.collect", return_value=rows):
@@ -202,18 +351,18 @@ class AssetSyncTests(APITestCase):
         self.assertEqual(SyncBinding.objects.count(), 1)
 
     def test_missing_guard_and_recovery(self):
-        plan = self.plan()
+        source_id = self.create_source()
         rows = [("cloud_vm", dict(instance_id=str(n))) for n in range(5)]
         for sample in (rows, rows[:2], rows[:4]):
-            run = self.preview(plan, sample)
+            run = self.preview(source_id, sample)
             self.post(f"runs/{run.pk}/confirm")
         self.assertEqual(SyncObservation.objects.get(missing_count=1).binding.baseline["instance_id"], "4")
         SyncObservation.objects.filter(missing_count=1).update(
             missing_count=2, missing_since=timezone.now() - timedelta(days=2))
-        run = self.preview(plan, rows[:4])
+        run = self.preview(source_id, rows[:4])
         self.assertEqual(self.post(f"runs/{run.pk}/confirm")["summary"]["suspected"], ["4"])
         self.assertEqual(AssetInstance.objects.count(), 5)
-        run = self.preview(plan, rows)
+        run = self.preview(source_id, rows)
         self.post(f"runs/{run.pk}/confirm")
         self.assertFalse(SyncObservation.objects.exclude(missing_count=0).exists())
 
@@ -236,8 +385,7 @@ class AssetSyncTests(APITestCase):
                 {"site": {"slug": "dc1"}, "serial": "A1", "oob_ip": {"address": address}}
                 for address in ("10.2.0.1/24", "10.2.0.2/24", "10.3.0.1/24")]}
             src = self.post("sources", data, 201)
-            plan = self.post("plans", dict(name="test", source=src["id"], kinds=["physical_machine"]), 201)
-            run = self.post(f"plans/{plan['id']}/preview", expected=202)
+            run = self.post(f"sources/{src['id']}/preview", expected=202)
             process_one()
             self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer nbt_test")
             self.assertEqual(SyncRun.objects.get().summary["total"], 1)
@@ -246,9 +394,9 @@ class AssetSyncTests(APITestCase):
             self.assertEqual(read_instance_values(machine)["bmc_ip"], "10.2.0.1")
 
     def test_partial_selection_and_mapping(self):
-        plan = self.plan(platform_mapping={"cloud_vm": {"private_ip": ""}})
+        source_id = self.create_source(platform_mapping={"cloud_vm": {"private_ip": ""}})
         rows = [("cloud_vm", {"instance_id": name, "private_ip": "10.0.0.1"}) for name in ("a", "b")]
-        run = self.preview(plan, rows)
+        run = self.preview(source_id, rows)
         one = run.diffs.first()
         self.post(f"runs/{run.pk}/confirm", {"ids": [one.pk]})
         self.assertNotIn("private_ip", read_instance_values(AssetInstance.objects.get()))
@@ -257,12 +405,10 @@ class AssetSyncTests(APITestCase):
 
     def test_platform_mapping_shared_across_accounts_and_invalidates_previews(self):
         self.vm.fields.create(code="address", name="地址", field_type="char")
-        first = self.plan()
-        source = SyncPlan.objects.get(pk=first).source
+        first = self.create_source()
+        source = SyncSource.objects.get(pk=first)
         other = self.post("sources", dict(name="other", provider="aws", account="456",
                           region="east", secret=self.secret.pk), 201)
-        second = self.post("plans", dict(name="other", source=other["id"], kinds=["cloud_vm"]), 201)
-        self.assertNotIn("mapping", second)
         rows = [("cloud_vm", {"instance_id": "x", "private_ip": "10.0.0.1"})]
         old = self.preview(first, rows)
         rules = {"cloud_vm": {"private_ip": "address"}, "vpc": {"name": ""}}
@@ -273,21 +419,21 @@ class AssetSyncTests(APITestCase):
         mappings = self.client.get(BASE + "sources/catalog/").json()["data"]["platform_mappings"]
         self.assertEqual(mappings["aws"], rules)
         self.post(f"runs/{old.pk}/confirm", expected=400)
-        for plan in (first, second["id"]):
-            run = self.preview(plan, rows)
+        for source_id in (first, other["id"]):
+            run = self.preview(source_id, rows)
             after = run.diffs.get().after
             self.assertEqual(after["address"], "10.0.0.1")
             self.assertNotIn("private_ip", after)
         self.post(f"runs/{run.pk}/confirm")
         self.assertEqual(SyncBinding.objects.get().baseline["address"], "10.0.0.1")
-        self.assertEqual(self.preview(second["id"], rows).summary["unchanged"], 1)
+        self.assertEqual(self.preview(other["id"], rows).summary["unchanged"], 1)
         self.post("sources/platform-mapping", {"provider": "aws", "mapping": {}})
-        self.assertIn("private_ip", self.preview(second["id"], rows).diffs.get().after)
+        self.assertIn("private_ip", self.preview(other["id"], rows).diffs.get().after)
 
     def test_mapping_before_account_and_provider_isolation(self):
         rules = {"cloud_vm": {"private_ip": ""}}
         self.post("sources/platform-mapping", {"provider": "aws", "mapping": rules})
-        first = self.plan()
+        first = self.create_source()
         run = self.preview(first, [("cloud_vm", {"instance_id": "x", "private_ip": "10.0.0.2"})])
         self.assertNotIn("private_ip", run.diffs.get().after)
         self.post("sources/platform-mapping", {"provider": "aliyun", "mapping": {"cloud_vm": {"name": ""}}})
@@ -297,7 +443,7 @@ class AssetSyncTests(APITestCase):
 
 
     def test_platform_mapping_validation(self):
-        plan = self.plan()
+        source_id = self.create_source()
         self.vm.fields.create(code="credential", name="凭证", field_type="password")
         catalog = self.client.get(BASE + "sources/catalog/").json()["data"]
         targets = catalog["targets"]["cloud_vm"]
@@ -321,7 +467,7 @@ class AssetSyncTests(APITestCase):
             result = self.client.post(BASE + "sources/platform-mapping/",
                                       {"provider": "aws", "mapping": mapping}, format="json")
             self.assertEqual(result.status_code, 400, mapping)
-        res = self.client.patch(BASE + f"plans/{plan}/",
+        res = self.client.patch(BASE + f"sources/{source_id}/",
             {"mapping": {"cloud_vm": {"private_ip": ""}}}, format="json")
         self.assertEqual(res.status_code, 400)
 
@@ -359,8 +505,7 @@ class AssetSyncTests(APITestCase):
         self.assertEqual(fields["cpu"], "CPU 核数")
         self.assertFalse(self.vm.fields.get(code="zone").is_active)
         self.assertEqual(self.vm.fields.get(code="memory_gb").field_type, "float")
-        plan = self.post("plans", dict(source=source["id"], name="vm", kinds=["cloud_vm"]), 201)
-        run = self.post(f"plans/{plan['id']}/preview", expected=202)
+        run = self.post(f"sources/{source['id']}/preview", expected=202)
         rows = [("cloud_vm", dict(instance_id="i", name="vm", cpu=2, memory_gb=1.5))]
         with patch.dict("apps.cmdb.sync.providers.CONNECTORS", {"aliyun": lambda *args: iter(rows)}):
             self.assertTrue(process_one())
@@ -370,9 +515,9 @@ class AssetSyncTests(APITestCase):
 
     def test_new_default_never_overwrites_existing_custom_target(self):
         self.vpc.fields.create(code="description", name="描述", field_type="text")
-        plan = self.plan(["vpc"], platform_mapping={"vpc": {"cidr": "description"}})
+        source_id = self.create_source(["vpc"], platform_mapping={"vpc": {"cidr": "description"}})
         rows = [("vpc", dict(vpc_id="vpc-1", name="vpc", cidr="10.0.0.0/8", description="new"))]
-        self.assertEqual(self.preview(plan, rows).diffs.get().after["description"], "10.0.0.0/8")
+        self.assertEqual(self.preview(source_id, rows).diffs.get().after["description"], "10.0.0.0/8")
 
     def test_custom_target_model_identity_and_manual_properties(self):
         model = AssetModel.objects.create(code="compute", name="计算节点")
@@ -383,8 +528,8 @@ class AssetSyncTests(APITestCase):
         for key in ("cloud_id", "title", "environment", "account_no"):
             model.fields.create(code=key, name=key, field_type="char", required=key == "cloud_id")
         model.fields.create(code="token", name="密钥", field_type="password")
-        plan = self.plan()
-        before = self.preview(plan, [("cloud_vm", {"instance_id": "x"})])
+        source_id = self.create_source()
+        before = self.preview(source_id, [("cloud_vm", {"instance_id": "x"})])
         rules = {"instance_id": "cloud_id", "name": "title", "extra:PrivateDnsName": "dns",
                  "extra:tag.Environment": "environment", "extra:account": "account_no"}
         config = {"provider": "aws", "target_models": {"cloud_vm": "compute"}, "mapping": {"cloud_vm": rules}}
@@ -398,7 +543,7 @@ class AssetSyncTests(APITestCase):
                "Tags": [{"Key": "Environment", "Value": "prod"}, {"Key": "Name", "Value": "worker"}],
                "UserData": "must-not-be-stored"}
         def preview():
-            result = self.post(f"plans/{plan}/preview", expected=202)
+            result = self.post(f"sources/{source_id}/preview", expected=202)
             with patch("boto3.Session") as sdk:
                 client = sdk.return_value.client.return_value
                 client.get_caller_identity.return_value = {"Account": "123"}
@@ -446,8 +591,8 @@ class AssetSyncTests(APITestCase):
         self.subnet.fields.filter(code="vpc").update(required=False)
         self.post("sources/platform-mapping", {"provider": "aws", "target_models": {"vpc": "network"},
                   "mapping": {"vpc": {"vpc_id": "net_id"}, "subnet": {"vpc": "parent_net"}}})
-        plan = self.plan(["subnet", "vpc"])
-        run = self.preview(plan, [("subnet", dict(subnet_id="s", vpc="v")), ("vpc", dict(vpc_id="v"))])
+        source_id = self.create_source(["subnet", "vpc"])
+        run = self.preview(source_id, [("subnet", dict(subnet_id="s", vpc="v")), ("vpc", dict(vpc_id="v"))])
         self.post(f"runs/{run.pk}/confirm")
         self.assertEqual(read_instance_values(AssetInstance.objects.get(model=self.subnet))["parent_net"],
                          AssetInstance.objects.get(model=net).pk)
@@ -458,8 +603,8 @@ class AssetSyncTests(APITestCase):
         asset = AssetInstance.objects.create(model=site)
         write_instance_values(asset, {"site_key": "a1"})
         self.vm.fields.create(code="site", name="站点", field_type="ref", ref_model=site, required=True)
-        plan = self.plan(platform_mapping={"cloud_vm": {"extra:site_code": "site"}})
-        run = self.preview(plan, [("cloud_vm", {"instance_id": "x", "site_code": "a1"})])
+        source_id = self.create_source(platform_mapping={"cloud_vm": {"extra:site_code": "site"}})
+        run = self.preview(source_id, [("cloud_vm", {"instance_id": "x", "site_code": "a1"})])
         self.assertEqual(run.diffs.get().after["site"], asset.pk)
         self.post(f"runs/{run.pk}/confirm")
         self.assertEqual(read_instance_values(AssetInstance.objects.get(model=self.vm))["site"], asset.pk)
@@ -471,8 +616,8 @@ class AssetSyncTests(APITestCase):
         write_instance_values(asset, {"name": "server", "asset_no": "SN001", "ip": "10.3.0.1"})
         self.post("sources/platform-mapping", {"provider": "inventory", "mapping": {
             "physical_machine": {"sn": "asset_no", "extra:floor": "location"}}})
-        plan = self.plan(["physical_machine"])
-        result = self.post(f"plans/{plan}/preview", {"rows": [
+        source_id = self.create_source(["physical_machine"])
+        result = self.post(f"sources/{source_id}/preview", {"rows": [
             {"sn": "SN001", "bmc_ip": "10.1.0.5", "floor": "3F"},
             {"sn": "other", "bmc_ip": "10.1.0.6", "floor": "4F"}]}, 202)
         self.assertTrue(process_one())
@@ -489,13 +634,13 @@ class AssetSyncTests(APITestCase):
     def test_existing_unchanged_values_establish_baseline(self):
         vm = AssetInstance.objects.create(model=self.vm)
         write_instance_values(vm, {"name": "old", "instance_id": "x", "owner": "Alice"})
-        plan = self.plan()
+        source_id = self.create_source()
         rows = [("cloud_vm", {"instance_id": "x", "name": "old"})]
-        run = self.preview(plan, rows)
+        run = self.preview(source_id, rows)
         self.assertEqual(run.diffs.get().action, "link")
         self.post(f"runs/{run.pk}/confirm")
         rows[0][1]["name"] = "new"
-        update = self.preview(plan, rows)
+        update = self.preview(source_id, rows)
         self.post(f"runs/{update.pk}/confirm")
         self.assertEqual(read_instance_values(vm)["name"], "new")
         self.assertEqual(read_instance_values(vm)["owner"], "Alice")
@@ -509,15 +654,14 @@ class AssetSyncTests(APITestCase):
             self.post("sources", dict(
                 name="非法" + region[:10], provider="aws", account="123",
                 region=region, secret=self.secret.pk), 400)
-        plan = self.post("plans", dict(source=source["id"], name="多地域任务",
-            kinds=["cloud_vm"]), 201)["id"]
+        source_id = source["id"]
         seen = []
 
         def connector(scoped, kinds, key, value):
             seen.append(scoped.region)
             yield "cloud_vm", {"instance_id": "i-1", "name": "vm"}
 
-        result = self.post(f"plans/{plan}/preview", expected=202)
+        result = self.post(f"sources/{source_id}/preview", expected=202)
         with patch.dict("apps.cmdb.sync.providers.CONNECTORS", {"aws": connector}):
             self.assertTrue(process_one())
         run = SyncRun.objects.get(pk=result["id"])
@@ -535,10 +679,10 @@ class AssetSyncTests(APITestCase):
         })
 
     def test_source_scope_edit_migrates_bindings(self):
-        plan = self.plan()
-        run = self.preview(plan, [("cloud_vm", dict(instance_id="x", name="vm"))])
+        source_id = self.create_source()
+        run = self.preview(source_id, [("cloud_vm", dict(instance_id="x", name="vm"))])
         self.post(f"runs/{run.pk}/confirm")
-        source = SyncPlan.objects.get(pk=plan).source
+        source = SyncSource.objects.get(pk=source_id)
         self.assertTrue(SyncBinding.objects.filter(identity="aws|123|west|cloud_vm|x").exists())
         # 账号修改后绑定身份迁移，资产关联保留
         res = self.client.patch(BASE + f"sources/{source.pk}/",

@@ -344,7 +344,7 @@ function completeFields() {
       try {
         await syncApi.completeFields(current, resource, codes);
         emit("saved");
-        message("模型字段已补齐，请重新预览同步任务", { type: "success" });
+        message("模型字段已补齐，请重新同步并预览差异", { type: "success" });
       } catch (e) {
         message((e as Error).message, { type: "error" });
       } finally {

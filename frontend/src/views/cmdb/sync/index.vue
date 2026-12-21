@@ -5,22 +5,20 @@ import dayjs from "dayjs";
 import Add from "~icons/ri/add-line";
 import Mapping from "~icons/ri/git-pull-request-line";
 import Refresh from "~icons/ri/refresh-line";
+import { retryTaskRun } from "@/api/task";
 import { message } from "@/utils/message";
 import {
-  kinds,
   statuses,
   syncApi,
   type Catalog,
-  type Plan,
   type Source,
   type Run
 } from "@/api/cmdbSync";
 import SourceModal from "./SourceModal.vue";
 import MappingModal from "./MappingModal.vue";
-import PlanDrawer from "./PlanDrawer.vue";
 import SyncSearch from "./SyncSearch.vue";
 import SourceCards from "./SourceCards.vue";
-import { filterPlans, filterSources, type SyncFilters } from "./filters";
+import { filterSources, type SyncFilters } from "./filters";
 import ReviewDrawer from "./ReviewDrawer.vue";
 
 const route = useRoute(),
@@ -29,7 +27,6 @@ const route = useRoute(),
 const section = route.path.split("/").pop() || "";
 const sourceModal = ref<InstanceType<typeof SourceModal>>();
 const mappingModal = ref<InstanceType<typeof MappingModal>>();
-const planDrawer = ref<InstanceType<typeof PlanDrawer>>();
 const review = ref<InstanceType<typeof ReviewDrawer>>();
 const catalog = ref<Catalog>({
   secrets: [],
@@ -49,35 +46,24 @@ const catalog = ref<Catalog>({
   targets: {}
 });
 const sources = ref<Source[]>([]),
-  plans = ref<Plan[]>([]),
   runs = ref<Run[]>([]);
 const loading = ref(false),
-  working = ref(false),
+  pending = ref(""),
   page = ref(1),
   total = ref(0),
   error = ref("");
-function isImport(p: Plan) {
-  return sources.value.some(
-    s => s.id === p.source && s.provider === "inventory"
-  );
-}
-const inventoryPlans = computed(() =>
-  plans.value.filter(
-    p =>
-      p.enabled &&
-      isImport(p) &&
-      sources.value.some(s => s.id === p.source && s.enabled)
-  )
+const inventorySources = computed(() =>
+  sources.value.filter(s => s.provider === "inventory" && s.enabled)
 );
+const retryId = ref<number | null>(null);
 const upload = ref(false),
-  planId = ref<number | null>(null),
+  sourceId = ref<number | null>(null),
   raw = ref("");
-const isConfig = ["sources", "plans"].includes(section);
+const isConfig = section === "sources";
 const filters = ref<SyncFilters>({});
 const visibleSources = computed(() =>
   filterSources(catalog.value.providers, sources.value, filters.value)
 );
-const visiblePlans = computed(() => filterPlans(plans.value, filters.value));
 const hasFilters = computed(() => Object.values(filters.value).some(Boolean));
 function search(next: SyncFilters) {
   filters.value = next;
@@ -110,16 +96,14 @@ async function load(silent = false, runsOnly = false) {
   const seq = version;
   if (!silent) loading.value = true;
   try {
-    const [c, s, p, r] = await Promise.all([
+    const [c, s, r] = await Promise.all([
       section === "sources" ? syncApi.catalog() : null,
       runsOnly ? null : syncApi.sources(),
-      runsOnly || section === "sources" ? null : syncApi.plans(),
       isConfig ? null : syncApi.runs(page.value, section, filters.value)
     ]);
     if (seq !== version) return;
     if (c) catalog.value = c;
     if (s) sources.value = s;
-    if (p) plans.value = p;
     runs.value = r?.list || [];
     total.value = r?.total || 0;
     error.value = "";
@@ -140,21 +124,29 @@ async function load(silent = false, runsOnly = false) {
     if (seq === version) loading.value = false;
   }
 }
-onMounted(() => {
-  load();
+onMounted(async () => {
+  await load();
+  if (section === "discovery" && route.query.retry) {
+    const source = inventorySources.value.find(
+      s => s.id === Number(route.query.source)
+    );
+    if (source) openImport(source.id, Number(route.query.retry));
+    else message("请先启用对应的清单数据源", { type: "warning" });
+  }
   const id = Number(route.query.run);
   if (section === "runs" && Number.isInteger(id) && id > 0)
     review.value?.open(id);
 });
-async function perform(fn: () => Promise<void>) {
-  working.value = true;
+async function perform(fn: () => Promise<void>, action = "run") {
+  if (pending.value) return;
+  pending.value = action;
   try {
     await fn();
     await load(true);
   } catch (e) {
     message((e as Error).message, { type: "error" });
   } finally {
-    working.value = false;
+    pending.value = "";
   }
 }
 function testSource(id: number) {
@@ -167,20 +159,21 @@ function testSource(id: number) {
         (r.visible ? " 连接正常，可以读取资源" : " 连接成功，暂无可见资源"),
       { type: "success" }
     );
-  });
+  }, "test:" + id);
 }
-function start(plan: Plan) {
-  if (isImport(plan)) {
-    openImport(plan.id);
+function start(source: Source) {
+  if (source.provider === "inventory") {
+    openImport(source.id);
     return;
   }
   perform(async () => {
-    const r = await syncApi.preview(plan.id);
+    const r = await syncApi.preview(source.id);
     review.value?.open(r.id);
-  });
+  }, "start:" + source.id);
 }
-function openImport(id?: number) {
-  planId.value = id || inventoryPlans.value[0]?.id || null;
+function openImport(id?: number, retry?: number) {
+  retryId.value = retry || null;
+  sourceId.value = id || inventorySources.value[0]?.id || null;
   raw.value = "";
   upload.value = true;
 }
@@ -195,32 +188,43 @@ async function readFile(event: Event) {
 }
 function submitInventory() {
   perform(async () => {
-    if (!planId.value) throw new Error("请选择物理机同步任务");
+    if (!sourceId.value) throw new Error("请选择机房清单数据源");
     let rows: unknown;
     try {
       rows = JSON.parse(raw.value);
     } catch {
       throw new Error("请输入 JSON 数组，或选择正确的清单文件");
     }
-    const r = await syncApi.preview(planId.value, rows);
+    const id = retryId.value
+      ? (await retryTaskRun(retryId.value, rows)).data.sync_run_id
+      : (await syncApi.preview(sourceId.value, rows)).id;
     upload.value = false;
     raw.value = "";
-    review.value?.open(r.id);
+    if (id) review.value?.open(id);
   });
 }
 function remove(id: number) {
   perform(async () => {
-    await syncApi.remove(section, id);
-  });
+    await syncApi.remove(id);
+  }, "remove:" + id);
 }
 function cancel(id: number) {
   perform(async () => {
     await syncApi.cancel(id);
   });
 }
-function retry(id: number) {
-  const p = plans.value.find(p => p.id === id);
-  if (p) start(p);
+function retry(run: Run) {
+  const source = sources.value.find(s => s.id === run.source);
+  if (!source?.enabled)
+    return message("请先启用对应数据源", { type: "warning" });
+  if (!run.task_run) return start(source);
+  if (source.provider === "inventory")
+    return openImport(source.id, run.task_run);
+  const taskId = run.task_run;
+  perform(async () => {
+    const id = (await retryTaskRun(taskId)).data.sync_run_id;
+    if (id) review.value?.open(id);
+  });
 }
 </script>
 <template>
@@ -256,19 +260,15 @@ function retry(id: number) {
           v-if="isConfig"
           size="small"
           type="primary"
-          @click="
-            section === 'sources' ? sourceModal?.open() : planDrawer?.openPlan()
-          "
+          @click="sourceModal?.open()"
         >
-          <template #icon><Add /></template>新建{{
-            section === "sources" ? "数据源" : "任务"
-          }}</n-button
-        >
+          <template #icon><Add /></template>新建数据源
+        </n-button>
         <n-button
           v-if="section === 'discovery'"
           size="small"
           type="primary"
-          :disabled="!inventoryPlans.length"
+          :disabled="!inventorySources.length"
           @click="openImport()"
           >导入发现清单</n-button
         >
@@ -281,28 +281,13 @@ function retry(id: number) {
         同步或导入机房管理平台的清单。按序列号核对物理机，带外地址与业务 IP
         分开保存。
         <n-button
-          v-if="!inventoryPlans.length"
+          v-if="!inventorySources.length"
           text
           type="primary"
-          @click="
-            router.push(
-              '/cmdb/sync/' +
-                (sources.some(s => s.provider === 'inventory')
-                  ? 'plans'
-                  : 'sources')
-            )
-          "
-          >配置清单数据源和任务 →</n-button
+          @click="router.push('/cmdb/sync/sources')"
+          >配置并启用清单数据源 →</n-button
         >
       </n-alert>
-      <n-alert
-        v-if="section === 'plans' && !sources.length && !loading"
-        type="info"
-        class="hint"
-        >先连接云账号或登记机房范围。<router-link to="/cmdb/sync/sources"
-          >添加数据源 →</router-link
-        ></n-alert
-      >
       <n-spin :show="loading">
         <template v-if="section === 'sources'">
           <div
@@ -314,67 +299,19 @@ function retry(id: number) {
             :providers="catalog.providers"
             :sources="visibleSources"
             :filtered="hasFilters"
-            :working="working"
+            :working="!!pending"
             @edit="s => sourceModal?.open(s)"
+            @start="start"
             @test="testSource"
             @remove="remove"
           />
         </template>
         <div v-else class="scroll">
-          <n-table v-if="section === 'plans'" size="small" :bordered="false">
-            <thead>
-              <tr>
-                <th>任务名称</th>
-                <th>数据源</th>
-                <th>资源类型</th>
-                <th>触发方式</th>
-                <th>下次采集</th>
-                <th>写入策略</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="p in visiblePlans" :key="p.id">
-                <td>
-                  {{ p.name }}
-                  <n-tag v-if="!p.enabled" size="small">已停用</n-tag>
-                </td>
-                <td>{{ p.source_name }}</td>
-                <td>{{ p.kinds.map(k => kinds[k]).join("、") }}</td>
-                <td>{{ p.cron || "手动" }}</td>
-                <td>{{ p.enabled ? date(p.next_run) : "—" }}</td>
-                <td>
-                  {{ p.cron && p.auto_update ? "定时更新已绑定" : "人工确认" }}
-                </td>
-                <td>
-                  <n-space
-                    ><n-button
-                      text
-                      type="primary"
-                      :disabled="!p.enabled || working"
-                      @click="start(p)"
-                      >{{ isImport(p) ? "导入清单" : "执行预览" }}</n-button
-                    ><n-button
-                      text
-                      type="primary"
-                      @click="planDrawer?.openPlan(p)"
-                      >编辑</n-button
-                    >
-                    <n-popconfirm @positive-click="remove(p.id)"
-                      ><template #trigger
-                        ><n-button text type="error">删除</n-button></template
-                      >确认删除此任务？</n-popconfirm
-                    ></n-space
-                  >
-                </td>
-              </tr>
-            </tbody>
-          </n-table>
-          <n-table v-else size="small" :bordered="false">
+          <n-table size="small" :bordered="false">
             <thead>
               <tr>
                 <th>批次</th>
-                <th>任务 / 数据源</th>
+                <th>数据源</th>
                 <th>发起时间</th>
                 <th>触发方式</th>
                 <th>状态</th>
@@ -385,11 +322,7 @@ function retry(id: number) {
             <tbody>
               <tr v-for="r in runs" :key="r.id">
                 <td>#{{ r.id }}</td>
-                <td>
-                  {{ r.plan_name }}<br /><n-text depth="3">{{
-                    r.source_name
-                  }}</n-text>
-                </td>
+                <td>{{ r.source_name }}</td>
                 <td>{{ date(r.created_at) }}</td>
                 <td>
                   {{ r.trigger === "cron" ? "定时" : "手动" }} ·
@@ -436,7 +369,7 @@ function retry(id: number) {
                       v-if="r.status === 'failed'"
                       text
                       type="primary"
-                      @click="retry(r.plan)"
+                      @click="retry(r)"
                       >重新采集</n-button
                     >
                     <n-popconfirm
@@ -453,20 +386,14 @@ function retry(id: number) {
           </n-table>
         </div>
         <n-empty
-          v-if="
-            section !== 'sources' &&
-            !loading &&
-            !(section === 'plans' ? visiblePlans : runs).length
-          "
+          v-if="!isConfig && !loading && !runs.length"
           class="empty"
           :description="
             hasFilters
               ? '没有符合查询条件的记录'
-              : section === 'plans'
-                ? '暂无同步任务'
-                : section === 'review'
-                  ? '暂无待复核批次'
-                  : '暂无采集记录'
+              : section === 'review'
+                ? '暂无待复核批次'
+                : '暂无采集记录'
           "
         />
         <n-pagination
@@ -478,12 +405,6 @@ function retry(id: number) {
         />
       </n-spin>
     </template>
-    <PlanDrawer
-      v-if="section === 'plans'"
-      ref="planDrawer"
-      :sources="sources"
-      @saved="load()"
-    />
     <SourceModal
       v-if="section === 'sources'"
       ref="sourceModal"
@@ -507,12 +428,13 @@ function retry(id: number) {
     >
       <n-space vertical :size="14">
         <n-select
-          v-model:value="planId"
-          placeholder="选择机房任务"
+          v-model:value="sourceId"
+          :disabled="!!retryId"
+          placeholder="选择机房清单数据源"
           :options="
-            inventoryPlans.map(p => ({
-              label: p.name + ' · ' + p.source_name,
-              value: p.id
+            inventorySources.map(s => ({
+              label: s.name + ' · ' + s.account,
+              value: s.id
             }))
           "
         />
@@ -530,8 +452,8 @@ function retry(id: number) {
         <n-button
           type="primary"
           block
-          :loading="working"
-          :disabled="!planId || !raw"
+          :loading="!!pending"
+          :disabled="!sourceId || !raw"
           @click="submitInventory"
           >校验并预览</n-button
         >

@@ -1,12 +1,10 @@
 import Database from "~icons/ri/database-2-line";
-import Schedule from "~icons/ri/calendar-schedule-line";
 import Radar from "~icons/ri/radar-line";
 import Diff from "~icons/ri/git-pull-request-line";
 import History from "~icons/ri/history-line";
 
 const entries = [
   ["sources", "CmdbSyncSources", "数据源管理", Database],
-  ["plans", "CmdbSyncPlans", "同步任务", Schedule],
   ["discovery", "CmdbDiscovery", "资产发现", Radar],
   ["review", "CmdbSyncReview", "差异处理", Diff],
   ["runs", "CmdbSyncRuns", "同步记录", History]

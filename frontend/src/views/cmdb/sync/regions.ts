@@ -1,6 +1,6 @@
 // 各云厂商公开文档中的真实地域，供接入时直接勾选。
 // 来源：阿里云 ECS 地域和可用区、腾讯云 地域和可用区、华为云 地区和终端节点、AWS 区域列表。
-// 金融云、专属云等受限地域仍可通过手动输入或 CMDB 选择补充。
+// 金融云、专属云等受限地域仍可通过 CMDB 选择补充。
 export type RegionOption = { code: string; name: string };
 export type RegionGroup = { label: string; regions: RegionOption[] };
 

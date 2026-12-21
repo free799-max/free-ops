@@ -10,30 +10,20 @@ import {
 import { message } from "@/utils/message";
 import Sortable from "sortablejs";
 import { IconifyIconOnline } from "@/components/ReIcon";
-import JsonEditor from "@/components/JsonEditor/index.vue";
 import {
-  createField,
   createFieldGroup,
   deleteField,
   deleteFieldGroup,
   reorderFieldGroups,
   reorderFields,
-  updateField,
   updateFieldGroup,
   type AssetModel,
   type FieldTemplate,
   type ModelField,
   type ModelFieldGroup
 } from "@/api/cmdb";
-import {
-  FIELD_TYPE_META,
-  SELECTABLE_FIELD_TYPES,
-  typeColor,
-  typeIcon,
-  typeLabel,
-  type EnumOption
-} from "../fieldTypes";
-import EnumOptionsEditor from "./EnumOptionsEditor.vue";
+import { typeColor, typeIcon, typeLabel } from "../fieldTypes";
+import FieldFormModal from "./FieldFormModal.vue";
 import FieldTemplateLibrary from "./FieldTemplateLibrary.vue";
 
 const props = defineProps<{
@@ -249,153 +239,28 @@ async function removeGroup(g: ModelFieldGroup) {
 
 // ---------------- 字段编辑 ----------------
 
-const fieldDialog = ref(false);
-const fieldForm = ref<Partial<ModelField>>({ options: [] });
-const fieldEditing = ref<ModelField | null>(null);
-/** 枚举选项行式编辑器数据 */
-const enumOptions = ref<EnumOption[]>([]);
-/** JSON 类型默认值 */
-const defaultJson = ref<any>(null);
-const defaultJsonEditorRef = ref<{ isValid: () => boolean } | null>(null);
-
-/** 从行式编辑器构建枚举选项：过滤空行、label 默认同 value；不合法时提示并返回 null */
-function buildEnumOptions(): Array<{ label: string; value: string }> | null {
-  const list = enumOptions.value
-    .map(o => ({ value: o.value.trim(), label: o.label.trim() }))
-    .filter(o => o.value);
-  if (!list.length) {
-    message("请至少填写一个枚举值", { type: "warning" });
-    return null;
-  }
-  if (new Set(list.map(o => o.value)).size !== list.length) {
-    message("枚举值不能重复", { type: "warning" });
-    return null;
-  }
-  return list.map(o => ({ value: o.value, label: o.label || o.value }));
-}
-
-/** 类型选择器选项：历史 enum 类型编辑时动态补入 */
-const typeOptions = computed(() => {
-  const opts = SELECTABLE_FIELD_TYPES.map(t => ({
-    label: t.label,
-    value: t.value
-  }));
-  const cur = fieldForm.value.field_type;
-  if (cur && !opts.some(o => o.value === cur)) {
-    const meta = FIELD_TYPE_META.find(x => x.value === cur);
-    opts.push({ label: meta?.label ?? cur, value: cur });
-  }
-  return opts;
-});
-
-/** 编辑时不允许改类型，仅新建可选 */
-function onPickType(t: string) {
-  if (fieldEditing.value) return;
-  fieldForm.value.field_type = t as ModelField["field_type"];
-}
-
-// ---------------- 公共字段库 ----------------
-
+const fieldModal = ref<InstanceType<typeof FieldFormModal> | null>(null);
 const libRef = ref<InstanceType<typeof FieldTemplateLibrary> | null>(null);
 
-/** 从公共字段库选用模板：打开新增字段弹窗并自动填充模板内容 */
 function openCreateFromTemplate(t: FieldTemplate) {
-  openFieldCreate(null);
-  fieldForm.value.code = t.code;
-  fieldForm.value.name = t.name;
-  fieldForm.value.field_type = t.field_type;
-  fieldForm.value.required = t.required;
-  fieldForm.value.unique_in_model = t.unique_in_model;
-  fieldForm.value.ref_model = t.ref_model;
-  fieldForm.value.default = t.default ?? null;
-  enumOptions.value = (t.options || []).map(o => ({
-    label: o.label,
-    value: o.value
-  }));
-  defaultJson.value = t.default ?? null;
+  fieldModal.value?.openCreate(null, {
+    code: t.code,
+    name: t.name,
+    field_type: t.field_type,
+    required: t.required,
+    unique_in_model: t.unique_in_model,
+    ref_model: t.ref_model,
+    default: t.default ?? null,
+    options: t.options
+  });
 }
-
-/** ref / enum 类型不显示默认值配置 */
-const showDefault = computed(
-  () =>
-    !["ref", "enum", "enum_multi"].includes(fieldForm.value.field_type || "")
-);
-
-const fieldGroupOptions = computed(() => [
-  { label: "未分组", value: null as number | null },
-  ...(props.model.field_groups || []).map(g => ({
-    label: g.name,
-    value: g.id as number | null
-  }))
-]);
 
 function openFieldCreate(groupId: number | null = null) {
-  fieldEditing.value = null;
-  fieldForm.value = {
-    model: props.model.id,
-    group: groupId,
-    field_type: "char",
-    required: false,
-    unique_in_model: false,
-    default: null,
-    is_active: true,
-    order: props.model.fields.length || 0
-  };
-  enumOptions.value = [];
-  defaultJson.value = null;
-  fieldDialog.value = true;
+  fieldModal.value?.openCreate(groupId);
 }
 
-function openFieldEdit(f: ModelField) {
-  fieldEditing.value = f;
-  fieldForm.value = { ...f };
-  enumOptions.value = (f.options || []).map(o => ({
-    label: o.label,
-    value: o.value
-  }));
-  defaultJson.value = f.default ?? null;
-  fieldDialog.value = true;
-}
-
-async function saveField() {
-  const payload = { ...fieldForm.value };
-  const t = payload.field_type;
-  if (t === "enum" || t === "enum_multi") {
-    payload.options = buildEnumOptions();
-    if (!payload.options) return;
-    payload.default = null;
-  } else {
-    payload.options = null;
-  }
-  if (t !== "ref") {
-    payload.ref_model = null;
-  } else {
-    if (!payload.ref_model) {
-      message("请选择引用模型", { type: "warning" });
-      return;
-    }
-    payload.default = null;
-  }
-  if (t === "json") {
-    if (defaultJsonEditorRef.value && !defaultJsonEditorRef.value.isValid()) {
-      message("默认值不是合法 JSON", { type: "warning" });
-      return;
-    }
-    payload.default = defaultJson.value ?? null;
-  }
-  if (payload.default === "") payload.default = null;
-  try {
-    if (fieldEditing.value) {
-      await updateField(fieldEditing.value.id, payload);
-    } else {
-      await createField(payload);
-    }
-    message("已保存", { type: "success" });
-    fieldDialog.value = false;
-    emit("changed");
-  } catch (e: any) {
-    message(e?.message || "保存失败", { type: "error" });
-  }
+function openFieldEdit(field: ModelField) {
+  fieldModal.value?.openEdit(field);
 }
 
 async function removeField(f: ModelField) {
@@ -624,164 +489,12 @@ function enumFullText(f: ModelField): string {
       </template>
     </n-modal>
 
-    <n-modal
-      v-model:show="fieldDialog"
-      preset="dialog"
-      :title="fieldEditing ? `编辑字段 ${fieldEditing.code}` : '新增字段'"
-      style="width: 720px"
-    >
-      <n-form label-placement="left" label-width="auto" class="dialog-form">
-        <n-grid :cols="4" :x-gap="20">
-          <n-form-item-gi :span="2" label="编码" required>
-            <n-input
-              v-model:value="fieldForm.code"
-              :disabled="!!fieldEditing"
-              placeholder="小写字母/数字/下划线"
-              spellcheck="false"
-            />
-          </n-form-item-gi>
-          <n-form-item-gi :span="2" label="名称" required>
-            <n-input
-              v-model:value="fieldForm.name"
-              placeholder="字段展示名称"
-            />
-          </n-form-item-gi>
-          <n-form-item-gi :span="2" label="分组">
-            <n-select
-              v-model:value="fieldForm.group"
-              :options="fieldGroupOptions"
-            />
-          </n-form-item-gi>
-          <n-form-item-gi :span="1" label="必填">
-            <n-switch v-model:value="fieldForm.required" />
-          </n-form-item-gi>
-          <n-form-item-gi :span="1" label="模型内唯一">
-            <n-switch v-model:value="fieldForm.unique_in_model" />
-          </n-form-item-gi>
-          <n-form-item-gi :span="4" label="类型" required>
-            <div class="type-picker" :class="{ disabled: !!fieldEditing }">
-              <div
-                v-for="t in typeOptions"
-                :key="t.value"
-                class="type-option"
-                :class="{ selected: fieldForm.field_type === t.value }"
-                :style="
-                  fieldForm.field_type === t.value
-                    ? {
-                        color: typeColor(t.value),
-                        borderColor: typeColor(t.value),
-                        background: typeColor(t.value) + '14'
-                      }
-                    : {}
-                "
-                @click="onPickType(t.value)"
-              >
-                <IconifyIconOnline
-                  :icon="typeIcon(t.value)"
-                  :style="{ color: typeColor(t.value) }"
-                  class="type-option-icon"
-                />
-                <span>{{ t.label }}</span>
-              </div>
-            </div>
-          </n-form-item-gi>
-          <n-form-item-gi
-            v-if="
-              fieldForm.field_type === 'enum' ||
-              fieldForm.field_type === 'enum_multi'
-            "
-            :span="4"
-            label="枚举选项"
-            class="enum-form-item"
-            required
-          >
-            <EnumOptionsEditor v-model="enumOptions" />
-          </n-form-item-gi>
-          <n-form-item-gi
-            v-if="fieldForm.field_type === 'ref'"
-            :span="2"
-            label="引用模型"
-            required
-          >
-            <n-select
-              v-model:value="fieldForm.ref_model"
-              :options="models.map(m => ({ label: m.name, value: m.id }))"
-            />
-          </n-form-item-gi>
-          <n-form-item-gi v-if="showDefault" :span="4" label="默认值">
-            <n-input
-              v-if="fieldForm.field_type === 'char'"
-              v-model:value="fieldForm.default"
-              placeholder="请输入默认值"
-            />
-            <n-input
-              v-else-if="fieldForm.field_type === 'text'"
-              v-model:value="fieldForm.default"
-              type="textarea"
-              :rows="3"
-            />
-            <n-input
-              v-else-if="fieldForm.field_type === 'url'"
-              v-model:value="fieldForm.default"
-              placeholder="https://..."
-            />
-            <n-input
-              v-else-if="fieldForm.field_type === 'password'"
-              v-model:value="fieldForm.default"
-              type="password"
-              show-password-on="click"
-            />
-            <n-input-number
-              v-else-if="fieldForm.field_type === 'int'"
-              v-model:value="fieldForm.default"
-              style="width: 100%"
-            />
-            <n-input-number
-              v-else-if="fieldForm.field_type === 'float'"
-              v-model:value="fieldForm.default"
-              :precision="2"
-              style="width: 100%"
-            />
-            <n-switch
-              v-else-if="fieldForm.field_type === 'bool'"
-              :value="!!fieldForm.default"
-              @update:value="v => (fieldForm.default = v)"
-            />
-            <n-date-picker
-              v-else-if="fieldForm.field_type === 'date'"
-              v-model:formatted-value="fieldForm.default"
-              type="date"
-              value-format="yyyy-MM-dd"
-              style="width: 100%"
-            />
-            <n-date-picker
-              v-else-if="fieldForm.field_type === 'datetime'"
-              v-model:formatted-value="fieldForm.default"
-              type="datetime"
-              value-format="yyyy-MM-dd'T'HH:mm:ss"
-              style="width: 100%"
-            />
-            <n-time-picker
-              v-else-if="fieldForm.field_type === 'time'"
-              v-model:formatted-value="fieldForm.default"
-              format="HH:mm:ss"
-              value-format="HH:mm:ss"
-              style="width: 100%"
-            />
-            <JsonEditor
-              v-else-if="fieldForm.field_type === 'json'"
-              ref="defaultJsonEditorRef"
-              v-model="defaultJson"
-              height="180px"
-            />
-          </n-form-item-gi>
-        </n-grid>
-      </n-form>
-      <template #action>
-        <n-button @click="fieldDialog = false">取消</n-button>
-        <n-button type="primary" @click="saveField">保存</n-button>
-      </template>
-    </n-modal>
+    <FieldFormModal
+      ref="fieldModal"
+      :model="model"
+      :models="models"
+      @saved="emit('changed')"
+    />
 
     <FieldTemplateLibrary
       ref="libRef"
@@ -1046,64 +759,6 @@ function enumFullText(f: ModelField): string {
 
 .dialog-form {
   margin-top: 24px;
-}
-
-/* 枚举选项编辑器较高，标签与必填星号一起顶部对齐（label 为 grid 布局，须用 start） */
-.enum-form-item :deep(.n-form-item-label) {
-  align-content: start;
-  align-items: start;
-  padding-top: 4px;
-}
-
-/* naive 默认 .n-form-item--left-labelled .n-form-item-label .n-form-item-label__asterisk{align-self:end}，需更高优先级覆盖 */
-.enum-form-item :deep(.n-form-item-label .n-form-item-label__asterisk) {
-  align-self: start;
-}
-
-.type-picker {
-  display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: 8px;
-  width: 100%;
-}
-
-.type-picker.disabled {
-  opacity: 0.6;
-}
-
-.type-option {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  justify-content: center;
-  padding: 7px 4px;
-  font-size: 13px;
-  color: var(--text-secondary);
-  cursor: pointer;
-  background: var(--bg-page);
-  border: 1px solid transparent;
-  border-radius: 8px;
-  transition:
-    color 0.15s,
-    border-color 0.15s,
-    background 0.15s;
-}
-
-.type-option:hover {
-  border-color: #d5d8e2;
-}
-
-.type-option.selected {
-  font-weight: 600;
-}
-
-.type-picker.disabled .type-option {
-  cursor: not-allowed;
-}
-
-.type-option-icon {
-  flex-shrink: 0;
-  font-size: 16px;
 }
 </style>
 

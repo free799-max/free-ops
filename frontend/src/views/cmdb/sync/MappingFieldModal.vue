@@ -1,9 +1,15 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, ref } from "vue";
 import { NAutoComplete } from "naive-ui";
-import { createField, type ModelField } from "@/api/cmdb";
+import {
+  createField,
+  getModels,
+  type AssetModel,
+  type ModelField
+} from "@/api/cmdb";
 import { kinds, type Catalog } from "@/api/cmdbSync";
 import { message } from "@/utils/message";
+import FieldFormModal from "../models/components/FieldFormModal.vue";
 
 const props = defineProps<{
   provider: string;
@@ -26,6 +32,10 @@ const target = ref<string | null>(null);
 const name = ref("");
 const code = ref("");
 const type = ref<ModelField["field_type"]>("char");
+const sharedFieldModal = ref<InstanceType<typeof FieldFormModal> | null>(null);
+const sharedModel = ref<AssetModel | null>(null);
+const sharedModels = ref<AssetModel[]>([]);
+const loadingModels = ref(false);
 const modelName = computed(
   () => props.catalog.kind_names[props.model] || props.model
 );
@@ -83,12 +93,35 @@ const error = computed(() => {
   }
   return "";
 });
+async function openSharedField() {
+  if (loadingModels.value) return;
+  loadingModels.value = true;
+  try {
+    const response = await getModels();
+    sharedModels.value = response.data || [];
+    const current = sharedModels.value.find(
+      m => m.id === props.catalog.model_ids[props.model]
+    );
+    if (!current) throw new Error("目标 CMDB 模型不存在或已停用");
+    sharedModel.value = current;
+    await nextTick();
+    sharedFieldModal.value?.openCreate();
+  } catch (e) {
+    message((e as Error).message, { type: "error" });
+  } finally {
+    loadingModels.value = false;
+  }
+}
 function open(mode: "field" | "mapping") {
   mapping.value = mode === "mapping";
   creating.value = !mapping.value || !props.options.length;
   origin.value = name.value = code.value = "";
   target.value = null;
   type.value = "char";
+  if (!mapping.value) {
+    void openSharedField();
+    return;
+  }
   show.value = true;
 }
 defineExpose({ open });
@@ -202,6 +235,14 @@ async function submit() {
       </div>
     </template>
   </n-modal>
+  <FieldFormModal
+    v-if="sharedModel"
+    ref="sharedFieldModal"
+    :model="sharedModel"
+    :models="sharedModels"
+    :protected-fields="catalog.protected_fields"
+    @saved="emit('created')"
+  />
 </template>
 <style scoped>
 .context {

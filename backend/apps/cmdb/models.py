@@ -546,6 +546,11 @@ class SyncSource(models.Model):
     networks = models.JSONField(default=list, blank=True)
     excluded = models.JSONField(default=list, blank=True)
     enabled = models.BooleanField(default=True)
+    kinds = models.JSONField(default=list)
+    cron = models.CharField(max_length=100, blank=True)
+    auto_update = models.BooleanField(default=False)
+    operator = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    next_run = models.DateTimeField(null=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -562,20 +567,9 @@ class SyncPlatformMapping(models.Model):
     target_models = models.JSONField(default=dict, blank=True)
 
 
-class SyncPlan(models.Model):
-    source = models.ForeignKey(SyncSource, on_delete=models.PROTECT)
-    name = models.CharField(max_length=80, unique=True)
-    kinds = models.JSONField(default=list)
-    cron = models.CharField(max_length=100, blank=True)
-    auto_update = models.BooleanField(default=False)
-    enabled = models.BooleanField(default=True)
-    operator = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
-    next_run = models.DateTimeField(null=True, db_index=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-
 class SyncRun(models.Model):
-    plan = models.ForeignKey(SyncPlan, on_delete=models.PROTECT)
+    task_run = models.OneToOneField("task.TaskRun", on_delete=models.PROTECT, null=True, related_name="sync_run")
+    source = models.ForeignKey(SyncSource, on_delete=models.PROTECT)
     operator = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
     trigger = models.CharField(max_length=16, default="manual")
     status = models.CharField(max_length=16, default="queued", db_index=True)
@@ -592,8 +586,8 @@ class SyncRun(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(
-            fields=["plan"], condition=models.Q(status__in=["queued", "running"]),
-            name="uniq_active_cmdb_sync_plan",
+            fields=["source"], condition=models.Q(status__in=["queued", "running"]),
+            name="uniq_active_cmdb_sync_source",
         )]
 
 

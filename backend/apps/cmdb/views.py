@@ -446,10 +446,10 @@ class InstanceViewSet(viewsets.ViewSet):
         if request.user.is_superuser:
             from .models import SyncDiff
             latest = SyncDiff.objects.filter(instance=instance, applied=True).select_related(
-                "run__plan__source").order_by("-run_id").first()
+                "run__source").order_by("-run_id").first()
             if latest:
                 row["_asset_sync"] = {
-                    "run": latest.run_id, "source": latest.run.plan.source.name,
+                    "run": latest.run_id, "source": latest.run.source.name,
                     "external_id": latest.external_id, "last_seen": latest.run.finished_at,
                     "management": latest.attrs if latest.kind == "physical_machine" else {},
                 }

@@ -14,10 +14,8 @@ import { cloudRegions } from "./regions";
 const props = defineProps<{ provider: string }>();
 const region = defineModel<string>({ required: true });
 const hasBuiltin = !!cloudRegions[props.provider];
-// builtin=平台内置地域；cmdb=从 CMDB 查询；manual=手动输入。OpenStack 等地域自定义的平台无内置列表。
-const mode = ref<"builtin" | "cmdb" | "manual">(
-  hasBuiltin ? "builtin" : "cmdb"
-);
+// builtin=平台内置地域；cmdb=从 CMDB 查询。OpenStack 等地域自定义的平台无内置列表。
+const mode = ref<"builtin" | "cmdb">(hasBuiltin ? "builtin" : "cmdb");
 const keyword = ref("");
 const models = ref<AssetModel[]>([]);
 const modelCode = ref<string | null>(null);
@@ -121,7 +119,12 @@ const filteredGroups = computed(() => {
 
 // 变更查询范围后不可提交上一次选中的地域。翻页时保留选择。
 // 选择按地域编码管理：编辑已有数据源时可直接回填，无需依赖 CMDB 实例。
-type Choice = { id: number | string; name: string; code: string; reason?: string };
+type Choice = {
+  id: number | string;
+  name: string;
+  code: string;
+  reason?: string;
+};
 const parseCodes = (value: string) =>
   value
     .split(",")
@@ -136,13 +139,6 @@ watch(scope, () => {
   selected.value = new Map();
   page.value = 1;
 });
-// 切换选择方式后以当前地域串重建已选，手动输入的内容不会丢失。
-watch(mode, () => {
-  selected.value = new Map(
-    parseCodes(region.value).map(code => [code, { id: code, name: code, code }])
-  );
-});
-
 function syncRegion() {
   region.value = [...selected.value.keys()].join(",");
 }
@@ -224,15 +220,18 @@ const choices = computed(() =>
   <section class="region-picker">
     <div class="row">
       <h3><Location aria-hidden="true" />地域范围</h3>
-      <n-radio-group v-model:value="mode" size="small" aria-label="地域选择方式">
+      <n-radio-group
+        v-model:value="mode"
+        size="small"
+        aria-label="地域选择方式"
+      >
         <n-radio-button v-if="hasBuiltin" value="builtin"
           >平台地域</n-radio-button
         >
         <n-radio-button value="cmdb">CMDB 选择</n-radio-button>
-        <n-radio-button value="manual">手动输入</n-radio-button>
       </n-radio-group>
     </div>
-    <div v-if="selected.size && mode !== 'manual'" class="selected-list">
+    <div v-if="selected.size" class="selected-list">
       <span
         v-for="[code, c] in selected"
         :key="code"
@@ -278,15 +277,9 @@ const choices = computed(() =>
         </div>
       </div>
       <div v-if="!filteredGroups.length" class="notice">
-        没有匹配的地域，可切换到手动输入。
+        没有匹配的地域，请调整搜索关键词。
       </div>
     </template>
-    <n-form-item v-else-if="mode === 'manual'" label="地域 ID" required>
-      <n-input
-        v-model:value="region"
-        placeholder="输入地域编码，多个用英文逗号分隔，如 cn-hangzhou,cn-beijing"
-      />
-    </n-form-item>
     <div v-else-if="loadingModels" class="notice loading">
       正在加载 CMDB 模型…
     </div>

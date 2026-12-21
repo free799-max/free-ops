@@ -7,8 +7,9 @@ import Key from "~icons/ri/key-2-line";
 import Network from "~icons/ri/node-tree";
 import Edit from "~icons/ri/edit-line";
 import Delete from "~icons/ri/delete-bin-line";
-import Test from "~icons/ri/pulse-line";
+import Test from "~icons/ri/links-line";
 import { useConfirm } from "@/utils/confirm";
+import Sync from "~icons/ri/refresh-line";
 import type { Source } from "@/api/cmdbSync";
 import { categories, categoryOf } from "./filters";
 
@@ -20,6 +21,7 @@ defineProps<{
 }>();
 const emit = defineEmits<{
   edit: [source: Source];
+  start: [source: Source];
   test: [id: number];
   remove: [id: number];
 }>();
@@ -95,8 +97,14 @@ function remove(source: Source) {
             {{ categoryLabels[categoryOf(source.provider)] }}
           </div>
         </div>
-        <span class="status" :class="{ enabled: source.enabled }">
-          {{ source.enabled ? "已启用" : "已停用" }}
+        <span
+          class="sync-status"
+          :class="{ enabled: source.enabled }"
+          role="img"
+          :title="'同步' + (source.enabled ? '已开启' : '已停用')"
+          :aria-label="'同步' + (source.enabled ? '已开启' : '已停用')"
+        >
+          <Sync aria-hidden="true" />
         </span>
       </header>
 
@@ -131,13 +139,23 @@ function remove(source: Source) {
 
       <footer>
         <button
-          v-if="source.provider !== 'inventory'"
           type="button"
           :disabled="!source.enabled || working"
-          :aria-label="'测试连接' + source.name"
+          :title="!source.enabled ? '请先在编辑中启用同步' : undefined"
+          @click="emit('start', source)"
+        >
+          <Sync aria-hidden="true" />{{
+            source.provider === "inventory" ? "导入清单" : "同步"
+          }}
+        </button>
+        <button
+          v-if="source.provider !== 'inventory'"
+          type="button"
+          :disabled="!source.secret || working"
+          :aria-label="'检测' + source.name"
           @click="emit('test', source.id)"
         >
-          <Test aria-hidden="true" />测试连接
+          <Test aria-hidden="true" />检测
         </button>
         <button
           type="button"
@@ -182,14 +200,11 @@ article {
   border: 1px solid var(--db-border);
   border-radius: var(--db-radius-inner);
   box-shadow: 0 2px 6px rgb(15 23 42 / 4%);
-  transition:
-    border-color 0.2s,
-    box-shadow 0.2s;
+  transition: box-shadow 0.2s;
 }
 
 article:hover,
 article:focus-within {
-  border-color: color-mix(in srgb, var(--brand) 32%, var(--db-border));
   box-shadow: var(--db-shadow-hover);
 }
 
@@ -235,8 +250,13 @@ header {
 
 footer svg,
 dt svg {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
+}
+
+footer svg {
+  display: block;
+  flex: none;
 }
 
 dt svg {
@@ -279,35 +299,24 @@ h3 {
   margin-inline: 3px;
 }
 
-.status {
-  display: flex;
+.sync-status {
+  display: grid;
   flex: none;
-  gap: 6px;
-  align-items: center;
-  align-self: flex-start;
-  padding: 3px 9px;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--text-secondary);
-  background: var(--db-bg-hover);
-  border-radius: var(--db-radius-badge);
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  font-size: 18px;
+  color: var(--db-text-muted);
+  opacity: 0.75;
 }
 
-.status::before {
-  width: 6px;
-  height: 6px;
-  content: "";
-  background: currentcolor;
-  border-radius: 50%;
+.sync-status.enabled {
+  color: var(--db-success-strong);
+  opacity: 1;
 }
 
-.status.enabled {
-  color: #047857;
-  background: #e1f7ef;
-}
-
-.status.enabled::before {
-  background: var(--db-success);
+.sync-status svg {
+  display: block;
 }
 
 dl {
@@ -329,17 +338,16 @@ dt {
 
 footer {
   display: grid;
-  grid-auto-columns: 1fr;
+  grid-auto-columns: minmax(0, 1fr);
   grid-auto-flow: column;
-  margin-top: auto;
-  background: var(--db-bg-inset);
+  background: var(--db-bg-surface);
   border-top: 1px solid var(--db-border-light);
 }
 
 button {
   position: relative;
   display: flex;
-  gap: 6px;
+  gap: 5px;
   align-items: center;
   justify-content: center;
   min-height: 44px;
@@ -347,6 +355,7 @@ button {
   font: inherit;
   font-size: 13px;
   font-weight: 500;
+  line-height: 1;
   color: var(--db-text-body);
   white-space: nowrap;
   cursor: pointer;
@@ -387,6 +396,10 @@ button:is(:hover, :focus-visible):enabled {
 }
 
 @container (width < 310px) {
+  footer svg {
+    display: none;
+  }
+
   header,
   dl {
     padding-inline: 10px;
@@ -401,7 +414,7 @@ button:is(:hover, :focus-visible):enabled {
     height: 38px;
   }
 
-  button {
+  footer button {
     gap: 4px;
   }
 }

@@ -1,7 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
-from .sync.api import PlanViewSet, RunViewSet, SourceViewSet
+from .sync.api import RunViewSet, SourceViewSet
 from .views import (
     AssetModelViewSet,
     FieldPermissionViewSet,
@@ -18,7 +18,6 @@ from .views import (
 
 router = DefaultRouter()
 router.register("sync/sources", SourceViewSet, basename="cmdb-sync-source")
-router.register("sync/plans", PlanViewSet, basename="cmdb-sync-plan")
 router.register("sync/runs", RunViewSet, basename="cmdb-sync-run")
 router.register("model-groups", ModelGroupViewSet, basename="model-group")
 router.register("models", AssetModelViewSet, basename="asset-model")

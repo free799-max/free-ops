@@ -9,7 +9,7 @@ from rest_framework.exceptions import ValidationError
 
 from ..models import (
     AssetInstance, AssetModel, InstanceRelation, InstanceValue, ModelRelationBinding,
-    SyncBinding, SyncDiff, SyncObservation, SyncPlan, SyncRun, SyncSource, SyncPlatformMapping,
+    SyncBinding, SyncDiff, SyncObservation, SyncRun, SyncSource, SyncPlatformMapping,
 )
 from ..serializers import read_instance_values, record_change, validate_instance_data, write_instance_values
 from .catalog import EXTRA_PREFIX, FIELDS, KEYS, PROTECTED, TEXT_TYPES, UNSUPPORTED_TYPES, SyncError, extra_names, normalize
@@ -39,14 +39,13 @@ def identity(source, kind, external_id):
     return "|".join((source.provider, scope, source.region, kind, external_id))
 
 
-def revision(plan, *, lock_mapping=False):
-    src = plan.source
+def revision(src, *, lock_mapping=False):
     if lock_mapping:
         # 确认期间锁定规则，首次保存也不能和同一平台的写入交错。
         config, _ = SyncPlatformMapping.objects.select_for_update().get_or_create(provider=src.provider)
     else:
         config = SyncPlatformMapping.objects.filter(provider=src.provider).first()
-    result = dict(plan=plan.updated_at.isoformat(), source=src.updated_at.isoformat(),
+    result = dict(source=src.updated_at.isoformat(),
                   secret=src.secret.updated_at.isoformat() if src.secret_id else None)
     if config and config.mapping:
         result["mapping"] = config.mapping
@@ -103,8 +102,7 @@ def resolve_ref(field, raw, source, pending, run, origin):
 
 
 def compare(run, kind, ext, attrs, pending):
-    plan = run.plan
-    source = scope_for(plan.source, attrs.get("region"))
+    source = scope_for(run.source, attrs.get("region"))
     item = SyncDiff(run=run, kind=kind, external_id=ext, attrs=attrs,
                     region=attrs.get("region") or "")
     mapping = run.revision.get("mapping", {}).get(kind, {})
@@ -225,13 +223,13 @@ def compare(run, kind, ext, attrs, pending):
 
 
 def prepare(run, records):
-    source = run.plan.source
+    source = run.source
     rows = {}
     duplicates = set()
     addresses = Counter()
     for n, (kind, data) in enumerate(records, 1):
-        if kind not in run.plan.kinds:
-            raise SyncError("资源类型与计划不匹配")
+        if kind not in source.kinds:
+            raise SyncError("资源类型超出数据源同步范围")
         attrs = normalize(source, kind, data, run.revision.get("mapping", {}).get(kind))
         # 子网通过 VPC 归属地域，地域编码只用于匹配同一地域的 VPC，不作为子网属性写入。
         if kind == "subnet":
@@ -299,7 +297,7 @@ def link_relation(instance, values, kind, mapping):
 
 
 def persist(run, item, actor):
-    source = scope_for(run.plan.source, item.attrs.get("region"))
+    source = scope_for(run.source, item.attrs.get("region"))
     instance = item.instance
     model = AssetModel.objects.get(code=target_model(run, item.kind), is_active=True)
     values = {}
@@ -345,12 +343,12 @@ def persist(run, item, actor):
 
 
 def check_missing(run, items):
-    source = run.plan.source
+    source = run.source
     if source.provider in ("inventory", "netbox"):
         return
     now = timezone.now()
     suspected = []
-    for kind in run.plan.kinds:
+    for kind in source.kinds:
         seen = {identity(scope_for(source, i.attrs.get("region")), kind, i.external_id)
                 for i in items if i.kind == kind}
         observations = SyncObservation.objects.filter(source=source, kind=kind)
@@ -377,16 +375,15 @@ def confirm(pk, actor, selected=None, automatic=False):
         return run
     if run.status != "ready":
         raise SyncError("此批次无法确认")
-    plan = SyncPlan.objects.select_for_update().get(pk=run.plan_id)
-    source = SyncSource.objects.select_for_update().get(pk=plan.source_id)
-    plan.source, run.plan = source, plan
-    if (not actor or not actor.is_active or not actor.is_superuser or not plan.enabled
+    source = SyncSource.objects.select_for_update().get(pk=run.source_id)
+    run.source = source
+    if (not actor or not actor.is_active or not actor.is_superuser
             or not run.operator or not run.operator.is_active or not run.operator.is_superuser
-            or not source.enabled or revision(plan, lock_mapping=True) != run.revision
+            or not source.enabled or revision(source, lock_mapping=True) != run.revision
             or timezone.now() - run.created_at > timedelta(hours=24)):
         raise SyncError("授权、配置或预览有效期已变化，请重新采集")
-    if SyncRun.objects.filter(plan__source=source, pk__gt=pk, status__in=["ready", "applied"],
-                              diffs__kind__in=plan.kinds).exists():
+    if SyncRun.objects.filter(source=source, pk__gt=pk, status__in=["ready", "applied"],
+                              diffs__kind__in=source.kinds).exists():
         raise SyncError("已有较新的预览，请使用最新批次")
     items = list(run.diffs.order_by("pk"))
     todo = [i for i in items if i.action in WRITABLE and not i.applied and

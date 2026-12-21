@@ -31,23 +31,16 @@ export type Source = {
   networks: string[];
   excluded: string[];
   enabled: boolean;
-};
-export type Plan = {
-  id: number;
-  name: string;
-  source: number | null;
-  source_name?: string;
   kinds: string[];
   cron: string;
   auto_update: boolean;
-  enabled: boolean;
-  next_run?: string;
+  next_run?: string | null;
 };
 export type Run = {
+  task_run: number | null;
   target_models: Record<string, string>;
   id: number;
-  plan: number;
-  plan_name: string;
+  source: number;
   source_name: string;
   operator_name: string;
   reviewer: string;
@@ -120,21 +113,22 @@ export const syncApi = {
       target_models
     }),
   sources: () => call<Source[]>("sources/"),
-  plans: () => call<Plan[]>("plans/"),
-  save: (type: "sources" | "plans", item: Source | Plan) =>
-    call(
-      type + "/" + (item.id ? item.id + "/" : ""),
+  save: (item: Source) =>
+    call<Source>(
+      "sources/" + (item.id ? item.id + "/" : ""),
       item.id ? "patch" : "post",
       item
     ),
-  remove: (type: string, id: number) => call(type + "/" + id + "/", "delete"),
+  setEnabled: (id: number, enabled: boolean) =>
+    call<Source>("sources/" + id + "/", "patch", { enabled }),
+  remove: (id: number) => call("sources/" + id + "/", "delete"),
   test: (source: number) =>
     call<{ visible: boolean; account: string; region: string }>(
       "sources/" + source + "/test/",
       "post"
     ),
   preview: (id: number, rows?: unknown) =>
-    call<Run>("plans/" + id + "/preview/", "post", { rows }),
+    call<Run>("sources/" + id + "/preview/", "post", { rows }),
   runs: (page: number, section: string, filters: RunQuery) => {
     const params = new URLSearchParams({ page: String(page) });
     if (section === "review") params.set("pending", "1");

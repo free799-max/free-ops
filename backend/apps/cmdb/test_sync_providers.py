@@ -142,11 +142,10 @@ class ConnectorTests(SimpleTestCase):
 
     def test_collect_iterates_regions_with_isolated_scope(self):
         source = SimpleNamespace(
-            pk=7, provider="aliyun", region="cn-beijing, cn-hangzhou",
+            pk=7, provider="aliyun", kinds=["cloud_vm"], region="cn-beijing, cn-hangzhou",
             secret=SimpleNamespace(pk=3, secret_type="access_key",
                                    metadata={"access_key_id": "id"}))
-        run = SimpleNamespace(pk=11, operator=None,
-                              plan=SimpleNamespace(source=source, kinds=["cloud_vm"]))
+        run = SimpleNamespace(pk=11, operator=None, source=source)
         seen = []
 
         def connector(scoped, kinds, key, value):
