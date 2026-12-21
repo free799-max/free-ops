@@ -19,6 +19,7 @@
 
 ### 🗄️ CMDB 配置管理（核心模块）
 
+- **[资产同步](docs/cmdb-asset-sync.md)** 支持阿里云、腾讯云、华为云、AWS、OpenStack 的主机与网络配置采集，以及 NetBox 和机房清单导入。按任务预览、确认差异并记录来源，部署时需启动 `cmdb_sync_worker`。
 - **可配置数据模型**：可视化模型/字段设计器，支持 14 种字段类型（文本、数值、枚举、多选枚举、日期时间、引用、JSON 等），字段分组、必填、唯一、默认值、字段模板库
 - **实例数据管理**：动态列表格、组合查询、批量导入、行内快捷编辑、详情抽屉（数据详情 / 关联关系 / 关联表格）
 - **数据变更记录**：字段级变更历史（新旧值对比），支持**一键回退**到任意历史版本
@@ -133,6 +134,12 @@ export SECRET_ENCRYPTION_KEY=<上面生成的值>
 # 部署后自检主密钥可用
 python manage.py secret_check
 ```
+
+### 应用发布日志归档
+
+执行数据库迁移后，在后端环境中常驻运行 `python manage.py release_log_worker`。使用 PM2 时可在项目根目录执行 `pm2 start ecosystem.config.cjs --only free-ops-release-log-worker`。
+
+采集进程默认每 5 秒同步打包、发布、回退的构建状态和控制台日志，并分批补录历史日志。`python manage.py release_log_worker --once` 可立即扫描一轮待采集记录。完整归档后，发布详情直接读取数据库。日志随本地发布记录一起删除。Jenkins 在归档前清理的内容无法从 Jenkins 补回。
 
 ### 前端（端口 8848）
 

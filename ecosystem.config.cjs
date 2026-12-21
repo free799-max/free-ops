@@ -37,6 +37,36 @@ module.exports = {
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
       merge_logs: true
     },
+    // 持续归档 Jenkins 发布日志，无需用户打开发布详情
+    {
+      name: 'free-ops-release-log-worker',
+      script: '/usr/bin/bash',
+      args: ['-c', '.venv/bin/python -u manage.py release_log_worker --interval 5'],
+      cwd: '/home/free/code/free-ops/backend',
+      interpreter: 'none',
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '500M',
+      error_file: './logs/pm2-release-log-worker-error.log',
+      out_file: './logs/pm2-release-log-worker-out.log',
+      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+      merge_logs: true
+    },
+    // CMDB 资产同步队列与定时调度
+    {
+      name: 'free-ops-cmdb-sync-worker',
+      script: '/usr/bin/bash',
+      args: ['-c', '.venv/bin/python -u manage.py cmdb_sync_worker --interval 5'],
+      cwd: '/home/free/code/free-ops/backend',
+      interpreter: 'none',
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '500M',
+      error_file: './logs/pm2-cmdb-sync-worker-error.log',
+      out_file: './logs/pm2-cmdb-sync-worker-out.log',
+      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+      merge_logs: true
+    },
     // 任务执行进程：从数据库队列领取任务并执行（Ansible/Terraform/Helm）
     {
       name: 'free-ops-task-worker',
