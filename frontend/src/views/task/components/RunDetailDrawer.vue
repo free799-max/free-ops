@@ -8,18 +8,20 @@ import {
   NSwitch,
   NTag
 } from "naive-ui";
+import { useUserStoreHook } from "@/store/modules/user";
+import { kinds } from "@/api/cmdbSync";
 import { message } from "@/utils/message";
 import LogView from "@/views/cicd/components/LogView.vue";
 import {
   cancelTaskRun,
   getTaskRunDetail,
   getTaskRunLogs,
-  ENGINE_LABELS,
+  RUN_ENGINES,
+  POOL_LABELS,
   RUN_MODE_LABELS,
   RUN_STATUS_LABELS,
   RUN_STATUS_TAG_TYPE,
   TRIGGER_LABELS,
-  type TaskEngine,
   type TaskRunDetail
 } from "@/api/task";
 import {
@@ -40,6 +42,7 @@ const emit = defineEmits<{
   (e: "update:show", value: boolean): void;
   (e: "updated"): void;
   (e: "retry", run: TaskRunDetail): void;
+  (e: "adjust", run: TaskRunDetail): void;
 }>();
 
 const visible = computed({
@@ -62,6 +65,43 @@ const STEP_TONE: Record<string, string> = {
 };
 
 const detail = ref<TaskRunDetail | null>(null);
+const admin = computed(() => useUserStoreHook().roles.includes("admin"));
+const sync = computed(() => detail.value?.engine === "cmdb_sync");
+const periodic = computed(
+  () =>
+    detail.value?.engine === "monitor_check" ||
+    detail.value?.engine === "jenkins_logs"
+);
+const parameterLabels: Record<string, string> = {
+  interval_seconds: "调度间隔（秒）",
+  history_limit: "每轮历史补录上限",
+  source_id: "数据源 ID",
+  provider: "接入平台",
+  account: "账号 / 项目",
+  region: "地域 / 网络域",
+  kinds: "同步范围",
+  auto_update: "自动更新",
+  cron: "采集周期",
+  row_count: "导入行数"
+};
+const params = computed(() =>
+  Object.entries(detail.value?.input_snapshot || {}).filter(
+    ([key]) =>
+      !sync.value ||
+      key !== "row_count" ||
+      detail.value?.input_snapshot.provider === "inventory"
+  )
+);
+function display(name: string, value: unknown) {
+  if (sync.value && name === "kinds" && Array.isArray(value))
+    return value.map(k => kinds[k] || k).join("、");
+  if (sync.value && name === "cron" && !value) return "手动执行";
+  if (value === "" || value == null) return "—";
+  if (typeof value === "boolean") return value ? "是" : "否";
+  return typeof value === "object"
+    ? JSON.stringify(value, null, 2)
+    : String(value);
+}
 const logs = ref<string[]>([]);
 const nextSeq = ref(0);
 const loading = ref(false);
@@ -237,7 +277,7 @@ function downloadLog() {
 </script>
 
 <template>
-  <n-drawer v-model:show="visible" :width="960" placement="right">
+  <n-drawer v-model:show="visible" width="min(960px, 100vw)" placement="right">
     <n-drawer-content
       closable
       header-style="padding: 16px 22px 14px;"
@@ -262,7 +302,7 @@ function downloadLog() {
             >
               {{ RUN_STATUS_LABELS[detail.status] }}
             </n-tag>
-            <span v-if="detail?.cancel_requested" class="cancel-hint"
+            <span v-if="active && detail?.cancel_requested" class="cancel-hint"
               >取消中…</span
             >
           </div>
@@ -273,21 +313,42 @@ function downloadLog() {
       <template v-if="detail">
         <div class="run-toolbar">
           <span class="run-meta">
-            {{ ENGINE_LABELS[detail.engine as TaskEngine] || detail.engine }} ·
-            {{ RUN_MODE_LABELS[detail.mode] }} ·
-            {{ TRIGGER_LABELS[detail.trigger_type] }} ·
+            {{ detail.engine ? RUN_ENGINES[detail.engine] : "—" }} ·
+            {{
+              sync
+                ? detail.mode === "plan"
+                  ? "差异预览"
+                  : "自动更新"
+                : RUN_MODE_LABELS[detail.mode]
+            }}
+            · {{ TRIGGER_LABELS[detail.trigger_type] }} ·
             {{ formatDuration(detail.started_at, detail.finished_at) }}
           </span>
           <div class="run-toolbar-actions">
             <n-button size="small" @click="scrollToLogs">查看日志</n-button>
-            <n-popconfirm v-if="active" @positive-click="cancel">
+            <n-button
+              v-if="admin && !active && detail.template"
+              size="small"
+              @click="emit('adjust', detail)"
+              >调整参数执行</n-button
+            >
+            <n-popconfirm v-if="active && admin" @positive-click="cancel">
               <template #trigger>
                 <n-button size="small" type="warning">取消任务</n-button>
               </template>
               确认取消该任务？
             </n-popconfirm>
-            <n-button v-else size="small" type="primary" @click="retry">
-              重试
+            <n-button
+              v-else-if="admin"
+              size="small"
+              type="primary"
+              @click="retry"
+            >
+              {{
+                sync && detail.input_snapshot.provider === "inventory"
+                  ? "重新导入"
+                  : "重试"
+              }}
             </n-button>
           </div>
         </div>
@@ -301,27 +362,57 @@ function downloadLog() {
               {{ formatDuration(detail.started_at, detail.finished_at) }}
             </span>
           </div>
-          <div class="kpi">
-            <span class="kpi-label">退出码</span>
-            <span
-              class="kpi-value"
-              :class="{ 'is-ok': detail.exit_code === 0 }"
-            >
-              {{ detail.exit_code ?? "-" }}
-            </span>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">执行阶段</span>
-            <span class="kpi-value">
-              {{ stepSuccess }}<small>/ {{ detail.steps.length }} 成功</small>
-            </span>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">目标主机</span>
-            <span class="kpi-value">
-              {{ detail.target_hosts?.length || 0 }}<small>台</small>
-            </span>
-          </div>
+          <template v-if="periodic">
+            <div class="kpi">
+              <span class="kpi-label">{{
+                detail.engine === "jenkins_logs" ? "处理记录" : "刷新对象"
+              }}</span
+              ><span class="kpi-value">{{
+                detail.summary.processed ?? detail.summary.refreshed ?? "—"
+              }}</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">{{
+                detail.engine === "jenkins_logs" ? "停止归档" : "检查规则"
+              }}</span
+              ><span class="kpi-value">{{
+                detail.summary.unavailable ?? detail.summary.rules ?? "—"
+              }}</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">处理异常</span
+              ><span class="kpi-value">{{ detail.summary.errors ?? "—" }}</span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="kpi">
+              <span class="kpi-label">退出码</span>
+              <span
+                class="kpi-value"
+                :class="{ 'is-ok': detail.exit_code === 0 }"
+              >
+                {{ detail.exit_code ?? "-" }}
+              </span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">执行阶段</span>
+              <span class="kpi-value">
+                {{ stepSuccess }}<small>/ {{ detail.steps.length }} 成功</small>
+              </span>
+            </div>
+            <div class="kpi">
+              <span v-if="sync" class="kpi-label">采集资源</span>
+              <span v-if="sync" class="kpi-value"
+                >{{ detail.summary?.total ?? "—" }}<small>条</small></span
+              >
+              <template v-else>
+                <span class="kpi-label">目标主机</span>
+                <span class="kpi-value">
+                  {{ detail.target_hosts?.length || 0 }}<small>台</small>
+                </span></template
+              >
+            </div>
+          </template>
         </div>
 
         <div class="info-grid">
@@ -329,10 +420,26 @@ function downloadLog() {
             <h3 class="panel-title">运行信息</h3>
             <dl class="dl">
               <div>
+                <dt>工作池</dt>
+                <dd>{{ POOL_LABELS[detail.pool] || detail.pool }}</dd>
+              </div>
+              <div v-if="detail.retry_of">
+                <dt>重试来源</dt>
+                <dd>
+                  <router-link
+                    :to="{
+                      path: '/task/list',
+                      query: { run: detail.retry_of }
+                    }"
+                    >#{{ detail.retry_of }}</router-link
+                  >
+                </dd>
+              </div>
+              <div v-if="!sync && !periodic">
                 <dt>执行版本</dt>
                 <dd class="mono">{{ detail.ref || "-" }}</dd>
               </div>
-              <div>
+              <div v-if="!sync && !periodic">
                 <dt>Commit</dt>
                 <dd class="mono" :title="detail.commit_sha || ''">
                   {{ commitShort }}
@@ -354,7 +461,31 @@ function downloadLog() {
             </div>
           </section>
 
-          <section class="panel">
+          <section v-if="sync" class="panel">
+            <h3 class="panel-title">资产同步</h3>
+            <router-link
+              v-if="detail.sync_run_id"
+              :to="{
+                path: '/cmdb/sync/runs',
+                query: { run: detail.sync_run_id }
+              }"
+              >查看 CMDB 批次 #{{ detail.sync_run_id }} →</router-link
+            >
+            <p class="sync-note">
+              采集成功后可在 CMDB 复核差异。新增与首次关联仍需确认。
+            </p>
+          </section>
+          <section v-else-if="periodic" class="panel">
+            <h3 class="panel-title">执行范围</h3>
+            <p class="sync-note">
+              {{
+                detail.engine === "jenkins_logs"
+                  ? "同步进行中的 Jenkins 构建并分批补录历史日志，已归档或无法匹配的记录会自动跳过。"
+                  : "刷新已启用的监控对象，检查告警规则并发送通知。"
+              }}
+            </p>
+          </section>
+          <section v-else class="panel">
             <h3 class="panel-title">
               目标主机
               <span class="pill"
@@ -376,6 +507,18 @@ function downloadLog() {
           </section>
         </div>
 
+        <details class="panel block parameters" :open="sync || periodic">
+          <summary>
+            执行参数 <span class="pill">{{ params.length }}</span>
+          </summary>
+          <div v-for="[name, value] in params" :key="name" class="param">
+            <span>{{
+              sync || periodic ? parameterLabels[name] || name : name
+            }}</span
+            ><code>{{ display(name, value) }}</code>
+          </div>
+          <div v-if="!params.length" class="empty-hint">暂无执行参数</div>
+        </details>
         <section v-if="detail.artifacts.length" class="panel block">
           <h3 class="panel-title">
             产物 <span class="pill">{{ detail.artifacts.length }}</span>
@@ -429,7 +572,11 @@ function downloadLog() {
               :class="`timeline-item--${STEP_TONE[step.status] || 'neutral'}`"
             >
               <div class="timeline-name">
-                {{ PHASE_LABELS[step.phase] || step.phase }}
+                {{
+                  sync && step.phase === "plan"
+                    ? "采集与比对"
+                    : PHASE_LABELS[step.phase] || step.phase
+                }}
               </div>
               <div class="timeline-meta">
                 退出码 {{ step.exit_code ?? "-" }} · 耗时
@@ -455,6 +602,36 @@ function downloadLog() {
 </template>
 
 <style scoped>
+.parameters summary {
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.param {
+  display: grid;
+  grid-template-columns: minmax(80px, 32%) minmax(0, 1fr);
+  gap: 12px;
+  padding-block: 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--db-border-light);
+}
+
+.param span,
+.sync-note {
+  color: var(--db-text-secondary);
+}
+
+.sync-note {
+  margin-top: 12px;
+  font-size: 12px;
+}
+
+.param code {
+  white-space: pre-wrap;
+}
+
 .drawer-head {
   min-width: 0;
 }
@@ -498,6 +675,7 @@ function downloadLog() {
 
 .run-toolbar-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: center;
   margin-left: auto;

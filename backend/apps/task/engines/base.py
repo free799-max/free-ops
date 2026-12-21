@@ -86,13 +86,10 @@ class ExecutionContext:
         self.logger.system(text)
 
     def check_cancel(self) -> None:
-        if queue.cancel_requested(self.run.id):
-            raise TaskCanceled("任务被取消")
+        if not queue.can_execute(self.run.id, self.run.worker_id):
+            raise TaskCanceled("任务已取消或节点租约已失效")
         if timezone.now() >= self.deadline:
             raise TaskTimeout("任务超过模板超时时间")
-
-    def heartbeat(self) -> None:
-        queue.heartbeat(self.run.id, self.run.worker_id)
 
     def binary(self, name: str, *, extra=()) -> str:
         return resolve_binary(name, extra=extra)
@@ -167,7 +164,6 @@ class CommandRunner:
             thread.start()
 
         canceled = timed_out = False
-        next_heartbeat = time.monotonic() + 5
         deadline = (
             time.monotonic() + timeout if timeout
             else None
@@ -191,9 +187,6 @@ class CommandRunner:
                     self.ctx.system("命令超时，终止进程\n")
                     self._kill(proc)
                     break
-                if time.monotonic() >= next_heartbeat:
-                    self.ctx.heartbeat()
-                    next_heartbeat = time.monotonic() + 5
                 time.sleep(0.5)
         finally:
             for thread in threads:
@@ -207,7 +200,7 @@ class CommandRunner:
             output="".join(self.output),
         )
         if canceled:
-            raise TaskCanceled("任务被取消")
+            raise TaskCanceled("任务已取消或节点租约已失效")
         if timed_out:
             raise TaskTimeout("命令执行超时")
         if exit_code not in allow_exit_codes:

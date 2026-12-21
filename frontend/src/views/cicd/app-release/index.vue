@@ -1798,7 +1798,10 @@ onMounted(() => {
                             </template>
                           </n-button>
                         </template>
-                        {{ rec.log_complete ? "查看已归档日志" : "查看日志" }}
+                        {{
+                          rec.log_unavailable ||
+                          (rec.log_complete ? "查看已归档日志" : "查看日志")
+                        }}
                       </n-tooltip>
                       <n-tooltip v-if="canCancel(rec)" trigger="hover">
                         <template #trigger>

@@ -1,4 +1,6 @@
 import django_filters
+from django.db.models import Count, Q
+from django.utils import timezone
 
 from rest_framework import status, viewsets
 from rest_framework.exceptions import ValidationError
@@ -8,15 +10,17 @@ from rest_framework.response import Response
 
 from .models import (
     TaskEnvironment, TaskInventory, TaskProject, TaskRepository, TaskRun,
-    TaskSchedule, TaskTemplate,
+    TaskSchedule, TaskTemplate, WorkPool,
 )
 from .serializers import (
     TaskEnvironmentSerializer, TaskInventorySerializer, TaskLogSerializer,
     TaskProjectSerializer, TaskRepositorySerializer,
     TaskRunCreateSerializer, TaskRunDetailSerializer, TaskRunSerializer,
-    TaskScheduleSerializer, TaskTemplateSerializer,
+    TaskScheduleSerializer, TaskTemplateSerializer, WorkPoolSerializer,
 )
 from .services import queue
+from .services import periodic
+from .services.workers import OFFLINE_AFTER
 from .services.inventory import (
     TargetValidationError, host_options, validate_target_hosts,
 )
@@ -130,6 +134,40 @@ class TaskTemplateViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
                   status.HTTP_202_ACCEPTED)
 
 
+class WorkPoolViewSet(viewsets.GenericViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = WorkPoolSerializer
+
+    def get_queryset(self):
+        qs = WorkPool.objects.order_by("name").prefetch_related("workers").annotate(
+            queued=Count("runs", filter=Q(runs__status="queued")),
+            running=Count("runs", filter=Q(runs__status__in=queue.ACTIVE_STATUSES)))
+        return qs if self.request.user.is_superuser else qs.filter(pk="default")
+
+    def list(self, request):
+        pools = self.get_queryset()
+        active = TaskRun.objects.filter(pool__in=pools.values("pk"), status__in=queue.ACTIVE_STATUSES)
+        tasks = {}
+        for pool, worker, pk in active.values_list("pool_id", "worker_id", "pk"):
+            tasks.setdefault((pool, worker), []).append(pk)
+        data = self.get_serializer(pools, many=True).data
+        threshold = (timezone.now() - OFFLINE_AFTER).timestamp()
+        for pool, row in zip(pools, data):
+            for worker, entry in zip(pool.workers.all(), row["workers"]):
+                entry["online"] = not worker.stopped_at and worker.heartbeat_at.timestamp() > threshold
+                ids = tasks.get((pool.pk, worker.pk), [])
+                entry["run_ids"] = ids
+                entry["run_id"] = ids[0] if ids else None
+        return ok(data)
+
+    @action(detail=True, methods=["post"], permission_classes=[IsAdminUser])
+    def configure(self, request, pk=None):
+        serializer = self.get_serializer(self.get_object(), data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return ok({"name": pk})
+
+
 class TaskRunFilter(django_filters.FilterSet):
     class Meta:
         model = TaskRun
@@ -139,14 +177,20 @@ class TaskRunFilter(django_filters.FilterSet):
             "engine": ["exact"],
             "status": ["exact"],
             "trigger_type": ["exact"],
+            "pool": ["exact"],
+            "worker_id": ["exact"],
         }
 
 
 class TaskRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
     queryset = TaskRun.objects.select_related(
-        "project", "template", "triggered_by").all()
+        "project", "template", "triggered_by", "sync_run").all()
     filterset_class = TaskRunFilter
     ordering_fields = ["id", "queued_at", "started_at", "finished_at"]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        return qs if self.request.user.is_superuser else qs.filter(pool_id="default")
 
     def get_serializer_class(self):
         if self.action == "retrieve":
@@ -185,6 +229,28 @@ class TaskRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=["post"])
     def retry(self, request, pk=None):
         source = self.get_object()
+        if source.engine in periodic.JOBS:
+            if not source.is_terminal:
+                return fail("请等待任务结束")
+            run = periodic.enqueue(source.engine, timezone.now(), retry_of=source, user=request.user)
+            if not run:
+                return fail("已有同类任务，或当前没有待处理的记录")
+            return ok(TaskRunSerializer(run).data, "重试已入队", status.HTTP_202_ACCEPTED)
+        if source.engine == "cmdb_sync":
+            from apps.cmdb.sync.catalog import SyncError
+            from apps.cmdb.sync.worker import enqueue
+
+            if not source.is_terminal or not hasattr(source, "sync_run"):
+                return fail("请等待当前采集结束")
+            origin = source.sync_run.source
+            rows = request.data.get("rows") if origin.provider == "inventory" else None
+            if origin.provider == "inventory" and not rows:
+                return fail("清单原文未保留，请重新上传")
+            try:
+                batch = enqueue(origin.pk, request.user, rows=rows, retry_of=source)
+            except SyncError as exc:
+                return fail(str(exc))
+            return ok(TaskRunSerializer(batch.task_run).data, "已重新入队", status.HTTP_202_ACCEPTED)
         if source.template is None:
             return fail("任务模板已删除，无法重试")
         try:
@@ -199,7 +265,7 @@ class TaskRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
                 user=request.user,
                 trigger_type="manual",
                 ref=source.ref or None,
-                debug=source.debug,
+                debug=source.debug, retry_of=source,
             )
         except (TargetValidationError, VariableError) as exc:
             return fail(str(exc))

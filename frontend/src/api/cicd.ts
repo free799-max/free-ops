@@ -1446,6 +1446,7 @@ export interface ReleaseRecord {
   jenkins_build_number: number | null;
   /** 控制台日志已完整存入数据库 */
   log_complete: boolean;
+  log_unavailable: string;
   /** 实际传给 Jenkins 的参数快照 */
   params: Record<string, any>;
   message: string;

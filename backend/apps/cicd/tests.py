@@ -1601,6 +1601,58 @@ class ReleaseRecordLogTests(APITestCase):
             plan=self.plan, action="release", tag_branch="v1.0.0",
             triggered_by=self.admin, **kwargs)
 
+    @mock.patch("apps.cicd.jenkins.JenkinsClient")
+    def test_unmatched_archive_is_terminal_everywhere(self, jenkins):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .release_logs import due_records
+
+        history = self.make_record(status="failed", message="手动取消",
+                                   jenkins_build_url="http://jenkins.local/job/a/2/")
+        stale = self.make_record(status="pending", jenkins_queue_url="http://retired.local/queue/item/7/")
+        client = jenkins.return_value
+        client.get_build_status.return_value = {"deploy_id": "other"}
+        call_command("release_log_worker", once=True)
+        for row in (history, stale):
+            row.refresh_from_db()
+            self.assertTrue(row.log_unavailable)
+            self.assertFalse(row.log_complete)
+            self.assertIsNone(row.log_retry_at)
+            self.assertEqual(self.client.get(f"/api/cicd/release-records/{row.pk}/log/").status_code, 400)
+        self.assertEqual((history.status, history.message), ("failed", "手动取消"))
+        self.assertEqual(stale.status, "unknown")
+        self.assertFalse(due_records(timezone.now() + timedelta(days=10)).exists())
+        call_command("release_log_worker", once=True)
+        client.get_build_status.assert_called_once()
+        client.get_queue_item.assert_not_called()
+        client.get_build_log.assert_not_called()
+
+    @mock.patch("apps.cicd.jenkins.JenkinsClient")
+    def test_unified_worker_archives_once_and_skips_missing_log(self, jenkins):
+        from apps.task.services import periodic, queue
+        from apps.task.runner import execute_run
+        from apps.task.models import TaskRun
+        from django.utils import timezone
+
+        record = self.make_record(status="running", jenkins_build_url="http://jenkins.local/job/a/5/")
+        client = jenkins.return_value
+        client.get_build_status.return_value = {"number": 5, "building": False, "result": "SUCCESS"}
+        client.get_build_log.side_effect = JenkinsError("Jenkins 返回 HTTP 404")
+        ids = periodic.schedule(timezone.now())
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(periodic.schedule(timezone.now()), [])
+        task = queue.claim_next("shared", pool="jenkins")
+        self.assertEqual(task.pk, ids[0])
+        execute_run(task.pk, worker_id="shared")
+        task = TaskRun.objects.get(pk=task.pk)
+        record.refresh_from_db()
+        self.assertEqual(task.summary["unavailable"], 1)
+        self.assertEqual(task.status, "success")
+        self.assertTrue(record.log_unavailable)
+        self.assertEqual(record.status, "success")
+        self.assertIsNone(periodic.enqueue("jenkins_logs", timezone.now(), retry_of=task))
+        client.get_build_log.assert_called_once()
+
     def test_log_incremental_and_status_refresh(self):
         record = self.make_record(
             status="running",

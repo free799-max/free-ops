@@ -37,63 +37,37 @@ module.exports = {
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
       merge_logs: true
     },
-    // 持续归档 Jenkins 发布日志，无需用户打开发布详情
+    // 通用 Worker 轮转订阅全部工作池，共享并发上限
     {
-      name: 'free-ops-release-log-worker',
+      name: 'free-ops-worker',
       script: '/usr/bin/bash',
-      args: ['-c', '.venv/bin/python -u manage.py release_log_worker --interval 5'],
+      args: ['-c', 'exec .venv/bin/python -u manage.py task_worker --concurrency 4 --poll 2 --worker-id "$(hostname)-worker"'],
       cwd: '/home/free/code/free-ops/backend',
       interpreter: 'none',
       autorestart: true,
-      watch: false,
-      max_memory_restart: '500M',
-      error_file: './logs/pm2-release-log-worker-error.log',
-      out_file: './logs/pm2-release-log-worker-out.log',
-      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
-      merge_logs: true
-    },
-    // CMDB 资产同步队列与定时调度
-    {
-      name: 'free-ops-cmdb-sync-worker',
-      script: '/usr/bin/bash',
-      args: ['-c', '.venv/bin/python -u manage.py cmdb_sync_worker --interval 5'],
-      cwd: '/home/free/code/free-ops/backend',
-      interpreter: 'none',
-      autorestart: true,
-      watch: false,
-      max_memory_restart: '500M',
-      error_file: './logs/pm2-cmdb-sync-worker-error.log',
-      out_file: './logs/pm2-cmdb-sync-worker-out.log',
-      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
-      merge_logs: true
-    },
-    // 任务执行进程：从数据库队列领取任务并执行（Ansible/Terraform/Helm）
-    {
-      name: 'free-ops-task-worker',
-      script: '/usr/bin/bash',
-      args: ['-c', '.venv/bin/python -u manage.py task_worker --poll 3 --lease 120'],
-      cwd: '/home/free/code/free-ops/backend',
-      interpreter: 'none',
-      autorestart: true,
+      // 给执行中的任务留出收尾时间，异常退出后允许跨过 45 秒的节点心跳窗口。
+      kill_timeout: 30000,
+      restart_delay: 5000,
+      max_restarts: 20,
       watch: false,
       max_memory_restart: '1G',
-      error_file: './logs/pm2-task-worker-error.log',
-      out_file: './logs/pm2-task-worker-out.log',
+      error_file: './logs/pm2-worker-error.log',
+      out_file: './logs/pm2-worker-out.log',
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
       merge_logs: true
     },
-    // 定时任务扫描：把到期的 cron 计划转成待执行任务
+    // 统一调度模板、CMDB 数据源、监控告警和 Jenkins 日志
     {
-      name: 'free-ops-task-schedules',
+      name: 'free-ops-scheduler',
       script: '/usr/bin/bash',
-      args: ['-c', '.venv/bin/python -u manage.py run_schedules --interval 30'],
+      args: ['-c', 'exec .venv/bin/python -u manage.py run_schedules --interval 5'],
       cwd: '/home/free/code/free-ops/backend',
       interpreter: 'none',
       autorestart: true,
       watch: false,
       max_memory_restart: '300M',
-      error_file: './logs/pm2-task-schedules-error.log',
-      out_file: './logs/pm2-task-schedules-out.log',
+      error_file: './logs/pm2-scheduler-error.log',
+      out_file: './logs/pm2-scheduler-out.log',
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
       merge_logs: true
     },
@@ -126,21 +100,7 @@ module.exports = {
       out_file: './logs/pm2-ticket-worker-out.log',
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
       merge_logs: true
-    },
-    // 监控 Worker：刷新监控对象状态、求值告警规则并发送通知
-    {
-      name: 'free-ops-monitor-worker',
-      script: '/usr/bin/bash',
-      args: ['-c', '.venv/bin/python -u manage.py monitor_worker --interval 30'],
-      cwd: '/home/free/code/free-ops/backend',
-      interpreter: 'none',
-      autorestart: true,
-      watch: false,
-      max_memory_restart: '500M',
-      error_file: './logs/pm2-monitor-worker-error.log',
-      out_file: './logs/pm2-monitor-worker-out.log',
-      log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
-      merge_logs: true
     }
-  ]
+  ].filter(app => !['free-ops-workflow-worker', 'free-ops-ticket-worker'].includes(app.name)
+    || process.env.FREE_OPS_EXTRA_WORKERS === '1')
 }

@@ -212,12 +212,49 @@ export interface TaskArtifact {
   created_at: string;
 }
 
+export const RUN_ENGINES = {
+  ...ENGINE_LABELS,
+  cmdb_sync: "资产同步",
+  monitor_check: "监控告警",
+  jenkins_logs: "发布日志"
+};
+export type RunEngine = keyof typeof RUN_ENGINES;
+export const POOL_LABELS: Record<string, string> = {
+  default: "自动化执行",
+  cmdb: "资产同步",
+  monitor: "监控告警",
+  jenkins: "发布日志"
+};
+export interface WorkerNode {
+  worker_id: string;
+  hostname: string;
+  started_at: string;
+  heartbeat_at: string;
+  stopped_at: string | null;
+  online: boolean;
+  run_id: number | null;
+  run_ids: number[];
+  concurrency: number;
+}
+export interface WorkPool {
+  name: string;
+  title: string;
+  paused: boolean;
+  concurrency_limit: number;
+  queued: number;
+  running: number;
+  workers: WorkerNode[];
+}
+
 export interface TaskRun {
+  pool: string;
+  retry_of: number | null;
+  sync_run_id: number | null;
   id: number;
   project: number | null;
   template: number | null;
   template_name: string;
-  engine: TaskEngine | "";
+  engine: RunEngine | "";
   mode: TaskRunMode;
   status: TaskRunStatus;
   trigger_type: TaskTriggerType;
@@ -370,8 +407,15 @@ export const getTaskRunLogs = (id: number, after = 0, limit = 500) =>
 export const cancelTaskRun = (id: number) =>
   http.post<R<TaskRun>, any>(`${base}/runs/${id}/cancel/`);
 
-export const retryTaskRun = (id: number) =>
-  http.post<R<TaskRun>, any>(`${base}/runs/${id}/retry/`);
+export const retryTaskRun = (id: number, rows?: unknown) =>
+  http.post<R<TaskRun>, any>(`${base}/runs/${id}/retry/`, { data: { rows } });
+
+export const getWorkPools = () =>
+  http.get<R<WorkPool[]>, any>(`${base}/pools/`);
+export const configurePool = (
+  name: string,
+  data: { paused?: boolean; concurrency_limit?: number }
+) => http.post<R, any>(`${base}/pools/${name}/configure/`, { data });
 
 // ---------------- 定时任务 ----------------
 

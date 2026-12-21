@@ -5,7 +5,7 @@ from datetime import timedelta
 from django.db import connection, transaction
 from django.utils import timezone
 
-from apps.task.models import TaskLog, TaskRun
+from apps.task.models import TaskLog, TaskRun, WorkPool
 
 from .inventory import normalize_target_hosts
 from .variables import VariableError, build_context, snapshot_context
@@ -14,7 +14,7 @@ ACTIVE_STATUSES = ("preparing", "running")
 
 
 def create_run(template, *, inputs=None, target_hosts=None, mode="apply",
-               user=None, trigger_type="manual", ref=None, debug=False):
+               user=None, trigger_type="manual", ref=None, debug=False, retry_of=None):
     if not template.enabled:
         raise VariableError("任务模板已停用")
     if mode not in dict(TaskRun.MODE_CHOICES):
@@ -35,6 +35,7 @@ def create_run(template, *, inputs=None, target_hosts=None, mode="apply",
         raise VariableError("; ".join(errors))
 
     run = TaskRun.objects.create(
+        retry_of=retry_of,
         project=template.project,
         template=template,
         template_name=template.name,
@@ -51,16 +52,23 @@ def create_run(template, *, inputs=None, target_hosts=None, mode="apply",
     return run
 
 
-def claim_next(worker_id: str, *, lease_seconds: int = 120):
+def claim_next(worker_id: str, *, pool="default", lease_seconds: int = 120):
     now = timezone.now()
     with transaction.atomic():
+        # 持锁时间仅覆盖领取，同一池内多个节点不能同时越过并发上限。
+        work_pool = WorkPool.objects.select_for_update().get(pk=pool)
+        if work_pool.paused:
+            return None
+        if (work_pool.concurrency_limit and
+                work_pool.runs.filter(status__in=ACTIVE_STATUSES).count() >= work_pool.concurrency_limit):
+            return None
         run = (
             TaskRun.objects.select_for_update(skip_locked=True, of=("self",))
             .select_related(
                 "template", "template__environment",
                 "template__repository", "project",
             )
-            .filter(status="queued", available_at__lte=now)
+            .filter(pool_id=pool, status="queued", available_at__lte=now)
             .order_by("available_at", "id")
             .first()
         )
@@ -81,7 +89,7 @@ def claim_next(worker_id: str, *, lease_seconds: int = 120):
 def heartbeat(run_id: int, worker_id: str, *, lease_seconds: int = 120) -> bool:
     now = timezone.now()
     return TaskRun.objects.filter(
-        pk=run_id, worker_id=worker_id, status__in=ACTIVE_STATUSES,
+        pk=run_id, worker_id=worker_id, status__in=ACTIVE_STATUSES, lease_expires_at__gt=now,
     ).update(
         heartbeat_at=now,
         lease_expires_at=now + timedelta(seconds=lease_seconds),
@@ -102,16 +110,17 @@ def reschedule(run_id: int, *, delay_seconds: int = 30, reason: str = ""):
         append_system_log(run_id, f"重新排队：{reason}\n")
 
 
-def mark_running(run_id: int, worker_id: str) -> None:
+def mark_running(run_id: int, worker_id: str) -> bool:
     now = timezone.now()
-    TaskRun.objects.filter(pk=run_id, worker_id=worker_id).update(
+    return TaskRun.objects.filter(pk=run_id, worker_id=worker_id, status="preparing",
+                                  cancel_requested=False, lease_expires_at__gt=now).update(
         status="running", heartbeat_at=now,
-    )
+    ) > 0
 
 
 def finish_run(run_id: int, status: str, *, exit_code=None, summary=None,
                error=""):
-    TaskRun.objects.filter(pk=run_id).update(
+    TaskRun.objects.filter(pk=run_id, status__in=ACTIVE_STATUSES).update(
         status=status,
         exit_code=exit_code,
         summary=summary or {},
@@ -122,46 +131,57 @@ def finish_run(run_id: int, status: str, *, exit_code=None, summary=None,
     )
 
 
-def request_cancel(run_id: int) -> TaskRun | None:
-    run = TaskRun.objects.filter(pk=run_id).first()
+def _stop_sync(run, status, reason):
+    from apps.cmdb.models import SyncRun
+
+    now = timezone.now()
+    SyncRun.objects.filter(task_run=run, status__in=["queued", "running"]).update(
+        status=status, error=reason, finished_at=now, input_rows=[])
+    run.steps.filter(status="running").update(status="failed", error=reason, finished_at=now)
+
+
+@transaction.atomic
+def request_cancel(run_id: int, reason="已取消采集") -> TaskRun | None:
+    run = TaskRun.objects.select_for_update().filter(pk=run_id).first()
     if run is None:
         return None
     if run.is_terminal:
         return run
     now = timezone.now()
-    if run.status == "queued":
+    if run.engine == "cmdb_sync":
+        _stop_sync(run, "cancelled", reason)
+    if run.status == "queued" or run.engine == "cmdb_sync":
         run.status = "canceled"
         run.cancel_requested = True
         run.finished_at = now
-        run.save(update_fields=["status", "cancel_requested", "finished_at"])
+        run.lease_expires_at = None
+        run.save(update_fields=["status", "cancel_requested", "finished_at", "lease_expires_at"])
         return run
     TaskRun.objects.filter(pk=run_id).update(cancel_requested=True)
     run.cancel_requested = True
     return run
 
 
-def cancel_requested(run_id: int) -> bool:
-    return bool(
-        TaskRun.objects.filter(pk=run_id)
-        .values_list("cancel_requested", flat=True).first()
-    )
+def can_execute(run_id: int, worker_id: str) -> bool:
+    return TaskRun.objects.filter(
+        pk=run_id, worker_id=worker_id, status__in=ACTIVE_STATUSES,
+        cancel_requested=False, lease_expires_at__gt=timezone.now(),
+    ).exists()
 
 
+@transaction.atomic
 def reap_expired_leases(*, grace_seconds: int = 0) -> int:
     deadline = timezone.now() - timedelta(seconds=grace_seconds)
-    expired = list(
-        TaskRun.objects.filter(
-            status__in=ACTIVE_STATUSES, lease_expires_at__lt=deadline,
-        ).values_list("id", flat=True)
-    )
-    for run_id in expired:
-        TaskRun.objects.filter(pk=run_id).update(
-            status="failed",
-            error="Worker 租约过期，任务被回收；请检查 Worker 日志后重试",
-            finished_at=timezone.now(),
-            lease_expires_at=None,
-        )
-        append_system_log(run_id, "[ERROR] Worker 租约过期，任务被标记失败\n")
+    expired = TaskRun.objects.select_for_update(skip_locked=True).filter(
+        status__in=ACTIVE_STATUSES, lease_expires_at__lt=deadline)
+    reason = "Worker 租约过期，请检查节点后重试"
+    for run in expired:
+        if run.engine == "cmdb_sync":
+            _stop_sync(run, "failed", reason)
+        else:
+            run.steps.filter(status="running").update(status="failed", error=reason, finished_at=timezone.now())
+        finish_run(run.id, "failed", error=reason)
+        append_system_log(run.id, f"[ERROR] {reason}\n")
     return len(expired)
 
 

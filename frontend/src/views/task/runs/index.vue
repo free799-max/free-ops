@@ -18,11 +18,14 @@ import {
   NTooltip,
   type DataTableColumns
 } from "naive-ui";
+import { useConfirm } from "@/utils/confirm";
 import { message } from "@/utils/message";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import { useUserStoreHook } from "@/store/modules/user";
 import {
-  ENGINE_LABELS,
+  RUN_ENGINES,
+  POOL_LABELS,
+  retryTaskRun,
   ENGINE_TAG_TYPE,
   RUN_MODE_LABELS,
   RUN_STATUS_LABELS,
@@ -31,7 +34,7 @@ import {
   cancelTaskRun,
   taskRuns,
   taskTemplates,
-  type TaskEngine,
+  type RunEngine,
   type TaskRun,
   type TaskRunPrefill,
   type TaskRunStatus,
@@ -47,11 +50,19 @@ defineOptions({ name: "TaskList" });
 
 const route = useRoute();
 const router = useRouter();
+const confirm = useConfirm();
+const poolFilter = ref(
+  typeof route.query.pool === "string" ? route.query.pool : null
+);
+const workerFilter = ref(
+  typeof route.query.worker_id === "string" ? route.query.worker_id : null
+);
 const isAdmin = computed(() => useUserStoreHook().roles.includes("admin"));
 
-const ENGINE_OPTIONS = (Object.keys(ENGINE_LABELS) as TaskEngine[]).map(
-  value => ({ label: ENGINE_LABELS[value], value })
-);
+const ENGINE_OPTIONS = (Object.keys(RUN_ENGINES) as RunEngine[]).map(value => ({
+  label: RUN_ENGINES[value],
+  value
+}));
 
 const STATUS_OPTIONS = (Object.keys(RUN_STATUS_LABELS) as TaskRunStatus[]).map(
   value => ({ label: RUN_STATUS_LABELS[value], value })
@@ -65,7 +76,7 @@ const rows = ref<TaskRun[]>([]);
 const loading = ref(false);
 const projectFilter = ref<number | null>(null);
 const templateFilter = ref<number | null>(null);
-const engineFilter = ref<TaskEngine | null>(null);
+const engineFilter = ref<RunEngine | null>(null);
 const statusFilter = ref<TaskRunStatus | null>(null);
 const triggerFilter = ref<TaskTriggerType | null>(null);
 const templateOptions = ref<Array<{ label: string; value: number }>>([]);
@@ -116,6 +127,8 @@ async function load(silent = false) {
     const res = await taskRuns.list({
       page: pagination.page,
       page_size: pagination.pageSize,
+      pool: poolFilter.value || undefined,
+      worker_id: workerFilter.value || undefined,
       project: projectFilter.value || undefined,
       template: templateFilter.value || undefined,
       engine: engineFilter.value || undefined,
@@ -152,7 +165,42 @@ async function cancel(row: TaskRun) {
   }
 }
 
-async function retry(row: TaskRun) {
+function retry(row: TaskRun) {
+  const sync = row.engine === "cmdb_sync";
+  if (sync && row.input_snapshot.provider === "inventory") {
+    router.push({
+      path: "/cmdb/sync/discovery",
+      query: { source: row.input_snapshot.source_id, retry: row.id }
+    });
+    return;
+  }
+  confirm({
+    title: "重试任务 #" + row.id,
+    content: sync
+      ? "将按数据源当前配置重新采集并生成差异，等待人工确认。"
+      : row.engine === "jenkins_logs"
+        ? "将处理当前到期的发布记录。已归档或无法匹配的历史构建会自动跳过。"
+        : row.engine === "monitor_check"
+          ? "将按当前监控配置刷新状态并重新求值告警，可能发送通知。"
+          : "将沿用本次输入、目标和版本引用，使用当前模板重新执行。请确认可以重复执行。",
+    danger: false,
+    positiveText: "确认重试",
+    onConfirm: async () => {
+      retryLoading.value = true;
+      try {
+        const res = await retryTaskRun(row.id);
+        message("重试已入队", { type: "success" });
+        onRunCreated(res.data);
+      } catch (e) {
+        message((e as Error).message, { type: "error" });
+      } finally {
+        retryLoading.value = false;
+      }
+    }
+  });
+}
+
+async function adjust(row: TaskRun) {
   if (!row.template) {
     message("任务模板已删除，无法重试", { type: "warning" });
     return;
@@ -163,7 +211,11 @@ async function retry(row: TaskRun) {
     runTemplate.value = res.data;
     runInitial.value = {
       mode: row.mode,
-      inputs: row.inputs || {},
+      inputs: Object.fromEntries(
+        Object.entries(row.inputs || {}).filter(
+          ([, v]) => !JSON.stringify(v).includes('"***"')
+        )
+      ),
       targetHosts: row.target_hosts || [],
       ref: row.ref || null,
       debug: row.debug
@@ -230,7 +282,7 @@ const columns = computed<DataTableColumns<TaskRun>>(() => [
       )
   },
   {
-    title: "任务模板",
+    title: "任务名称",
     key: "template_name",
     minWidth: 180,
     ellipsis: { tooltip: true },
@@ -247,9 +299,15 @@ const columns = computed<DataTableColumns<TaskRun>>(() => [
             {
               size: "small",
               bordered: false,
-              type: ENGINE_TAG_TYPE[row.engine]
+              type:
+                row.engine === "cmdb_sync"
+                  ? "warning"
+                  : row.engine === "monitor_check" ||
+                      row.engine === "jenkins_logs"
+                    ? "info"
+                    : ENGINE_TAG_TYPE[row.engine]
             },
-            { default: () => ENGINE_LABELS[row.engine] || row.engine }
+            { default: () => RUN_ENGINES[row.engine] || row.engine }
           )
         : "-"
   },
@@ -257,7 +315,12 @@ const columns = computed<DataTableColumns<TaskRun>>(() => [
     title: "模式",
     key: "mode",
     width: 95,
-    render: row => RUN_MODE_LABELS[row.mode] || row.mode
+    render: row =>
+      row.engine === "cmdb_sync"
+        ? row.mode === "plan"
+          ? "差异预览"
+          : "自动更新"
+        : RUN_MODE_LABELS[row.mode] || row.mode
   },
   {
     title: "状态",
@@ -281,13 +344,28 @@ const columns = computed<DataTableColumns<TaskRun>>(() => [
     render: row => TRIGGER_LABELS[row.trigger_type] || row.trigger_type
   },
   {
-    title: "版本 / Commit",
-    key: "commit_sha",
-    minWidth: 170,
-    render: row => {
-      const commit = row.commit_sha ? row.commit_sha.slice(0, 8) : "";
-      return [row.ref, commit].filter(Boolean).join(" · ") || "-";
-    }
+    title: "工作池 / Worker",
+    key: "worker_id",
+    minWidth: 175,
+    ellipsis: { tooltip: true },
+    render: row =>
+      [POOL_LABELS[row.pool] || row.pool, row.worker_id]
+        .filter(Boolean)
+        .join(" · ")
+  },
+  {
+    title: "执行来源",
+    key: "retry_of",
+    minWidth: 120,
+    ellipsis: { tooltip: true },
+    render: row =>
+      row.retry_of
+        ? "重试 #" + row.retry_of
+        : row.sync_run_id
+          ? "批次 #" + row.sync_run_id
+          : [row.ref, row.commit_sha?.slice(0, 8)]
+              .filter(Boolean)
+              .join(" · ") || "—"
   },
   {
     title: "开始时间",
@@ -334,6 +412,11 @@ const columns = computed<DataTableColumns<TaskRun>>(() => [
 ]);
 
 onMounted(async () => {
+  const id = Number(route.query.run);
+  if (Number.isInteger(id) && id > 0) {
+    detailRunId.value = id;
+    detailVisible.value = true;
+  }
   await loadTaskProjectOptions();
   await loadTemplateOptions();
   const templateQuery = Number(route.query.template);
@@ -342,7 +425,7 @@ onMounted(async () => {
   }
   load();
   refreshTimer = setInterval(() => {
-    if (rows.value.some(row => isRunActive(row.status))) load(true);
+    if (!document.hidden) load(true);
   }, 5000);
 });
 
@@ -418,6 +501,29 @@ function clearTemplateFilter() {
         :options="TRIGGER_OPTIONS"
         @update:value="search"
       />
+      <n-select
+        v-model:value="poolFilter"
+        clearable
+        size="small"
+        placeholder="工作池"
+        style="width: 135px"
+        :options="
+          Object.entries(POOL_LABELS).map(([value, label]) => ({
+            value,
+            label
+          }))
+        "
+        @update:value="search"
+      />
+      <n-tag
+        v-if="workerFilter"
+        closable
+        @close="
+          workerFilter = null;
+          search();
+        "
+        >{{ workerFilter }}</n-tag
+      >
       <n-button size="small" @click="search">刷新</n-button>
     </div>
 
@@ -429,7 +535,7 @@ function clearTemplateFilter() {
       :loading="loading"
       :pagination="pagination"
       :bordered="false"
-      :scroll-x="1300"
+      :scroll-x="1400"
       striped
     />
 
@@ -445,6 +551,7 @@ function clearTemplateFilter() {
       :run-id="detailRunId"
       @updated="load"
       @retry="retry"
+      @adjust="adjust"
     />
   </div>
 </template>

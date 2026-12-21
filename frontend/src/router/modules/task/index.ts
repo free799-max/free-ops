@@ -26,6 +26,12 @@ export default {
       }
     },
     {
+      path: "/task/workers",
+      name: "TaskWorkers",
+      component: () => import("@/views/task/workers/index.vue"),
+      meta: { icon: "ri:server-line", title: "工作池与节点", menuGroup: "执行" }
+    },
+    {
       path: "/task/templates",
       name: "TaskTemplates",
       component: () => import("@/views/task/templates/index.vue"),

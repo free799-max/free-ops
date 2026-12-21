@@ -4,10 +4,11 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     TaskEnvironmentViewSet, TaskInventoryViewSet, TaskProjectViewSet,
     TaskRepositoryViewSet, TaskRunViewSet, TaskScheduleViewSet,
-    TaskTemplateViewSet,
+    TaskTemplateViewSet, WorkPoolViewSet,
 )
 
 router = DefaultRouter()
+router.register("pools", WorkPoolViewSet, basename="task-pool")
 router.register("projects", TaskProjectViewSet, basename="task-project")
 router.register("repositories", TaskRepositoryViewSet,
                 basename="task-repository")

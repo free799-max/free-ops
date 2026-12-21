@@ -170,6 +170,23 @@ class TaskTemplate(models.Model):
         return f"task-template:{self.pk}:{env}"
 
 
+class WorkPool(models.Model):
+    name = models.SlugField(primary_key=True, max_length=64)
+    title = models.CharField(max_length=80)
+    paused = models.BooleanField(default=False)
+    concurrency_limit = models.PositiveSmallIntegerField(default=0, help_text="0 表示共享节点可用并发")
+
+
+class TaskWorker(models.Model):
+    worker_id = models.CharField(max_length=128, primary_key=True)
+    pools = models.ManyToManyField(WorkPool, related_name="workers")
+    concurrency = models.PositiveSmallIntegerField(default=1)
+    hostname = models.CharField(max_length=255)
+    started_at = models.DateTimeField(default=timezone.now)
+    heartbeat_at = models.DateTimeField(default=timezone.now)
+    stopped_at = models.DateTimeField(null=True)
+
+
 class TaskRun(models.Model):
     """一次任务执行，同时作为数据库队列中的一条作业。"""
 
@@ -184,6 +201,8 @@ class TaskRun(models.Model):
         ("webhook", "Git Webhook"), ("api", "API"),
     ]
 
+    pool = models.ForeignKey(WorkPool, on_delete=models.PROTECT, default="default", related_name="runs")
+    retry_of = models.ForeignKey("self", null=True, on_delete=models.SET_NULL, related_name="retries")
     project = models.ForeignKey(
         TaskProject, null=True, on_delete=models.SET_NULL,
         related_name="runs", verbose_name="项目")
@@ -228,7 +247,7 @@ class TaskRun(models.Model):
     class Meta:
         ordering = ["-id"]
         indexes = [
-            models.Index(fields=["status", "available_at"]),
+            models.Index(fields=["pool", "status", "available_at"]),
             models.Index(fields=["template", "queued_at"]),
         ]
         verbose_name = "任务执行"

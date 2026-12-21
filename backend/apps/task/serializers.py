@@ -1,3 +1,5 @@
+import re
+
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -5,7 +7,7 @@ from apps.secret.models import Secret
 
 from .models import (
     TaskArtifact, TaskEnvironment, TaskInventory, TaskLog, TaskProject,
-    TaskRepository, TaskRun, TaskSchedule, TaskStep, TaskTemplate,
+    TaskRepository, TaskRun, TaskSchedule, TaskStep, TaskTemplate, WorkPool, TaskWorker,
 )
 from .services.cron import CronError, next_run_time, validate_cron
 from .services.inventory import (
@@ -137,13 +139,59 @@ class TaskLogSerializer(serializers.ModelSerializer):
         fields = ["seq", "stream", "content", "created_at"]
 
 
+class WorkerSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = TaskWorker
+        fields = ["worker_id", "concurrency", "hostname", "started_at", "heartbeat_at", "stopped_at"]
+
+
+class WorkPoolSerializer(serializers.ModelSerializer):
+    workers = WorkerSerializer(many=True, read_only=True)
+    queued = serializers.IntegerField(read_only=True)
+    running = serializers.IntegerField(read_only=True)
+    concurrency_limit = serializers.IntegerField(min_value=0, max_value=32767, required=False)
+
+    class Meta:
+        model = WorkPool
+        fields = ["name", "title", "paused", "concurrency_limit", "queued", "running", "workers"]
+        read_only_fields = ["name", "title"]
+
+
+PRIVATE_KEY = re.compile(r"password|passwd|secret|token|private[_-]?key|access[_-]?key|api[_-]?key|authorization|credential", re.I)
+
+
+def public_parameters(value, sensitive):
+    if isinstance(value, dict):
+        return {key: "***" if key in sensitive or PRIVATE_KEY.search(key)
+                else public_parameters(item, sensitive) for key, item in value.items()}
+    if isinstance(value, list):
+        return [public_parameters(item, sensitive) for item in value]
+    # 旧模板会把未声明的嵌套参数转换成字符串，命中敏感键时整项遮盖。
+    if isinstance(value, str) and ("secret://" in value.lower() or
+                                  ((":" in value or "=" in value) and PRIVATE_KEY.search(value))):
+        return "***"
+    return value
+
+
 class TaskRunSerializer(serializers.ModelSerializer):
+    sync_run_id = serializers.IntegerField(source="sync_run.pk", read_only=True, default=None)
+
+    def to_representation(self, instance):
+        result = super().to_representation(instance)
+        schema = instance.template.variable_schema if instance.template_id else []
+        sensitive = {item.get("name") for item in schema
+                     if item.get("sensitive") or item.get("type") == "secret"}
+        for field in ("inputs", "input_snapshot"):
+            result[field] = public_parameters(result[field], sensitive)
+        return result
+
+
     class Meta:
         model = TaskRun
         fields = [
             "id", "project", "template", "template_name", "engine", "mode",
             "status", "trigger_type", "triggered_by", "ref", "commit_sha",
-            "inputs", "target_hosts", "input_snapshot", "worker_id",
+            "inputs", "target_hosts", "input_snapshot", "worker_id", "pool", "retry_of", "sync_run_id",
             "cancel_requested", "debug", "exit_code", "summary", "error",
             "queued_at", "started_at", "finished_at",
         ]

@@ -22,7 +22,7 @@ from .models import (
 )
 from .runner import _cleanup_sensitive_files
 from .serializers import TaskRunSerializer
-from .services import queue
+from .services import queue, workers
 from .services.cron import next_run_time, validate_cron
 from .services.inventory import TargetValidationError
 from .services.logs import ANSI_RE, RunLogger
@@ -244,6 +244,96 @@ class ApiTests(TestCase):
         response = self.client.post(f"/api/task/runs/{source.id}/retry/")
         self.assertEqual(response.status_code, 400)
         self.assertIn("不存在", response.json()["message"])
+
+    def test_pool_registration_limits_and_lost_lease(self):
+        worker = workers.register("worker-1", "default")
+        with self.assertRaises(ValueError):
+            workers.register("worker-1", "default")
+        url = "/api/task/pools/default/configure/"
+        self.assertEqual(self.client.post(url, {"paused": True, "concurrency_limit": 1}, format="json").status_code, 200)
+        a, b = [queue.create_run(self.template, target_hosts=[self.target]) for _ in range(2)]
+        self.assertIsNone(queue.claim_next(worker.pk))
+        self.client.post(url, {"paused": False}, format="json")
+        self.assertEqual(queue.claim_next(worker.pk).pk, a.pk)
+        self.assertIsNone(queue.claim_next("other"))
+        self.assertIsNone(queue.claim_next("other", pool="cmdb"))
+        pools = self.client.get("/api/task/pools/").json()["data"]
+        pool = next(p for p in pools if p["name"] == "default")
+        self.assertEqual((pool["queued"], pool["running"]), (1, 1))
+        self.assertTrue(pool["workers"][0]["online"])
+        self.assertEqual(pool["workers"][0]["run_id"], a.pk)
+        TaskRun.objects.filter(pk=a.pk).update(lease_expires_at=dj_timezone.now()-timedelta(minutes=1))
+        self.assertFalse(queue.heartbeat(a.pk, worker.pk))
+        self.assertEqual(queue.reap_expired_leases(), 1)
+        queue.finish_run(a.pk, "success")
+        a.refresh_from_db()
+        self.assertEqual(a.status, "failed")
+        self.assertEqual(queue.claim_next("other").pk, b.pk)
+        workers.pulse(worker, stop=True)
+        self.assertEqual(workers.register("worker-1", "default").pk, worker.pk)
+        self.assertFalse(workers.pulse(worker))
+
+    def test_worker_rotates_pools_and_reports_concurrent_runs(self):
+        from collections import deque
+        from .management.commands.task_worker import claim_fair
+
+        node = workers.register("shared", ["default", "monitor"], concurrency=3)
+        pools = deque(["default", "monitor"])
+        for _ in range(2):
+            queue.create_run(self.template, target_hosts=[self.target])
+        TaskRun.objects.create(pool_id="monitor", engine="monitor_check")
+        runs = [claim_fair(node, pools, 60) for _ in range(3)]
+        self.assertEqual([r.pool_id for r in runs], ["default", "monitor", "default"])
+        data = self.client.get("/api/task/pools/").json()["data"]
+        by_name = {p["name"]: p["workers"] for p in data}
+        self.assertEqual(by_name["monitor"][0]["concurrency"], 3)
+        self.assertCountEqual(by_name["default"][0]["run_ids"], [runs[0].pk, runs[2].pk])
+        self.assertEqual(by_name["monitor"][0]["run_ids"], [runs[1].pk])
+        self.assertFalse(by_name["cmdb"])
+        self.user.is_superuser = False
+        self.assertEqual(self.client.get(f"/api/task/runs/{runs[1].id}/").status_code, 404)
+        self.assertEqual(len(self.client.get("/api/task/pools/").json()["data"]), 1)
+
+    def test_monitor_is_demand_driven_and_can_retry_without_overlap(self):
+        from .services import periodic
+        from .runner import execute_run
+        from .models import WorkPool
+
+        now = dj_timezone.now()
+        self.assertEqual(periodic.schedule(now), [])
+        with mock.patch("apps.monitor.cycle.has_work", return_value=True), mock.patch(
+                "apps.monitor.cycle.refresh_resources", return_value=3), mock.patch(
+                "apps.monitor.cycle.run_once", return_value=dict(rules=2, resolved=0, fired=1, errors=0)):
+            created = periodic.schedule(now)
+            self.assertEqual(len(created), 1)
+            self.assertEqual(periodic.schedule(now + timedelta(minutes=1)), [])
+            WorkPool.objects.filter(pk="monitor").update(paused=True)
+            self.assertIsNone(queue.claim_next("shared", pool="monitor"))
+            WorkPool.objects.filter(pk="monitor").update(paused=False)
+            task = queue.claim_next("shared", pool="monitor")
+            execute_run(task.id, worker_id="shared")
+            task.refresh_from_db()
+            self.assertEqual(task.status, "success")
+            self.assertEqual(task.summary["refreshed"], 3)
+            self.assertEqual(periodic.schedule(now + timedelta(seconds=10)), [])
+            url = f"/api/task/runs/{task.pk}/retry/"
+            self.assertEqual(self.client.post(url).status_code, 202)
+            self.assertEqual(self.client.post(url).status_code, 400)
+            self.assertEqual(task.retries.count(), 1)
+
+    def test_retry_reuses_original_values_without_exposing_them(self):
+        run = queue.create_run(self.template, target_hosts=[self.target], inputs={
+            "X": "visible", "nested": [{"apiKey": "sensitive"}], "hidden": "secret://45"})
+        TaskRun.objects.filter(pk=run.pk).update(status="failed")
+        url = f"/api/task/runs/{run.pk}/"
+        for path in [url, "/api/task/runs/"]:
+            result = self.client.get(path).json()
+            self.assertIn("visible", str(result))
+            self.assertNotIn("sensitive", str(result))
+            self.assertNotIn("secret://45", str(result))
+        retry = self.client.post(url + "retry/").json()["data"]
+        self.assertEqual(retry["retry_of"], run.pk)
+        self.assertEqual(TaskRun.objects.get(pk=retry["id"]).inputs, run.inputs)
 
     def test_schedule_save_and_run_now(self):
         response = self.client.post("/api/task/schedules/", {

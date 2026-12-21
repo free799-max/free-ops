@@ -1,5 +1,6 @@
 """任务执行编排：准备 -> 预检 -> 计划/执行 -> 收尾。"""
 
+import fcntl
 import hashlib
 from datetime import timedelta
 from pathlib import Path
@@ -11,14 +12,14 @@ from apps.task.engines.base import (
     ExecutionContext, TaskCanceled, TaskTimeout,
 )
 from apps.task.models import TaskArtifact, TaskRun, TaskStep
-from apps.task.services import queue
+from apps.task.services import periodic, queue
 from apps.task.services.git import checkout, resolve_commit
 from apps.task.services.logs import RunLogger
 from apps.task.services.secrets import resolve_context
 from apps.task.services.variables import (
     build_context, snapshot_context,
 )
-from apps.task.services.workspace import run_dir
+from apps.task.services.workspace import mirrors_root, run_dir
 
 
 def _start_step(run: TaskRun, phase: str) -> TaskStep:
@@ -87,14 +88,21 @@ def _cleanup_sensitive_files(ctx) -> None:
             pass
 
 
-def execute_run(run_id: int, *, lease_seconds: int = 120) -> None:
+def execute_run(run_id: int, *, worker_id: str) -> None:
     run = (
         TaskRun.objects.select_related(
             "template", "template__project", "template__repository",
             "template__environment", "project",
-        ).filter(pk=run_id).first()
+        ).filter(pk=run_id, worker_id=worker_id, status="preparing", lease_expires_at__gt=timezone.now()).first()
     )
     if run is None:
+        return
+    if run.engine in periodic.JOBS:
+        periodic.execute(run)
+        return
+    if run.engine == "cmdb_sync":
+        from apps.cmdb.sync.worker import execute_sync
+        execute_sync(run)
         return
     template = run.template
     logger = RunLogger(run.id)
@@ -107,9 +115,6 @@ def execute_run(run_id: int, *, lease_seconds: int = 120) -> None:
         logger.system("[ERROR] 任务模板已删除\n")
         logger.close()
         return
-    if not run.worker_id:
-        run.worker_id = "unknown"
-        run.save(update_fields=["worker_id"])
 
     try:
         lock_key = template.resolved_concurrency_key()
@@ -129,14 +134,17 @@ def execute_run(run_id: int, *, lease_seconds: int = 120) -> None:
 
         source = f"task:{run.id}"
         logger.system(f"[STAGE] 准备代码 {repo.git_url}\n")
-        mirror, sha = resolve_commit(
-            repo, run.ref or repo.default_branch, workspace,
-            source=source, ref_policy=template.ref_policy,
-        )
-        repo_root = checkout(
-            repo, sha, workspace / "repo", workspace,
-            source=source, sparse_paths=repo.sparse_paths,
-        )
+        # 同一主机上的并发任务共享 bare 仓库，克隆和更新期间串行访问。
+        with (mirrors_root() / f"{repo.pk}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            mirror, sha = resolve_commit(
+                repo, run.ref or repo.default_branch, workspace,
+                source=source, ref_policy=template.ref_policy,
+            )
+            repo_root = checkout(
+                repo, sha, workspace / "repo", workspace,
+                source=source, sparse_paths=repo.sparse_paths,
+            )
         run.commit_sha = sha
         run.workspace = str(workspace)
         run.save(update_fields=["commit_sha", "workspace"])
@@ -189,7 +197,8 @@ def execute_run(run_id: int, *, lease_seconds: int = 120) -> None:
         engine = get_engine(template.engine)
         logger.system(
             f"[STAGE] {template.engine} 预检\n")
-        queue.mark_running(run.id, run.worker_id)
+        if not queue.mark_running(run.id, run.worker_id):
+            raise TaskCanceled("任务已取消或节点租约已失效")
         engine.preflight(ctx)
 
         if run.mode == "plan":

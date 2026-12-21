@@ -88,4 +88,6 @@ def process_due(now=None, *, limit: int = 50) -> list[int]:
             created.append(run.id)
             schedule.last_run_at = now
             _advance(schedule, now)
+    from apps.cmdb.sync.worker import schedule as schedule_sources
+    created.extend(schedule_sources(now))
     return created

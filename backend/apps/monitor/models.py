@@ -2,7 +2,7 @@
 
 设计要点：
 - 数据源只是"指标/日志在哪里"，凭据通过 secret:// 引用，不落明文；
-- 监控对象（资源）由用户导入/手工登记，状态快照由 monitor_worker 定时刷新，
+- 监控对象（资源）由用户导入/手工登记，状态快照由 任务平台 Worker 定时刷新，
   页面列表不直连 Prometheus，避免打开页面就压垮数据源；
 - 告警规则由平台自己求值，告警事件统一落 MonitorAlert，
   外部 Alertmanager 上报的事件也用同一张表（source=alertmanager）；

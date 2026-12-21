@@ -961,6 +961,7 @@ class ReleaseRecord(models.Model):
         "Jenkins 构建号", null=True, blank=True)
     log_offset = models.PositiveBigIntegerField("Jenkins 日志偏移", default=0)
     log_complete = models.BooleanField("日志已归档", default=False)
+    log_unavailable = models.CharField("日志停止归档原因", max_length=255, blank=True, default="")
     log_retry_at = models.DateTimeField("日志重试时间", null=True, blank=True)
     params = models.JSONField("触发参数快照", default=dict,
                               help_text="实际传给 Jenkins 的参数 {NAME: value}")
