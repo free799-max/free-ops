@@ -442,7 +442,18 @@ class InstanceViewSet(viewsets.ViewSet):
         if (err := self._check_view(request, instance.model)) is not None:
             return err
         readable = perms_svc.readable_field_ids(request.user, instance.model)
-        return ok(self._serialize_many(instance.model, [instance], readable)[0])
+        row = self._serialize_many(instance.model, [instance], readable)[0]
+        if request.user.is_superuser:
+            from .models import SyncDiff
+            latest = SyncDiff.objects.filter(instance=instance, applied=True).select_related(
+                "run__plan__source").order_by("-run_id").first()
+            if latest:
+                row["_asset_sync"] = {
+                    "run": latest.run_id, "source": latest.run.plan.source.name,
+                    "external_id": latest.external_id, "last_seen": latest.run.finished_at,
+                    "management": latest.attrs if latest.kind == "physical_machine" else {},
+                }
+        return ok(row)
 
     def create(self, request):
         model, err = self._get_model(request)

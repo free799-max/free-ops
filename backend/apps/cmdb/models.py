@@ -1,8 +1,10 @@
 import json
+import re
 from datetime import datetime, time
 
 from django.conf import settings
 from django.contrib.postgres.indexes import GinIndex, OpClass
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models.functions import Upper
 from django.utils import timezone
@@ -511,3 +513,131 @@ class InstanceChange(models.Model):
 
     def __str__(self):
         return f"{self.model.code}#{self.instance_id} {self.action}"
+
+
+def split_regions(value):
+    """地域或网络域支持逗号分隔的多个取值，返回去空白后的列表。"""
+    return [r.strip() for r in value.split(",") if r.strip()]
+
+
+def validate_regions(value):
+    regions = split_regions(value)
+    if not regions:
+        raise ValidationError("请至少填写一个地域或网络域")
+    if any(not re.fullmatch(r"[\w-]{1,64}", r) for r in regions):
+        raise ValidationError("地域或网络域仅支持字母、数字、下划线和短横线，多个用英文逗号分隔")
+    if len(set(regions)) != len(regions):
+        raise ValidationError("地域或网络域重复")
+
+
+class SyncSource(models.Model):
+    """一个独立的采集范围。账号和地域不随凭证轮换变化。地域可为逗号分隔的多个。"""
+
+    PROVIDERS = [
+        ("aliyun", "阿里云"), ("tencent", "腾讯云"), ("huawei", "华为云"),
+        ("aws", "AWS"), ("openstack", "OpenStack"), ("inventory", "机房管理清单"), ("netbox", "NetBox"),
+    ]
+    name = models.CharField(max_length=80, unique=True)
+    provider = models.CharField(max_length=16, choices=PROVIDERS)
+    account = models.SlugField(max_length=100, verbose_name="账号、项目或机房")
+    region = models.CharField(max_length=1024, verbose_name="地域或网络域", validators=[validate_regions])
+    endpoint = models.URLField(blank=True)
+    secret = models.ForeignKey("secret.Secret", null=True, blank=True, on_delete=models.SET_NULL)
+    networks = models.JSONField(default=list, blank=True)
+    excluded = models.JSONField(default=list, blank=True)
+    enabled = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(
+            fields=["provider", "account", "region", "endpoint"], name="uniq_cmdb_sync_scope",
+        )]
+
+
+class SyncPlatformMapping(models.Model):
+    """同一接入平台的所有采集范围共用一份字段映射。"""
+
+    provider = models.CharField(max_length=16, choices=SyncSource.PROVIDERS, primary_key=True)
+    mapping = models.JSONField(default=dict, blank=True)
+    target_models = models.JSONField(default=dict, blank=True)
+
+
+class SyncPlan(models.Model):
+    source = models.ForeignKey(SyncSource, on_delete=models.PROTECT)
+    name = models.CharField(max_length=80, unique=True)
+    kinds = models.JSONField(default=list)
+    cron = models.CharField(max_length=100, blank=True)
+    auto_update = models.BooleanField(default=False)
+    enabled = models.BooleanField(default=True)
+    operator = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    next_run = models.DateTimeField(null=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class SyncRun(models.Model):
+    plan = models.ForeignKey(SyncPlan, on_delete=models.PROTECT)
+    operator = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    trigger = models.CharField(max_length=16, default="manual")
+    status = models.CharField(max_length=16, default="queued", db_index=True)
+    revision = models.JSONField(default=dict)
+    input_rows = models.JSONField(default=list)
+    summary = models.JSONField(default=dict)
+    error = models.CharField(max_length=500, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    heartbeat = models.DateTimeField(null=True)
+    finished_at = models.DateTimeField(null=True)
+    confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True,
+                                     on_delete=models.SET_NULL, related_name="+")
+    confirmed_at = models.DateTimeField(null=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(
+            fields=["plan"], condition=models.Q(status__in=["queued", "running"]),
+            name="uniq_active_cmdb_sync_plan",
+        )]
+
+
+class SyncBinding(models.Model):
+    """原生资源身份与 CMDB 实例的稳定映射，保留被手工删除的绑定以便复核。"""
+
+    identity = models.CharField(max_length=640, unique=True)
+    instance = models.OneToOneField(AssetInstance, null=True, on_delete=models.SET_NULL)
+    baseline = models.JSONField(default=dict)
+    last_seen = models.DateTimeField(auto_now=True)
+
+
+class SyncObservation(models.Model):
+    binding = models.ForeignKey(SyncBinding, on_delete=models.CASCADE, related_name="observations")
+    source = models.ForeignKey(SyncSource, on_delete=models.PROTECT)
+    kind = models.CharField(max_length=32)
+    missing_count = models.PositiveIntegerField(default=0)
+    missing_since = models.DateTimeField(null=True)
+    last_run = models.ForeignKey(SyncRun, on_delete=models.PROTECT)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(
+            fields=["binding", "source"], name="uniq_cmdb_sync_observation",
+        )]
+
+
+class SyncDiff(models.Model):
+    run = models.ForeignKey(SyncRun, on_delete=models.CASCADE, related_name="diffs")
+    kind = models.CharField(max_length=32)
+    # 多地域数据源中同一原生 ID 按地域区分，物理机与单地域数据源为空串。
+    region = models.CharField(max_length=64, blank=True, default="")
+    external_id = models.CharField(max_length=255)
+    action = models.CharField(max_length=16)
+    reason = models.CharField(max_length=500, blank=True)
+    instance = models.ForeignKey(AssetInstance, null=True, on_delete=models.SET_NULL)
+    change = models.ForeignKey(InstanceChange, null=True, on_delete=models.SET_NULL)
+    # 只保留白名单属性和受影响的旧值，不保存厂商原始报文。
+    attrs = models.JSONField(default=dict)
+    before = models.JSONField(default=dict)
+    after = models.JSONField(default=dict)
+    version = models.CharField(max_length=64, blank=True)
+    applied = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(
+            fields=["run", "kind", "region", "external_id"], name="uniq_cmdb_sync_diff",
+        )]

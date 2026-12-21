@@ -16,3 +16,5 @@ python-dotenv
 uvicorn[standard]
 httpx
 litellm
+
+-r requirements-cmdb.txt

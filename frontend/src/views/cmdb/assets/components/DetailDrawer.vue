@@ -174,6 +174,48 @@ watch(
                 </n-descriptions-item>
               </n-descriptions>
             </div>
+            <div v-if="instance._asset_sync?.run" class="field-section">
+              <div class="section-title">资产同步</div>
+              <n-descriptions
+                :column="2"
+                size="small"
+                bordered
+                label-placement="left"
+              >
+                <n-descriptions-item label="数据源">{{
+                  instance._asset_sync.source
+                }}</n-descriptions-item>
+                <n-descriptions-item label="外部标识">{{
+                  instance._asset_sync.external_id
+                }}</n-descriptions-item>
+                <n-descriptions-item label="最近采集">{{
+                  dayjs(instance._asset_sync.last_seen).format(
+                    "YYYY-MM-DD HH:mm"
+                  )
+                }}</n-descriptions-item>
+                <n-descriptions-item label="同步批次">
+                  <router-link
+                    :to="{
+                      path: '/cmdb/sync/runs',
+                      query: { run: instance._asset_sync.run }
+                    }"
+                    >#{{ instance._asset_sync.run }}</router-link
+                  >
+                </n-descriptions-item>
+                <n-descriptions-item
+                  v-if="instance._asset_sync.management?.bmc_ip"
+                  label="带外管理地址"
+                >
+                  {{ instance._asset_sync.management.bmc_ip }}
+                </n-descriptions-item>
+                <n-descriptions-item
+                  v-if="instance._asset_sync.management?.bmc_mac"
+                  label="管理口 MAC"
+                >
+                  {{ instance._asset_sync.management.bmc_mac }}
+                </n-descriptions-item>
+              </n-descriptions>
+            </div>
             <div class="field-section">
               <div class="section-title">系统信息</div>
               <n-descriptions

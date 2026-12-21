@@ -5,7 +5,9 @@ import type {
   ModelField,
   ModelFieldGroup
 } from "@/api/cmdb";
-import { useRenderIcon } from "@/components/ReIcon/src/hooks";
+import AddIcon from "~icons/ri/add-line";
+import CloseIcon from "~icons/ri/close-line";
+import CopyIcon from "~icons/ri/file-copy-line";
 import { OP_LABELS } from "../filterUtils";
 
 defineOptions({ name: "QueryBuilder" });
@@ -17,10 +19,6 @@ const props = defineProps<{
 const conditions = defineModel<InstanceFilterCondition[]>("conditions", {
   default: () => []
 });
-
-const AddIcon = useRenderIcon("ri:add-line");
-const CloseIcon = useRenderIcon("ri:close-line");
-const CopyIcon = useRenderIcon("ri:file-copy-line");
 
 const TEXT_OPS = [
   "contains",
@@ -227,6 +225,7 @@ function removeCondition(i: number) {
                 quaternary
                 circle
                 size="tiny"
+                aria-label="复制条件"
                 @click="duplicateCondition(i)"
               >
                 <template #icon><CopyIcon /></template>
@@ -241,6 +240,7 @@ function removeCondition(i: number) {
                 circle
                 size="tiny"
                 type="error"
+                aria-label="删除条件"
                 @click="removeCondition(i)"
               >
                 <template #icon><CloseIcon /></template>

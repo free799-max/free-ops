@@ -1,0 +1,408 @@
+<script setup lang="ts">
+import { platforms } from "./platforms";
+import Tencent from "~icons/ri/cloud-line";
+import Account from "~icons/ri/user-3-line";
+import Location from "~icons/ri/map-pin-line";
+import Key from "~icons/ri/key-2-line";
+import Network from "~icons/ri/node-tree";
+import Edit from "~icons/ri/edit-line";
+import Delete from "~icons/ri/delete-bin-line";
+import Test from "~icons/ri/pulse-line";
+import { useConfirm } from "@/utils/confirm";
+import type { Source } from "@/api/cmdbSync";
+import { categories, categoryOf } from "./filters";
+
+defineProps<{
+  providers: Record<string, string>;
+  sources: Source[];
+  filtered: boolean;
+  working: boolean;
+}>();
+const emit = defineEmits<{
+  edit: [source: Source];
+  test: [id: number];
+  remove: [id: number];
+}>();
+const confirm = useConfirm();
+const categoryLabels = Object.fromEntries(
+  categories.map(c => [c.value, c.label])
+);
+const accountLabels: Record<string, string> = {
+  netbox: "站点",
+  inventory: "机房",
+  openstack: "项目",
+  huawei: "项目"
+};
+function regionList(region: string) {
+  return region
+    .split(",")
+    .map(r => r.trim())
+    .filter(Boolean);
+}
+function regionDisplay(region: string) {
+  const list = regionList(region);
+  if (!list.length) return "—";
+  return list.length > 1 ? `${list[0]} 等 ${list.length} 个` : list[0];
+}
+function remove(source: Source) {
+  confirm({
+    title: "删除数据源",
+    content: "确认删除数据源「" + source.name + "」？",
+    positiveText: "删除",
+    onConfirm: () => emit("remove", source.id)
+  });
+}
+</script>
+
+<template>
+  <n-empty
+    v-if="!sources.length"
+    class="empty"
+    :description="
+      filtered
+        ? '没有符合查询条件的数据源'
+        : '暂无数据源，点击右上角「新建数据源」开始配置'
+    "
+  />
+  <div v-else class="source-grid">
+    <article
+      v-for="source in sources"
+      :key="source.id"
+      :aria-label="source.name"
+      :style="{
+        '--brand': platforms[source.provider]?.color || 'var(--primary)'
+      }"
+    >
+      <header>
+        <svg class="waves" viewBox="0 0 180 84" fill="none" aria-hidden="true">
+          <path
+            v-for="i in 10"
+            :key="i"
+            :d="`M0 ${84 + i * 3} C68 ${70 - i * 5}, 98 ${120 - i * 2}, 184 ${12 + i * 5}`"
+          />
+        </svg>
+        <div class="logo">
+          <component
+            :is="platforms[source.provider]?.icon || Tencent"
+            aria-hidden="true"
+          />
+        </div>
+        <div class="identity">
+          <h3 :title="source.name">{{ source.name }}</h3>
+          <div class="provider">
+            {{ providers[source.provider] || source.provider }}
+            <span>·</span>
+            {{ categoryLabels[categoryOf(source.provider)] }}
+          </div>
+        </div>
+        <span class="status" :class="{ enabled: source.enabled }">
+          {{ source.enabled ? "已启用" : "已停用" }}
+        </span>
+      </header>
+
+      <dl>
+        <dt>
+          <Account aria-hidden="true" />{{
+            accountLabels[source.provider] || "账号"
+          }}
+        </dt>
+        <dd :title="source.account">{{ source.account || "—" }}</dd>
+        <dt>
+          <Location aria-hidden="true" />{{
+            categoryOf(source.provider) === "physical" ? "网络域" : "地域"
+          }}
+        </dt>
+        <dd :title="regionList(source.region).join('、')">
+          {{ regionDisplay(source.region) }}
+        </dd>
+        <template v-if="source.provider !== 'inventory'">
+          <dt><Key aria-hidden="true" />凭证</dt>
+          <dd :title="source.secret_name">
+            {{ source.secret_name || "未绑定" }}
+          </dd>
+        </template>
+        <template v-if="source.networks.length">
+          <dt><Network aria-hidden="true" />授权网段</dt>
+          <dd :title="source.networks.join('、')">
+            {{ source.networks.join("、") }}
+          </dd>
+        </template>
+      </dl>
+
+      <footer>
+        <button
+          v-if="source.provider !== 'inventory'"
+          type="button"
+          :disabled="!source.enabled || working"
+          :aria-label="'测试连接' + source.name"
+          @click="emit('test', source.id)"
+        >
+          <Test aria-hidden="true" />测试连接
+        </button>
+        <button
+          type="button"
+          :aria-label="'编辑' + source.name"
+          @click="emit('edit', source)"
+        >
+          <Edit aria-hidden="true" />编辑
+        </button>
+        <button
+          type="button"
+          class="remove"
+          :disabled="working"
+          :aria-label="'删除' + source.name"
+          @click="remove(source)"
+        >
+          <Delete aria-hidden="true" />删除
+        </button>
+      </footer>
+    </article>
+  </div>
+</template>
+
+<style scoped>
+.empty {
+  padding: 80px 0;
+}
+
+.source-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr));
+  gap: var(--db-gap-card);
+  padding-block: 6px 8px;
+}
+
+article {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  container-type: inline-size;
+  overflow: hidden;
+  background: var(--bg-card);
+  border: 1px solid var(--db-border);
+  border-radius: var(--db-radius-inner);
+  box-shadow: 0 2px 6px rgb(15 23 42 / 4%);
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+
+article:hover,
+article:focus-within {
+  border-color: color-mix(in srgb, var(--brand) 32%, var(--db-border));
+  box-shadow: var(--db-shadow-hover);
+}
+
+header {
+  position: relative;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 18px;
+  overflow: hidden;
+  background: linear-gradient(
+    105deg,
+    color-mix(in srgb, var(--brand) 10%, transparent),
+    color-mix(in srgb, var(--brand) 3%, transparent)
+  );
+  isolation: isolate;
+}
+
+.waves {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: -1;
+  height: 100%;
+  pointer-events: none;
+  mask-image: linear-gradient(to right, transparent, black 90%);
+  stroke: var(--brand);
+  stroke-opacity: 0.16;
+}
+
+.logo {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  color: var(--brand);
+  background: var(--bg-card);
+  border: 1px solid color-mix(in srgb, var(--brand) 14%, transparent);
+  border-radius: 12px;
+  box-shadow: 0 2px 5px rgb(15 23 42 / 5%);
+}
+
+footer svg,
+dt svg {
+  width: 16px;
+  height: 16px;
+}
+
+dt svg {
+  color: var(--db-text-muted);
+}
+
+.logo svg {
+  width: 28px;
+  height: 28px;
+}
+
+.identity {
+  flex: 1;
+  min-width: 0;
+}
+
+h3,
+.provider,
+dd {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+h3 {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 23px;
+  color: var(--text-primary);
+}
+
+.provider {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--db-text-secondary);
+}
+
+.provider span {
+  margin-inline: 3px;
+}
+
+.status {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  align-items: center;
+  align-self: flex-start;
+  padding: 3px 9px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-secondary);
+  background: var(--db-bg-hover);
+  border-radius: var(--db-radius-badge);
+}
+
+.status::before {
+  width: 6px;
+  height: 6px;
+  content: "";
+  background: currentcolor;
+  border-radius: 50%;
+}
+
+.status.enabled {
+  color: #047857;
+  background: #e1f7ef;
+}
+
+.status.enabled::before {
+  background: var(--db-success);
+}
+
+dl {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 10px 12px;
+  padding: 16px 18px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--db-text-body);
+}
+
+dt {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--text-secondary);
+}
+
+footer {
+  display: grid;
+  grid-auto-columns: 1fr;
+  grid-auto-flow: column;
+  margin-top: auto;
+  background: var(--db-bg-inset);
+  border-top: 1px solid var(--db-border-light);
+}
+
+button {
+  position: relative;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 4px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--db-text-body);
+  white-space: nowrap;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  transition:
+    color 0.15s,
+    background-color 0.15s;
+}
+
+button + button::before {
+  position: absolute;
+  left: 0;
+  width: 1px;
+  height: 16px;
+  content: "";
+  background: var(--db-border);
+}
+
+button:focus-visible {
+  outline: 2px solid currentcolor;
+  outline-offset: -2px;
+}
+
+button:disabled {
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+button:is(:hover, :focus-visible):enabled {
+  color: var(--primary);
+  background: var(--primary-light);
+}
+
+.remove:is(:hover, :focus-visible):enabled {
+  color: var(--db-error);
+  background: var(--db-error-soft);
+}
+
+@container (width < 310px) {
+  header,
+  dl {
+    padding-inline: 10px;
+  }
+
+  header {
+    gap: 8px;
+  }
+
+  .logo {
+    width: 38px;
+    height: 38px;
+  }
+
+  button {
+    gap: 4px;
+  }
+}
+</style>

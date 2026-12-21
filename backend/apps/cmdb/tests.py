@@ -201,6 +201,10 @@ class CmdbApiTests(APITestCase):
 
     def test_self_subscribe_and_unsubscribe(self):
         self.login("alice", "pass1234")
+        denied = self.client.post("/api/cmdb/subscriptions/subscribe/",
+                                  {"model": self.vm.id}, format="json")
+        self.assertEqual(denied.status_code, 403)
+        ModelPermission.objects.create(model=self.vm, role=self.ops_role, can_view=True)
         # 自助订阅
         resp = self.client.post("/api/cmdb/subscriptions/subscribe/",
                                 {"model": self.vm.id}, format="json")
@@ -268,7 +272,8 @@ class CmdbApiTests(APITestCase):
                                 {"model": self.pm.id, "user": self.user.id},
                                 format="json")
         self.assertEqual(resp.status_code, 201, resp.data)
-        # 用户与角色二选一校验
+        # 先满足角色查看授权，确保请求进入用户与角色二选一校验。
+        ModelPermission.objects.create(model=self.pm, role=self.ops_role, can_view=True)
         resp = self.client.post(
             "/api/cmdb/subscriptions/",
             {"model": self.pm.id, "user": self.user.id, "role": self.ops_role.id},
