@@ -99,10 +99,16 @@ function remove(source: Source) {
         </div>
         <span
           class="sync-status"
-          :class="{ enabled: source.enabled }"
+          :class="{ enabled: source.enabled && source.template_enabled }"
           role="img"
-          :title="'同步' + (source.enabled ? '已开启' : '已停用')"
-          :aria-label="'同步' + (source.enabled ? '已开启' : '已停用')"
+          :title="
+            '同步' +
+            (source.enabled && source.template_enabled ? '已开启' : '已停用')
+          "
+          :aria-label="
+            '同步' +
+            (source.enabled && source.template_enabled ? '已开启' : '已停用')
+          "
         >
           <Sync aria-hidden="true" />
         </span>
@@ -140,8 +146,14 @@ function remove(source: Source) {
       <footer>
         <button
           type="button"
-          :disabled="!source.enabled || working"
-          :title="!source.enabled ? '请先在编辑中启用同步' : undefined"
+          :disabled="!source.enabled || !source.template_enabled || working"
+          :title="
+            !source.enabled
+              ? '请先在编辑中启用同步'
+              : !source.template_enabled
+                ? '请先启用内部任务模板'
+                : undefined
+          "
           @click="emit('start', source)"
         >
           <Sync aria-hidden="true" />{{

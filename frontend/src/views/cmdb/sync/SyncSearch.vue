@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { actions, statuses, type Source } from "@/api/cmdbSync";
-import { categoryOf, type SyncFilters } from "./filters";
+import { kinds, statuses, type Source } from "@/api/cmdbSync";
+import type { SyncFilters } from "./filters";
 
 const props = defineProps<{
   section: string;
@@ -15,15 +15,17 @@ const defaults: SyncFilters = {
   source: null,
   status: null,
   trigger: null,
-  diff: null,
+  kind: null,
   range: null
 };
 const draft = ref<SyncFilters>({ ...defaults });
 const isSource = props.section === "sources";
-const isReview = props.section === "review";
+const isDiscovery = props.section === "discovery";
 const placeholder = isSource
   ? "名称 / 平台 / 账号 / 地域"
-  : "批次 / 数据源 / 发起人";
+  : isDiscovery
+    ? "名称 / 标识 / 数据源"
+    : "批次 / 数据源 / 发起人";
 const options = (items: Record<string, string>) =>
   Object.entries(items).map(([value, label]) => ({ value, label }));
 const configured = computed(() => new Set(props.sources.map(s => s.provider)));
@@ -31,12 +33,7 @@ const providerOptions = computed(() =>
   options(props.providers).filter(p => configured.value.has(p.value))
 );
 const sourceOptions = computed(() =>
-  props.sources
-    .filter(
-      s =>
-        props.section !== "discovery" || categoryOf(s.provider) === "physical"
-    )
-    .map(s => ({ value: s.id, label: s.name }))
+  props.sources.map(s => ({ value: s.id, label: s.name }))
 );
 const statusOptions = options(statuses);
 const triggerOptions = options({ manual: "手动", cron: "定时" });
@@ -79,16 +76,16 @@ function reset() {
           :options="sourceOptions"
         />
         <n-select
-          v-if="isReview"
-          v-model:value="draft.diff"
+          v-if="isDiscovery"
+          v-model:value="draft.kind"
           size="small"
           clearable
-          placeholder="差异类型"
-          :options="options(actions)"
+          placeholder="资源类型"
+          :options="options(kinds)"
         />
       </template>
       <n-select
-        v-if="!isSource"
+        v-if="!isSource && !isDiscovery"
         v-model:value="draft.trigger"
         size="small"
         clearable
@@ -96,7 +93,7 @@ function reset() {
         :options="triggerOptions"
       />
       <n-select
-        v-if="!isReview && !isSource"
+        v-if="!isSource && !isDiscovery"
         v-model:value="draft.status"
         size="small"
         clearable
@@ -104,7 +101,7 @@ function reset() {
         :options="statusOptions"
       />
       <n-date-picker
-        v-if="!isSource"
+        v-if="!isSource && !isDiscovery"
         v-model:value="draft.range"
         type="daterange"
         size="small"

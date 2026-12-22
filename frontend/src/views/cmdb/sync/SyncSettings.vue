@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, type Component } from "vue";
+import { computed, onMounted, ref, type Component } from "vue";
+import { assetSyncInputs, taskSchedules } from "@/api/task";
 import { kinds, type Source } from "@/api/cmdbSync";
 import Resources from "~icons/ri/stack-line";
 import Schedule from "~icons/ri/time-line";
@@ -16,6 +17,56 @@ import Info from "~icons/ri/information-line";
 const props = defineProps<{ available: string[]; busy: boolean }>();
 const source = defineModel<Source>({ required: true });
 const scheduled = defineModel<boolean>("scheduled", { required: true });
+const scheduleId = ref<number | null>(null);
+const loadingSchedule = ref(false);
+const loadError = ref("");
+
+async function loadSchedule() {
+  if (!source.value.id) return;
+  loadingSchedule.value = true;
+  loadError.value = "";
+  try {
+    const res = await taskSchedules.list({
+      source_id: source.value.id,
+      page: 1,
+      page_size: 1,
+      ordering: "id"
+    });
+    const row = res.data?.list?.[0];
+    scheduleId.value = row?.id || null;
+    scheduled.value = !!row?.enabled;
+    if (row?.cron) source.value.cron = row.cron;
+  } catch (e) {
+    loadError.value = (e as Error).message || "加载定时任务失败";
+  } finally {
+    loadingSchedule.value = false;
+  }
+}
+onMounted(loadSchedule);
+async function saveSchedule(sourceId: number, templateId: number) {
+  if (loadError.value) throw new Error(loadError.value);
+  const cron = (source.value.cron || "").trim();
+  if (scheduleId.value) {
+    await taskSchedules.update(scheduleId.value, {
+      ...(scheduled.value ? { cron, timezone: "Asia/Shanghai" } : {}),
+      enabled: scheduled.value
+    });
+    return;
+  }
+  if (!scheduled.value) return;
+  const res = await taskSchedules.create({
+    template: templateId,
+    name: source.value.name,
+    cron,
+    timezone: "Asia/Shanghai",
+    enabled: true,
+    overlap_policy: "skip",
+    input_overrides: assetSyncInputs(sourceId),
+    target_hosts: []
+  });
+  scheduleId.value = res.data.id;
+}
+defineExpose({ saveSchedule });
 const resourceMeta: Record<string, { icon: Component; description: string }> = {
   cloud_vm: { icon: CloudVm, description: "实例、规格、镜像与网络信息" },
   vpc: { icon: Vpc, description: "网络、网段与路由信息" },
@@ -48,7 +99,6 @@ function setSchedule(enabled: boolean) {
     if (!source.value.cron) source.value.cron = "0 3 * * *";
     return;
   }
-  source.value.cron = "";
   source.value.auto_update = false;
 }
 function toggleKind(value: string) {
@@ -90,10 +140,10 @@ function toggleKind(value: string) {
       </button>
     </div>
     <div v-if="inventory && !netbox" class="scope-note">
-      在数据源卡片或「资产发现」导入清单。依据序列号匹配现有物理机，确认前不会写入资产。
+      在数据源卡片或「资产发现」导入清单。依据序列号匹配物理机：已建档资产自动更新，新设备进入「资产发现」等待导入。
     </div>
     <div v-else-if="netbox" class="scope-note">
-      拉取站点登记的带外管理地址，匹配后需人工确认。
+      拉取站点登记的带外管理地址：已建档物理机自动更新，新设备进入「资产发现」等待导入。
     </div>
     <div
       v-else-if="provider === 'openstack' && source.kinds.includes('vpc')"
@@ -103,29 +153,51 @@ function toggleKind(value: string) {
     </div>
   </section>
 
-  <section
-    v-if="provider !== 'inventory'"
-    class="form-section schedule-section"
-  >
+  <section class="form-section schedule-section">
     <div class="section-title">
       <span class="section-icon"><Schedule aria-hidden="true" /></span>
       <span>执行方式</span>
-      <small>上海时区（UTC+8）</small>
+      <small v-if="provider !== 'inventory'">上海时区（UTC+8）</small>
     </div>
-    <div class="choice-grid" role="radiogroup" aria-label="执行方式">
+    <div class="scope-note">
+      与任务平台「定时任务」维护同一个定时计划，修改后两边同步生效。
+    </div>
+    <div
+      v-if="source.id && !source.template_enabled"
+      class="scope-note warning"
+    >
+      内部任务模板已停用，定时计划不会自动执行。
+    </div>
+    <n-alert
+      v-if="loadError"
+      type="error"
+      class="schedule-alert"
+      :bordered="false"
+    >
+      <div class="alert-row">
+        <span>{{ loadError }}</span>
+        <n-button size="tiny" tertiary @click="loadSchedule">重试</n-button>
+      </div>
+    </n-alert>
+    <div
+      v-if="provider !== 'inventory'"
+      class="choice-grid schedule-mode"
+      role="radiogroup"
+      aria-label="执行方式"
+    >
       <button
         type="button"
         role="radio"
         class="choice-card"
         :class="{ selected: !scheduled }"
         :aria-checked="!scheduled"
-        :disabled="busy"
+        :disabled="busy || loadingSchedule"
         @click="setSchedule(false)"
       >
         <span class="choice-icon"><Manual aria-hidden="true" /></span>
         <span class="choice-copy">
           <strong>手动执行</strong>
-          <small>在数据源卡片点击「同步」</small>
+          <small>按需调用共享模板</small>
         </span>
         <span class="choice-check"><Check aria-hidden="true" /></span>
       </button>
@@ -135,13 +207,13 @@ function toggleKind(value: string) {
         class="choice-card"
         :class="{ selected: scheduled }"
         :aria-checked="scheduled"
-        :disabled="busy"
+        :disabled="busy || loadingSchedule"
         @click="setSchedule(true)"
       >
         <span class="choice-icon"><Cron aria-hidden="true" /></span>
         <span class="choice-copy">
           <strong>定时采集</strong>
-          <small>按 Cron 表达式自动执行</small>
+          <small>使用共享模板创建计划</small>
         </span>
         <span class="choice-check"><Check aria-hidden="true" /></span>
       </button>
@@ -171,16 +243,21 @@ function toggleKind(value: string) {
         </n-input>
       </div>
       <div v-if="!netbox" class="auto-update">
-        <strong>自动更新已绑定资产</strong>
+        <strong>已存在资产自动更新</strong>
         <n-tooltip trigger="hover">
           <template #trigger>
-            <span class="hint-icon" tabindex="0" aria-label="自动更新说明">
+            <span class="hint-icon" tabindex="0" aria-label="资产发现说明">
               <Info aria-hidden="true" />
             </span>
           </template>
-          仅定时采集自动写入无冲突的更新，新增和首次关联仍需确认。
+          开启后同步时自动更新已建档资产；关闭则只采集比对、不改动已有资产。新资源始终在「资产发现」确认导入。
         </n-tooltip>
-        <n-switch v-model:value="source.auto_update" :disabled="busy" />
+        <n-switch
+          v-model:value="source.auto_update"
+          size="small"
+          :disabled="busy"
+          aria-label="已存在资产自动更新"
+        />
       </div>
     </div>
   </section>
@@ -337,6 +414,22 @@ function toggleKind(value: string) {
 .scope-note.warning {
   color: #a16207;
   background: #fffbeb;
+}
+
+.schedule-mode,
+.cron-config {
+  margin-top: 10px;
+}
+
+.schedule-alert {
+  margin-top: 10px;
+}
+
+.alert-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
 }
 
 .cron-config {

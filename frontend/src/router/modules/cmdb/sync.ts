@@ -1,12 +1,10 @@
 import Database from "~icons/ri/database-2-line";
 import Radar from "~icons/ri/radar-line";
-import Diff from "~icons/ri/git-pull-request-line";
 import History from "~icons/ri/history-line";
 
 const entries = [
   ["sources", "CmdbSyncSources", "数据源管理", Database],
   ["discovery", "CmdbDiscovery", "资产发现", Radar],
-  ["review", "CmdbSyncReview", "差异处理", Diff],
   ["runs", "CmdbSyncRuns", "同步记录", History]
 ] as const;
 

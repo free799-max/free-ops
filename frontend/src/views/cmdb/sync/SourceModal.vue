@@ -19,6 +19,8 @@ const show = ref(false);
 const saving = ref(false);
 const tab = ref<"connection" | "sync">("connection");
 const scheduled = ref(true);
+const openSeq = ref(0);
+const syncSettingsRef = ref<InstanceType<typeof SyncSettings> | null>(null);
 const secretEditorShow = ref(false);
 function emptySource(provider: string): Source {
   return {
@@ -36,7 +38,7 @@ function emptySource(provider: string): Source {
       categoryOf(provider) === "physical" ? "physical_machine" : "cloud_vm"
     ],
     cron: provider === "inventory" ? "" : "0 3 * * *",
-    auto_update: false
+    auto_update: provider !== "inventory" && provider !== "netbox"
   };
 }
 const src = ref(emptySource("aliyun"));
@@ -82,7 +84,10 @@ function parseRegions(value: string) {
 }
 const syncError = computed(() => {
   if (!src.value.kinds.length) return "请至少选择一种同步资源";
-  if (scheduled.value && src.value.cron.trim().split(/\s+/).length !== 5)
+  if (
+    scheduled.value &&
+    (src.value.cron || "").trim().split(/\s+/).length !== 5
+  )
     return "请输入五段 Cron 表达式";
   return "";
 });
@@ -110,6 +115,7 @@ const submitted = ref(false);
 function open(item?: Source, pane: "connection" | "sync" = "connection") {
   tab.value = pane;
   submitted.value = false;
+  openSeq.value += 1;
   src.value = item
     ? {
         ...item,
@@ -144,7 +150,7 @@ async function save() {
   saving.value = true;
   try {
     const s = src.value;
-    await syncApi.save({
+    const payload: Source = {
       ...s,
       name: s.name.trim(),
       account: s.account.trim(),
@@ -153,9 +159,32 @@ async function save() {
       secret: s.provider === "inventory" ? null : s.secret,
       networks: physical.value ? s.networks : [],
       excluded: physical.value ? s.excluded : []
-    });
+    };
+    if (s.provider === "inventory" || s.provider === "netbox") {
+      delete payload.auto_update;
+    } else {
+      payload.auto_update = scheduled.value ? !!s.auto_update : false;
+    }
+    if (s.id) {
+      delete payload.cron;
+      try {
+        if (!s.task_template) throw new Error("内部任务模板不可用");
+        await syncSettingsRef.value?.saveSchedule(s.id, s.task_template);
+      } catch (e) {
+        message("定时计划保存失败：" + (e as Error).message, { type: "error" });
+        return;
+      }
+    } else {
+      payload.cron = scheduled.value ? (s.cron || "").trim() : "";
+    }
+    const saved = await syncApi.save(payload);
     show.value = false;
-    message("数据源已保存", { type: "success" });
+    message(
+      s.id
+        ? "数据源已保存"
+        : `数据源已保存，使用模板 ${saved.project_name} / ${saved.template_name}`,
+      { type: "success" }
+    );
     emit("saved");
   } catch (e) {
     message((e as Error).message, { type: "error" });
@@ -319,6 +348,8 @@ async function save() {
     </div>
     <div v-show="tab === 'sync'" class="body">
       <SyncSettings
+        :key="openSeq"
+        ref="syncSettingsRef"
         v-model="src"
         v-model:scheduled="scheduled"
         :available="Object.keys(catalog.provider_fields[src.provider] || {})"

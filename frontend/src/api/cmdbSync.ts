@@ -32,9 +32,12 @@ export type Source = {
   excluded: string[];
   enabled: boolean;
   kinds: string[];
-  cron: string;
-  auto_update: boolean;
-  next_run?: string | null;
+  cron?: string;
+  auto_update?: boolean;
+  task_template?: number | null;
+  template_name?: string;
+  template_enabled?: boolean;
+  project_name?: string;
 };
 export type Run = {
   task_run: number | null;
@@ -42,6 +45,7 @@ export type Run = {
   id: number;
   source: number;
   source_name: string;
+  provider?: string;
   operator_name: string;
   reviewer: string;
   created_at: string;
@@ -79,8 +83,23 @@ export type RunQuery = {
   source?: number | null;
   status?: string | null;
   trigger?: string | null;
-  diff?: string | null;
+  kind?: string | null;
   range?: [number, number] | null;
+};
+export type Discovery = {
+  id: number;
+  run: number;
+  source: number;
+  source_name: string;
+  provider: string;
+  kind: string;
+  region: string;
+  external_id: string;
+  attrs: Record<string, unknown>;
+  after: Record<string, unknown>;
+  reason: string;
+  target_model: string;
+  collected_at: string | null;
 };
 async function call<T>(
   path: string,
@@ -127,19 +146,12 @@ export const syncApi = {
       "sources/" + source + "/test/",
       "post"
     ),
-  preview: (id: number, rows?: unknown) =>
-    call<Run>("sources/" + id + "/preview/", "post", { rows }),
-  runs: (page: number, section: string, filters: RunQuery) => {
-    const params = new URLSearchParams({ page: String(page) });
-    if (section === "review") params.set("pending", "1");
-    if (section === "discovery") params.set("inventory", "1");
-    for (const key of [
-      "keyword",
-      "source",
-      "trigger",
-      "status",
-      "diff"
-    ] as const) {
+  runs: (page: number, filters: RunQuery, pageSize = 20) => {
+    const params = new URLSearchParams({
+      page: String(page),
+      page_size: String(pageSize)
+    });
+    for (const key of ["keyword", "source", "trigger", "status"] as const) {
       if (filters[key]) params.set(key, String(filters[key]));
     }
     if (filters.range) {
@@ -149,14 +161,29 @@ export const syncApi = {
     }
     return call<Page<Run>>("runs/?" + params);
   },
+  discoveries: (page: number, filters: RunQuery, pageSize = 20) => {
+    const params = new URLSearchParams({
+      page: String(page),
+      page_size: String(pageSize)
+    });
+    for (const key of ["keyword", "kind", "source"] as const) {
+      const value = filters[key];
+      if (value) params.set(key, String(value));
+    }
+    return call<Page<Discovery>>("discoveries/?" + params);
+  },
+  importDiscoveries: (ids?: number[]) =>
+    call<{ imported: number; failed: { run: number; error: string }[] }>(
+      "discoveries/import/",
+      "post",
+      ids?.length ? { ids } : {}
+    ),
   run: (id: number) => call<Run>("runs/" + id + "/"),
   diffs: (id: number, page: number, filter: string) =>
     call<Page<Diff>>(
       "runs/" + id + "/diffs/?page=" + page + "&action=" + filter
     ),
-  cancel: (id: number) => call("runs/" + id + "/cancel/", "post"),
-  confirm: (id: number, ids?: number[]) =>
-    call<Run>("runs/" + id + "/confirm/", "post", { ids })
+  cancel: (id: number) => call("runs/" + id + "/cancel/", "post")
 };
 export const kinds: Record<string, string> = {
   cloud_vm: "云主机",
