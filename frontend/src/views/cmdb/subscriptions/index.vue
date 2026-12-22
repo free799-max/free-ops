@@ -23,7 +23,7 @@ import {
   type AssetModel
 } from "@/api/cmdb";
 import { getRoles } from "@/api/system";
-import { refreshAssetMenus } from "@/router/assetsMenu";
+import { groupAssetModels } from "@/utils/assetModels";
 import { modelIconColor } from "../models/modelIcons";
 
 defineOptions({ name: "CmdbSubscriptions" });
@@ -37,35 +37,10 @@ const isAdmin = computed(() => useUserStoreHook().roles.includes("admin"));
 
 const subscribedModels = computed(() => models.value.filter(m => m.subscribed));
 
-/** 已订阅模型按分组展示 */
-const groupedSubscribed = computed(() => {
-  const groups: Array<{ name: string; items: AssetModel[] }> = [];
-  for (const m of subscribedModels.value) {
-    const name = m.group_name || "未分组";
-    let g = groups.find(x => x.name === name);
-    if (!g) {
-      g = { name, items: [] };
-      groups.push(g);
-    }
-    g.items.push(m);
-  }
-  return groups;
-});
-
-/** 全部模型按分组展示 */
-const groupedModels = computed(() => {
-  const groups: Array<{ name: string; items: AssetModel[] }> = [];
-  for (const m of models.value) {
-    const name = m.group_name || "未分组";
-    let g = groups.find(x => x.name === name);
-    if (!g) {
-      g = { name, items: [] };
-      groups.push(g);
-    }
-    g.items.push(m);
-  }
-  return groups;
-});
+const groupedSubscribed = computed(() =>
+  groupAssetModels(subscribedModels.value)
+);
+const groupedModels = computed(() => groupAssetModels(models.value));
 
 async function load() {
   loading.value = true;
@@ -85,7 +60,6 @@ async function subscribe(m: AssetModel) {
     await subscribeModel(m.id);
     message(`已订阅「${m.name}」`, { type: "success" });
     await load();
-    await refreshAssetMenus();
   } catch (e: any) {
     message(e?.message || "订阅失败", { type: "error" });
   } finally {
@@ -99,7 +73,6 @@ async function unsubscribe(m: AssetModel) {
     await unsubscribeModel(m.id);
     message(`已取消订阅「${m.name}」`, { type: "success" });
     await load();
-    await refreshAssetMenus();
   } catch (e: any) {
     message(e?.message || "取消订阅失败", { type: "error" });
   } finally {
@@ -108,7 +81,7 @@ async function unsubscribe(m: AssetModel) {
 }
 
 function goModel(m: AssetModel) {
-  router.push(`/assets/model/${m.code}`);
+  router.push({ name: "AssetModelLink", params: { code: m.code } });
 }
 
 /** 取消订阅按钮的悬浮提示：本人订阅可取消，其余说明原因 */
@@ -124,7 +97,6 @@ function unsubscribeTip(m: AssetModel) {
 const drawerShow = ref(false);
 const drawerModel = ref<AssetModel | null>(null);
 const drawerLoading = ref(false);
-const drawerDirty = ref(false);
 const subRows = ref<any[]>([]);
 const roleList = ref<any[]>([]);
 const roleKeyword = ref("");
@@ -161,7 +133,6 @@ async function loadSubs() {
 async function openManage(m: AssetModel) {
   drawerModel.value = m;
   drawerShow.value = true;
-  drawerDirty.value = false;
   roleKeyword.value = "";
   drawerLoading.value = true;
   try {
@@ -177,12 +148,6 @@ async function openManage(m: AssetModel) {
   }
 }
 
-/** 变更后刷新抽屉与卡片；改动可能影响当前用户菜单，统一刷新 */
-async function afterMutation() {
-  drawerDirty.value = true;
-  await Promise.all([loadSubs(), load()]);
-}
-
 async function toggleRole(role: any, val: boolean) {
   roleToggling.value = role.id;
   try {
@@ -194,17 +159,12 @@ async function toggleRole(role: any, val: boolean) {
       if (row) await deleteSubscription(row.id);
       message(`已取消角色「${role.name}」的订阅`, { type: "success" });
     }
-    await afterMutation();
+    await Promise.all([loadSubs(), load()]);
   } catch (e: any) {
     message(e?.message || "操作失败", { type: "error" });
   } finally {
     roleToggling.value = null;
   }
-}
-
-function onDrawerClose() {
-  // 管理员可能改动了自己所在角色的订阅，关闭时统一刷新动态菜单
-  if (drawerDirty.value) refreshAssetMenus();
 }
 
 // ---------------- 管理员：设置模型默认展示字段 ----------------
@@ -320,7 +280,7 @@ onMounted(load);
       </div>
       <div class="subs-list">
         <template v-if="subscribedModels.length">
-          <div v-for="g in groupedSubscribed" :key="g.name" class="subs-group">
+          <div v-for="g in groupedSubscribed" :key="g.key" class="subs-group">
             <div class="subs-group-name">{{ g.name }}</div>
             <div
               v-for="m in g.items"
@@ -351,7 +311,7 @@ onMounted(load);
         <b>全部模型</b>
       </div>
       <div class="cards-body">
-        <div v-for="g in groupedModels" :key="g.name" class="model-group">
+        <div v-for="g in groupedModels" :key="g.key" class="model-group">
           <div class="group-name">{{ g.name }}</div>
           <div class="card-grid">
             <n-card
@@ -469,11 +429,7 @@ onMounted(load);
       </div>
     </div>
 
-    <n-drawer
-      v-model:show="drawerShow"
-      :width="440"
-      @after-leave="onDrawerClose"
-    >
+    <n-drawer v-model:show="drawerShow" :width="440">
       <n-drawer-content closable>
         <template #header> 订阅管理 - {{ drawerModel?.name ?? "" }} </template>
 
@@ -486,7 +442,7 @@ onMounted(load);
             </template>
             为角色订阅「{{
               drawerModel?.name
-            }}」后，该角色下的所有用户都能查看此模型的数据，模型会出现在他们的「资产数据」菜单中。用户个人的订阅由用户自己在模型订阅页操作，无需在此管理。
+            }}」后，该角色下的所有用户都能查看此模型的数据，模型会出现在「资产数据」页的模型列表中。用户个人的订阅由用户自己在模型订阅页操作，无需在此管理。
           </n-tooltip>
           <n-input
             v-model:value="roleKeyword"

@@ -7,7 +7,6 @@ import { useModuleStoreHook } from "@/store/modules/module";
 import { appModules } from "@/config/modules";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import { usePermissionStoreHook } from "@/store/modules/permission";
-import { modelIconColor } from "@/views/cmdb/models/modelIcons";
 import { h, ref, toRaw, watch, computed, type Component } from "vue";
 import type { MenuOption } from "naive-ui";
 
@@ -26,10 +25,6 @@ import Key from "~icons/ri/key-2-line";
 import Sparkling from "~icons/ri/sparkling-2-line";
 import Database from "~icons/ri/database-2-line";
 import Server from "~icons/ri/server-line";
-import Briefcase from "~icons/ri/briefcase-4-line";
-import Cloud from "~icons/ri/cloud-line";
-import Building from "~icons/ri/building-2-line";
-import Stack from "~icons/ri/stack-line";
 import Refresh from "~icons/ri/refresh-line";
 import Folder from "~icons/ri/folder-3-line";
 import Box from "~icons/ri/box-3-line";
@@ -47,11 +42,6 @@ const groupIcons: Record<string, Component> = {
   模型管理: Database,
   资产同步: Refresh,
   CMDB管理: Server,
-  业务: Briefcase,
-  云资源: Cloud,
-  容器平台: Box,
-  基础设施: Building,
-  中间件: Stack,
   流水线: GitBranch,
   应用: Apps,
   配置: Equalizer,
@@ -107,11 +97,10 @@ function resolvePath(basePath: string, routePath: string): string {
   return basePath ? posix.resolve(basePath, routePath) : routePath;
 }
 
-function renderMenuIcon(icon: any, color?: string): MenuOption["icon"] {
+function renderMenuIcon(icon: any): MenuOption["icon"] {
   if (!icon) return undefined;
   const comp = useRenderIcon(toRaw(icon));
-  // 单色图标用 currentColor 绘制，color 可着色；多色品牌图标自带填充色不受影响
-  return () => h(comp as Component, color ? { style: { color } } : undefined);
+  return () => h(comp as Component);
 }
 
 function buildMenuOption(item: any, basePath = ""): MenuOption {
@@ -134,12 +123,10 @@ function buildMenuOption(item: any, basePath = ""): MenuOption {
 
   keyNodeMap.set(nodePath, node);
   const icon = node.meta?.icon || item.meta?.icon;
-  // 资产模型菜单（meta.modelCode）按图标库的品牌色/配置色着色
-  const color = node.meta?.modelCode ? modelIconColor(icon) : undefined;
   return {
     label: node.meta?.title,
     key: nodePath,
-    icon: renderMenuIcon(icon || Box, color)
+    icon: renderMenuIcon(icon || Box)
   };
 }
 

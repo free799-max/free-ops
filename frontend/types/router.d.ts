@@ -22,8 +22,6 @@ declare global {
     extraIcon?: string | FunctionalComponent;
     /** 是否在菜单中显示（默认`true`）`可选` */
     showLink?: boolean;
-    /** 「资产数据」下按模型生成的动态路由所对应的模型编码 `可选` */
-    modelCode?: string;
     /** 是否显示父级菜单 `可选` */
     showParent?: boolean;
     /** 侧边栏中跳过该层级，其子菜单直接作为模块顶层菜单渲染（用于去掉与模块同名的冗余分组层） `可选` */

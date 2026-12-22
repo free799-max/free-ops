@@ -336,7 +336,7 @@ onMounted(load);
         <template #header> 菜单权限 - {{ drawerRole?.name ?? "" }} </template>
         <p class="drawer-note">
           勾选该角色可见的菜单；全部勾选等同于「全部菜单」。
-          「资产数据」菜单由模型订阅控制，不在此配置。
+          「资产数据」页中可见的模型由订阅控制，不在此配置。
         </p>
         <n-tree
           v-model:checked-keys="checkedKeys"

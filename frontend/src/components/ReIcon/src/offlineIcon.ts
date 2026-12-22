@@ -6,6 +6,7 @@ import { addIcon } from "@iconify/vue/dist/offline";
 import EpHomeFilled from "~icons/ep/home-filled?raw";
 
 // https://icon-sets.iconify.design/ri/?keyword=ri
+import RiArchiveLine from "~icons/ri/archive-line?raw";
 import RiSearchLine from "~icons/ri/search-line?raw";
 import RiInformationLine from "~icons/ri/information-line?raw";
 import RiEyeLine from "~icons/ri/eye-line?raw";
@@ -20,6 +21,7 @@ const icons = [
   // ep 图标集: https://icon-sets.iconify.design/ep/
   ["ep/home-filled", EpHomeFilled],
   // Remix Icon: https://github.com/Remix-Design/RemixIcon
+  ["ri/archive-line", RiArchiveLine],
   ["ri/search-line", RiSearchLine],
   ["ri/information-line", RiInformationLine],
   ["ri/eye-line", RiEyeLine],
