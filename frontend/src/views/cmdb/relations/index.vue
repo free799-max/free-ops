@@ -67,9 +67,13 @@ async function save() {
 }
 
 async function remove(row: ModelRelation) {
-  await deleteRelationDef(row.id);
-  message("已删除", { type: "success" });
-  load();
+  try {
+    await deleteRelationDef(row.id);
+    message("已删除", { type: "success" });
+    load();
+  } catch (e: any) {
+    message(e?.message || "删除失败", { type: "error" });
+  }
 }
 
 const EditIcon = useRenderIcon("ri:edit-2-line");
