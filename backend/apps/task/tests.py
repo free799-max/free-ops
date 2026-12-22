@@ -20,9 +20,9 @@ from .models import (
     TaskEnvironment, TaskLog, TaskProject, TaskRepository, TaskRun,
     TaskSchedule, TaskTemplate,
 )
-from .runner import _cleanup_sensitive_files
+from .runner import _cleanup_sensitive_files, execute_run
 from .serializers import TaskRunSerializer
-from .services import queue, workers
+from .services import internal, queue, workers
 from .services.cron import next_run_time, validate_cron
 from .services.inventory import TargetValidationError
 from .services.logs import ANSI_RE, RunLogger
@@ -200,6 +200,27 @@ class ApiTests(TestCase):
         self.assertEqual(response.status_code, 202)
         self.assertEqual(response.json()["data"]["status"], "queued")
         self.assertEqual(response.json()["data"]["target_hosts"], [self.target])
+
+    def test_shared_internal_template_dispatches_registered_operation(self):
+        template = TaskTemplate.objects.get(engine="internal")
+        url = f"/api/task/templates/{template.pk}/"
+        params = {"module": "Example", "action": "check", "target": "demo"}
+        operation = mock.Mock(pool="default", label="检查", fields=[
+            {"name": "target", "type": "text", "label": "目标"}])
+        operation.prepare.return_value = (params, None)
+        with mock.patch.dict(internal.ACTIONS, {("Example", "check"): operation}):
+            actions = self.client.get(url).json()["data"]["internal_actions"]
+            self.assertIn("Example", {item["module"] for item in actions})
+            response = self.client.post(url+"run/", {"inputs": params}, format="json")
+            self.assertEqual(response.status_code, 202, response.data)
+            run = queue.claim_next("internal-test")
+            self.assertEqual((run.template_id, run.inputs), (template.pk, params))
+            self.assertFalse(hasattr(run, "sync_run"))
+            execute_run(run.pk, worker_id="internal-test")
+            operation.execute.assert_called_once_with(run)
+            queue.request_cancel(run.pk)
+            operation.stop.assert_called_once()
+        self.assertEqual(self.client.post(url+"run/", {"inputs": params}, format="json").status_code, 400)
 
     def test_run_debug_flag_passthrough(self):
         response = self.client.post(

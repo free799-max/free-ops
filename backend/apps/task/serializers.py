@@ -9,11 +9,12 @@ from .models import (
     TaskArtifact, TaskEnvironment, TaskInventory, TaskLog, TaskProject,
     TaskRepository, TaskRun, TaskSchedule, TaskStep, TaskTemplate, WorkPool, TaskWorker,
 )
+from .services import internal
 from .services.cron import CronError, next_run_time, validate_cron
 from .services.inventory import (
     TargetValidationError, normalize_target_hosts, validate_target_hosts,
 )
-from .services.variables import validate_schema
+from .services.variables import VariableError, validate_schema
 
 
 class TaskProjectSerializer(serializers.ModelSerializer):
@@ -74,13 +75,19 @@ class TaskInventorySerializer(serializers.ModelSerializer):
 class TaskTemplateSerializer(serializers.ModelSerializer):
     project_name = serializers.CharField(source="project.name", read_only=True)
     repository_name = serializers.CharField(
-        source="repository.name", read_only=True)
+        source="repository.name", read_only=True, default="")
+    internal_actions = serializers.SerializerMethodField()
+
+    def get_internal_actions(self, obj):
+        return internal.catalog() if obj.engine == "internal" else []
+
     environment_name = serializers.SerializerMethodField()
 
     class Meta:
         model = TaskTemplate
         fields = [
             "id", "project", "project_name", "name", "engine", "repository",
+            "internal_actions",
             "repository_name", "ref_policy", "ref", "entrypoint", "workdir",
             "environment", "environment_name", "variable_schema",
             "engine_options", "timeout_seconds", "concurrency_key", "enabled",
@@ -105,14 +112,27 @@ class TaskTemplateSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
-        repository = attrs.get("repository") or getattr(
-            self.instance, "repository", None)
+        engine = attrs.get("engine", getattr(self.instance, "engine", None))
+        repository = attrs.get("repository", getattr(self.instance, "repository", None))
         project = attrs.get("project") or getattr(self.instance, "project", None)
+        if "sync_source" in self.initial_data:
+            raise serializers.ValidationError("请在运行参数中选择数据源")
+        if self.instance and (self.instance.engine == "internal") != (engine == "internal"):
+            raise serializers.ValidationError("内部任务与代码模板之间不能切换引擎")
+        if engine == "internal":
+            if not self.instance:
+                raise serializers.ValidationError("请使用已有的通用内部任务模板")
+            if set(attrs) - {"project", "name", "enabled", "engine"}:
+                raise serializers.ValidationError("内部任务的模块、操作和参数在执行时指定")
+            return attrs
+        if not repository:
+            raise serializers.ValidationError({"repository": "请选择任务仓库"})
+        if not attrs.get("entrypoint", getattr(self.instance, "entrypoint", "")):
+            raise serializers.ValidationError({"entrypoint": "请填写入口路径"})
         if repository and project and repository.project_id != project.id:
             raise serializers.ValidationError(
                 {"repository": "仓库必须属于同一个项目"})
-        environment = attrs.get("environment") or getattr(
-            self.instance, "environment", None)
+        environment = attrs.get("environment", getattr(self.instance, "environment", None))
         if environment and project and environment.project_id != project.id:
             raise serializers.ValidationError(
                 {"environment": "环境变量集必须属于同一个项目"})
@@ -241,6 +261,13 @@ class TaskScheduleSerializer(serializers.ModelSerializer):
         read_only_fields = ["next_run_at", "last_run_at", "created_by",
                             "created_at", "updated_at"]
 
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get("request")
+        if request and not request.user.is_superuser:
+            fields["template"].queryset = TaskTemplate.objects.exclude(engine="internal")
+        return fields
+
     def validate_cron(self, value):
         errors = validate_cron(value)
         if errors:
@@ -259,6 +286,18 @@ class TaskScheduleSerializer(serializers.ModelSerializer):
             "target_hosts", getattr(self.instance, "target_hosts", []))
         if template is not None:
             request = self.context.get("request")
+            if template.engine == "internal":
+                if not request or not request.user.is_superuser:
+                    raise serializers.ValidationError("仅超级管理员可以管理内部任务计划")
+                params = attrs.get("input_overrides", getattr(self.instance, "input_overrides", {}))
+                try:
+                    internal.resolve(params).validate(params, scheduled=True)
+                except VariableError as exc:
+                    raise serializers.ValidationError({"input_overrides": str(exc)}) from exc
+                if targets:
+                    raise serializers.ValidationError("内部任务不支持目标主机")
+                if attrs.get("overlap_policy", getattr(self.instance, "overlap_policy", "skip")) == "queue":
+                    raise serializers.ValidationError("请使用跳过或取消上一次")
             try:
                 attrs["target_hosts"] = validate_target_hosts(
                     targets, user=getattr(request, "user", None),

@@ -100,9 +100,9 @@ def execute_run(run_id: int, *, worker_id: str) -> None:
     if run.engine in periodic.JOBS:
         periodic.execute(run)
         return
-    if run.engine == "cmdb_sync":
-        from apps.cmdb.sync.worker import execute_sync
-        execute_sync(run)
+    if run.engine == "internal":
+        from .services.internal import resolve
+        resolve(run.inputs).execute(run)
         return
     template = run.template
     logger = RunLogger(run.id)

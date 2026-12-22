@@ -115,7 +115,7 @@ class TaskInventory(models.Model):
 
 class TaskTemplate(models.Model):
     ENGINE_CHOICES = [
-        ("ansible", "Ansible"), ("terraform", "Terraform"),
+        ("ansible", "Ansible"), ("terraform", "Terraform"), ("internal", "内部任务"),
     ]
     REF_POLICY_CHOICES = [
         ("branch", "分支"), ("tag", "Tag"), ("commit", "固定 Commit"),
@@ -128,13 +128,13 @@ class TaskTemplate(models.Model):
     engine = models.CharField("执行引擎", max_length=16,
                               choices=ENGINE_CHOICES)
     repository = models.ForeignKey(
-        TaskRepository, on_delete=models.PROTECT, related_name="templates",
+        TaskRepository, null=True, blank=True, on_delete=models.PROTECT, related_name="templates",
         verbose_name="任务仓库")
     ref_policy = models.CharField("版本策略", max_length=16,
                                   choices=REF_POLICY_CHOICES, default="branch")
     ref = models.CharField("分支/Tag/Commit", max_length=255, default="main")
     entrypoint = models.CharField(
-        "入口", max_length=512,
+        "入口", max_length=512, blank=True,
         help_text="Ansible: playbook 路径；Terraform: 工作目录")
     workdir = models.CharField("仓库内工作目录", max_length=255, blank=True,
                                default="")
@@ -158,6 +158,14 @@ class TaskTemplate(models.Model):
     class Meta:
         ordering = ["project_id", "name"]
         unique_together = ("project", "name")
+        constraints = [models.CheckConstraint(
+            condition=(
+                models.Q(engine="internal", repository__isnull=True)
+                | models.Q(engine__in=["ansible", "terraform"], repository__isnull=False)
+            ), name="task_template_engine_source",
+        ), models.UniqueConstraint(
+            fields=["engine"], condition=models.Q(engine="internal"), name="one_internal_task_template",
+        )]
         verbose_name = "任务模板"
 
     def __str__(self):
@@ -339,7 +347,7 @@ class TaskSchedule(models.Model):
     template = models.ForeignKey(TaskTemplate, on_delete=models.CASCADE,
                                  related_name="schedules", verbose_name="模板")
     name = models.CharField("计划名称", max_length=128, blank=True, default="")
-    cron = models.CharField("Cron", max_length=64,
+    cron = models.CharField("Cron", max_length=100,
                             help_text="5 段 cron：分 时 日 月 周")
     timezone = models.CharField("时区", max_length=64,
                                 default=settings.TIME_ZONE)

@@ -5,16 +5,19 @@ from datetime import timedelta
 from django.db import connection, transaction
 from django.utils import timezone
 
-from apps.task.models import TaskLog, TaskRun, WorkPool
+from apps.task.models import TaskLog, TaskRun, TaskTemplate, WorkPool
 
+from . import internal
 from .inventory import normalize_target_hosts
 from .variables import VariableError, build_context, snapshot_context
 
 ACTIVE_STATUSES = ("preparing", "running")
 
 
+@transaction.atomic
 def create_run(template, *, inputs=None, target_hosts=None, mode="apply",
-               user=None, trigger_type="manual", ref=None, debug=False, retry_of=None):
+               user=None, trigger_type="manual", ref=None, debug=False, retry_of=None,
+               rows=None, cron=""):
     if not template.enabled:
         raise VariableError("任务模板已停用")
     if mode not in dict(TaskRun.MODE_CHOICES):
@@ -23,18 +26,33 @@ def create_run(template, *, inputs=None, target_hosts=None, mode="apply",
     target_hosts = normalize_target_hosts(
         target_hosts, required=template.engine == "ansible")
     inputs = inputs or {}
-    builtins = {
-        "TASK_PROJECT": template.project.name,
-        "TASK_TEMPLATE": template.name,
-        "TASK_ENGINE": template.engine,
-        "TASK_MODE": mode,
-    }
-    context, sensitive, errors = build_context(
-        template, inputs, builtins=builtins)
-    if errors:
-        raise VariableError("; ".join(errors))
+    pool_id, attach = "default", None
+    if template.engine == "internal":
+        if not user or not user.is_active or not user.is_superuser:
+            raise VariableError("内部任务仅允许有效的超级管理员执行")
+        if mode != "apply" or target_hosts or ref or debug:
+            raise VariableError("内部任务仅支持按输入参数执行")
+        template = TaskTemplate.objects.select_for_update(of=("self",)).select_related("project").filter(
+            pk=template.pk, engine="internal", enabled=True).first()
+        if not template:
+            raise VariableError("任务模板已停用或已删除")
+        handler = internal.resolve(inputs)
+        pool_id = handler.pool
+        snapshot, attach = handler.prepare(inputs, user, trigger_type, rows, cron)
+    else:
+        builtins = {
+            "TASK_PROJECT": template.project.name,
+            "TASK_TEMPLATE": template.name,
+            "TASK_ENGINE": template.engine,
+            "TASK_MODE": mode,
+        }
+        context, sensitive, errors = build_context(template, inputs, builtins=builtins)
+        if errors:
+            raise VariableError("; ".join(errors))
+        snapshot = snapshot_context(context, sensitive)
 
     run = TaskRun.objects.create(
+        pool_id=pool_id,
         retry_of=retry_of,
         project=template.project,
         template=template,
@@ -46,9 +64,11 @@ def create_run(template, *, inputs=None, target_hosts=None, mode="apply",
         ref=ref or template.ref,
         inputs=inputs,
         target_hosts=target_hosts,
-        input_snapshot=snapshot_context(context, sensitive),
+        input_snapshot=snapshot,
         debug=debug,
     )
+    if attach:
+        attach(run)
     return run
 
 
@@ -131,15 +151,6 @@ def finish_run(run_id: int, status: str, *, exit_code=None, summary=None,
     )
 
 
-def _stop_sync(run, status, reason):
-    from apps.cmdb.models import SyncRun
-
-    now = timezone.now()
-    SyncRun.objects.filter(task_run=run, status__in=["queued", "running"]).update(
-        status=status, error=reason, finished_at=now, input_rows=[])
-    run.steps.filter(status="running").update(status="failed", error=reason, finished_at=now)
-
-
 @transaction.atomic
 def request_cancel(run_id: int, reason="已取消采集") -> TaskRun | None:
     run = TaskRun.objects.select_for_update().filter(pk=run_id).first()
@@ -148,9 +159,9 @@ def request_cancel(run_id: int, reason="已取消采集") -> TaskRun | None:
     if run.is_terminal:
         return run
     now = timezone.now()
-    if run.engine == "cmdb_sync":
-        _stop_sync(run, "cancelled", reason)
-    if run.status == "queued" or run.engine == "cmdb_sync":
+    if run.engine == "internal":
+        internal.resolve(run.inputs).stop(run, True, reason)
+    if run.status == "queued" or run.engine == "internal":
         run.status = "canceled"
         run.cancel_requested = True
         run.finished_at = now
@@ -176,8 +187,8 @@ def reap_expired_leases(*, grace_seconds: int = 0) -> int:
         status__in=ACTIVE_STATUSES, lease_expires_at__lt=deadline)
     reason = "Worker 租约过期，请检查节点后重试"
     for run in expired:
-        if run.engine == "cmdb_sync":
-            _stop_sync(run, "failed", reason)
+        if run.engine == "internal":
+            internal.resolve(run.inputs).stop(run, False, reason)
         else:
             run.steps.filter(status="running").update(status="failed", error=reason, finished_at=timezone.now())
         finish_run(run.id, "failed", error=reason)

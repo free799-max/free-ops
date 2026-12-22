@@ -94,6 +94,15 @@ class TaskTemplateViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
     filterset_fields = ["project", "engine", "enabled", "repository"]
     search_fields = ["name", "entrypoint"]
 
+    def get_queryset(self):
+        qs = super().get_queryset()
+        return qs if self.request.user.is_superuser else qs.exclude(engine="internal")
+
+    def perform_destroy(self, instance):
+        if instance.engine == "internal":
+            raise ValidationError("内部任务共用此模板，可停用或编辑，不能删除")
+        instance.delete()
+
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user)
 
@@ -127,6 +136,7 @@ class TaskTemplateViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
                 trigger_type="manual",
                 ref=payload.validated_data.get("ref") or None,
                 debug=payload.validated_data.get("debug", False),
+                rows=request.data.get("rows"),
             )
         except (TargetValidationError, VariableError) as exc:
             return fail(str(exc))
@@ -190,7 +200,7 @@ class TaskRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
-        return qs if self.request.user.is_superuser else qs.filter(pool_id="default")
+        return qs if self.request.user.is_superuser else qs.filter(pool_id="default").exclude(engine="internal")
 
     def get_serializer_class(self):
         if self.action == "retrieve":
@@ -236,21 +246,11 @@ class TaskRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
             if not run:
                 return fail("已有同类任务，或当前没有待处理的记录")
             return ok(TaskRunSerializer(run).data, "重试已入队", status.HTTP_202_ACCEPTED)
-        if source.engine == "cmdb_sync":
-            from apps.cmdb.sync.catalog import SyncError
-            from apps.cmdb.sync.worker import enqueue
-
-            if not source.is_terminal or not hasattr(source, "sync_run"):
-                return fail("请等待当前采集结束")
-            origin = source.sync_run.source
-            rows = request.data.get("rows") if origin.provider == "inventory" else None
-            if origin.provider == "inventory" and not rows:
-                return fail("清单原文未保留，请重新上传")
-            try:
-                batch = enqueue(origin.pk, request.user, rows=rows, retry_of=source)
-            except SyncError as exc:
-                return fail(str(exc))
-            return ok(TaskRunSerializer(batch.task_run).data, "已重新入队", status.HTTP_202_ACCEPTED)
+        sync = hasattr(source, "sync_run")
+        if sync and not source.is_terminal:
+            return fail("请等待当前采集结束")
+        if sync and source.sync_run.source.provider == "inventory" and not request.data.get("rows"):
+            return fail("清单原文未保留，请重新上传")
         if source.template is None:
             return fail("任务模板已删除，无法重试")
         try:
@@ -261,11 +261,11 @@ class TaskRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
                 source.template,
                 inputs=source.inputs or {},
                 target_hosts=target_hosts,
-                mode=source.mode,
+                mode="apply" if sync else source.mode,
                 user=request.user,
                 trigger_type="manual",
                 ref=source.ref or None,
-                debug=source.debug, retry_of=source,
+                debug=source.debug, retry_of=source, rows=request.data.get("rows"),
             )
         except (TargetValidationError, VariableError) as exc:
             return fail(str(exc))
@@ -273,15 +273,41 @@ class TaskRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
                   status.HTTP_202_ACCEPTED)
 
 
+class TaskScheduleFilter(django_filters.FilterSet):
+    source_id = django_filters.NumberFilter(method="filter_source")
+
+    def filter_source(self, qs, name, value):
+        from apps.cmdb.sync.tasks import AssetSync
+        return qs.filter(template__engine="internal", input_overrides=AssetSync.inputs(int(value)))
+
+    class Meta:
+        model = TaskSchedule
+        fields = ["template", "enabled"]
+
+
 class TaskScheduleViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
     queryset = TaskSchedule.objects.select_related(
         "template", "created_by").all()
     serializer_class = TaskScheduleSerializer
-    filterset_fields = ["template", "enabled"]
-    search_fields = ["name", "cron"]
+    filterset_class = TaskScheduleFilter
+    search_fields = ["name", "cron", "template__name"]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        return qs if self.request.user.is_superuser else qs.exclude(template__engine="internal")
 
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user)
+
+    def perform_update(self, serializer):
+        template = serializer.validated_data.get("template", serializer.instance.template)
+        if template.engine == "internal":
+            owner = serializer.instance.created_by
+            if not owner or not owner.is_active or not owner.is_superuser:
+                # 旧执行身份已失效时，由重新保存计划的超级管理员接管。
+                serializer.save(created_by=self.request.user)
+                return
+        serializer.save()
 
     @action(detail=True, methods=["post"])
     def run_now(self, request, pk=None):

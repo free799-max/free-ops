@@ -7,7 +7,8 @@ from django.utils import timezone
 
 from apps.task.models import TaskRun, TaskSchedule
 
-from . import queue
+from . import internal, queue
+from .variables import VariableError
 from .cron import CronError, next_run_time
 from .inventory import validate_target_hosts
 
@@ -48,7 +49,7 @@ def process_due(now=None, *, limit: int = 50) -> list[int]:
                 .filter(pk=schedule_id)
                 .first()
             )
-            if schedule is None or schedule.next_run_at is None:
+            if schedule is None or not schedule.enabled or schedule.next_run_at is None:
                 continue
             if schedule.next_run_at > now:
                 continue
@@ -57,8 +58,24 @@ def process_due(now=None, *, limit: int = 50) -> list[int]:
             if not template.enabled:
                 _advance(schedule, now)
                 continue
-
             active = _active_runs(template.id)
+            if template.engine == "internal":
+                params = schedule.input_overrides
+                try:
+                    user = schedule.created_by
+                    if not user or not user.is_active or not user.is_superuser:
+                        raise VariableError("执行账号不可用")
+                    if not internal.resolve(params).schedule_ready(params):
+                        _advance(schedule, now)
+                        continue
+                except VariableError as exc:
+                    schedule.enabled = False
+                    schedule.next_run_at = None
+                    schedule.save(update_fields=["enabled", "next_run_at"])
+                    logger.warning("内部任务计划 %s 已停用，%s", schedule.id, exc)
+                    continue
+                # 共享模板按实际操作和参数隔离重叠策略。
+                active = active.filter(inputs=params)
             if active.exists() and schedule.overlap_policy == "skip":
                 schedule.last_run_at = now
                 _advance(schedule, now)
@@ -77,7 +94,7 @@ def process_due(now=None, *, limit: int = 50) -> list[int]:
                     target_hosts=target_hosts,
                     mode="apply",
                     user=schedule.created_by,
-                    trigger_type="schedule",
+                    trigger_type="schedule", cron=schedule.cron,
                 )
             except Exception:
                 logger.exception("任务计划 %s 创建任务失败", schedule.id)
@@ -88,6 +105,4 @@ def process_due(now=None, *, limit: int = 50) -> list[int]:
             created.append(run.id)
             schedule.last_run_at = now
             _advance(schedule, now)
-    from apps.cmdb.sync.worker import schedule as schedule_sources
-    created.extend(schedule_sources(now))
     return created
