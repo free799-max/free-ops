@@ -719,15 +719,6 @@ const runColumns = computed<DataTableColumns<Run>>(() => [
           <div style="max-width: 320px; line-height: 1.7">
             汇总各数据源同步发现、尚未写入 CMDB
             的新资源。已存在的资产会在同步时自动更新；核对后可一键导入，也可从机房清单导入物理机。
-            <div v-if="!inventorySources.length">
-              <n-button
-                size="tiny"
-                text
-                type="primary"
-                @click="router.push('/cmdb/sync/sources')"
-                >配置并启用清单数据源 →</n-button
-              >
-            </div>
           </div>
         </n-tooltip>
       </n-space>
@@ -948,9 +939,19 @@ const runColumns = computed<DataTableColumns<Run>>(() => [
 .info-tip {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  height: 28px;
   font-size: 17px;
+  line-height: 1;
+  vertical-align: middle;
   color: var(--text-secondary);
   cursor: help;
+}
+
+.info-tip svg {
+  display: block;
+  width: 17px;
+  height: 17px;
 }
 
 .info-tip:hover {

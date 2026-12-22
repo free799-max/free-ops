@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from "vue";
+import { computed, h, onMounted, ref } from "vue";
 import { useRoute } from "vue-router";
 import dayjs from "dayjs";
 import {
@@ -9,7 +9,10 @@ import {
   NTooltip,
   type DataTableColumns
 } from "naive-ui";
-import { useRenderIcon } from "@/components/ReIcon/src/hooks";
+import DetailIcon from "~icons/ri/eye-line";
+import RelationIcon from "~icons/ri/node-tree";
+import DeleteIcon from "~icons/ri/delete-bin-6-line";
+import FilterIcon from "~icons/ri/filter-3-line";
 import JsonEditor from "@/components/JsonEditor/index.vue";
 import { message } from "@/utils/message";
 import { hasPerms } from "@/utils/auth";
@@ -24,6 +27,7 @@ import {
   type InstanceRow,
   type ModelField
 } from "@/api/cmdb";
+import ModelNavigation from "./components/ModelNavigation.vue";
 import InstanceForm from "./components/InstanceForm.vue";
 import DetailDrawer from "./components/DetailDrawer.vue";
 import QueryBuilder from "./components/QueryBuilder.vue";
@@ -33,7 +37,8 @@ import { fmtCell } from "./fieldFormat";
 defineOptions({ name: "CmdbAssets" });
 
 const route = useRoute();
-const models = ref<AssetModel[]>([]);
+const subscribedModels = ref<AssetModel[]>([]);
+const modelsError = ref("");
 const currentModel = ref<AssetModel | null>(null);
 const rows = ref<InstanceRow[]>([]);
 const total = ref(0);
@@ -54,9 +59,17 @@ const appliedCount = computed(() => appliedSpec.value?.conditions.length ?? 0);
 
 /** 查询条件表达式：弹层打开时实时跟随编辑中的条件，关闭后显示已生效条件 */
 const appliedText = computed(() => {
-  const conds = filterOpen.value
-    ? filterConditions.value.filter(c => c.field && c.op)
+  const list = filterOpen.value
+    ? filterConditions.value
     : (appliedSpec.value?.conditions ?? []);
+  const conds = list.filter(
+    c =>
+      c.field &&
+      c.op &&
+      (c.op === "empty" ||
+        c.op === "not_empty" ||
+        (c.value !== null && c.value !== undefined && c.value !== ""))
+  );
   return conds
     .map((c, i) => {
       const parts = [];
@@ -66,9 +79,6 @@ const appliedText = computed(() => {
     })
     .join("；");
 });
-
-// 已订阅的模型才有数据查看权
-const subscribedModels = computed(() => models.value.filter(m => m.subscribed));
 
 // 当前模型中启用状态的字段，以及用户勾选要展示的字段编码
 const activeFields = computed<ModelField[]>(
@@ -110,16 +120,18 @@ function onColsUpdate(codes: string[]) {
   const added = activeFields.value
     .map(f => f.code)
     .filter(c => codes.includes(c) && !kept.includes(c));
-  selectedFieldCodes.value = [...kept, ...added];
+  saveSelectedFields([...kept, ...added]);
 }
 
-watch(selectedFieldCodes, codes => {
+// 切换模型时仅恢复列设置，避免把模型的默认列覆盖为个人偏好。
+function saveSelectedFields(codes: string[]) {
+  selectedFieldCodes.value = codes;
   if (!currentModel.value) return;
   localStorage.setItem(
     fieldColsStorageKey(currentModel.value.code),
     JSON.stringify(codes)
   );
-});
+}
 
 const dialogVisible = ref(false);
 const dialogTitle = ref("新增");
@@ -133,40 +145,42 @@ const detailTab = ref<"data" | "relation">("data");
 
 async function loadModels() {
   modelsLoading.value = true;
+  modelsError.value = "";
   try {
     const res = await getModels();
-    models.value = res.data || [];
-    applyRouteModel();
-    if (!currentModel.value && subscribedModels.value.length) {
-      selectModel(subscribedModels.value[0]);
-    }
+    subscribedModels.value = (res.data || []).filter(m => m.subscribed);
+    const { code, groupId } = route.redirectedFrom?.params ?? {};
+    const model =
+      subscribedModels.value.find(m =>
+        code ? m.code === code : String(m.group ?? "ungrouped") === groupId
+      ) ?? subscribedModels.value[0];
+    if (model) selectModel(model);
+  } catch (e: any) {
+    modelsError.value = e?.message || "模型加载失败";
   } finally {
     modelsLoading.value = false;
   }
 }
 
-/** 从「资产数据」菜单进入时，按路由 meta.modelCode 预选对应模型 */
-function applyRouteModel() {
-  const code = route.meta?.modelCode as string | undefined;
-  if (!code || currentModel.value?.code === code) return;
-  const m = models.value.find(x => x.code === code);
-  if (m) selectModel(m);
-}
-
-watch(() => route.meta?.modelCode, applyRouteModel);
-
 function selectModel(m: AssetModel) {
+  if (currentModel.value?.id === m.id) return;
   currentModel.value = m;
+  rows.value = [];
+  total.value = 0;
   page.value = 1;
   search.value = "";
+  filterOpen.value = false;
   filterConditions.value = [];
   appliedSpec.value = null;
   initSelectedFields(m);
   loadRows();
 }
 
+// 快速切换模型或翻页时，只有最后一次请求可以更新当前表格。
+let requestId = 0;
 async function loadRows() {
   if (!currentModel.value) return;
+  const id = ++requestId;
   loading.value = true;
   loadError.value = "";
   try {
@@ -178,14 +192,30 @@ async function loadRows() {
         ? JSON.stringify(appliedSpec.value)
         : undefined
     });
+    if (id !== requestId) return;
     rows.value = res.data.list;
     total.value = res.data.total;
   } catch (e: any) {
+    if (id !== requestId) return;
     rows.value = [];
     total.value = 0;
     loadError.value = e?.message || "加载失败";
   } finally {
-    loading.value = false;
+    if (id === requestId) loading.value = false;
+  }
+}
+
+function searchRows() {
+  page.value = 1;
+  loadRows();
+}
+
+function onFilterShow(show: boolean) {
+  filterOpen.value = show;
+  if (show) {
+    filterConditions.value = appliedSpec.value?.conditions.length
+      ? appliedSpec.value.conditions.map(c => ({ ...c }))
+      : [{ field: "", op: "", value: null, logic: "and" }];
   }
 }
 
@@ -211,6 +241,7 @@ function clearFilters() {
   filterConditions.value = [];
   appliedSpec.value = null;
   page.value = 1;
+  filterOpen.value = false;
   loadRows();
 }
 
@@ -259,11 +290,6 @@ function goRelations(row: InstanceRow) {
   detailTab.value = "relation";
   detailVisible.value = true;
 }
-
-const DetailIcon = useRenderIcon("ri:eye-line");
-const RelationIcon = useRenderIcon("ri:node-tree");
-const DeleteIcon = useRenderIcon("ri:delete-bin-6-line");
-const FilterIcon = useRenderIcon("ri:filter-3-line");
 
 const columns = computed<DataTableColumns<InstanceRow>>(() => {
   if (!currentModel.value) return [];
@@ -329,6 +355,7 @@ const columns = computed<DataTableColumns<InstanceRow>>(() => {
                     circle: true,
                     size: "small",
                     type: "primary",
+                    "aria-label": "详情",
                     onClick: () => goDetail(row)
                   },
                   { icon: () => h(DetailIcon) }
@@ -350,6 +377,7 @@ const columns = computed<DataTableColumns<InstanceRow>>(() => {
                     circle: true,
                     size: "small",
                     type: "primary",
+                    "aria-label": "关联关系",
                     onClick: () => goRelations(row)
                   },
                   { icon: () => h(RelationIcon) }
@@ -376,7 +404,8 @@ const columns = computed<DataTableColumns<InstanceRow>>(() => {
                             quaternary: true,
                             circle: true,
                             size: "small",
-                            type: "error"
+                            type: "error",
+                            "aria-label": "删除"
                           },
                           { icon: () => h(DeleteIcon) }
                         )
@@ -397,8 +426,19 @@ onMounted(loadModels);
 </script>
 
 <template>
-  <div class="page">
-    <template v-if="currentModel">
+  <div class="assets-layout">
+    <ModelNavigation
+      v-if="currentModel"
+      :models="subscribedModels"
+      :current="currentModel"
+      @select="selectModel"
+    />
+    <section
+      v-if="currentModel"
+      :key="currentModel.id"
+      class="page"
+      :aria-label="currentModel.name"
+    >
       <div class="toolbar">
         <div class="search-box">
           <n-input
@@ -406,18 +446,19 @@ onMounted(loadModels);
             placeholder="按名称搜索"
             clearable
             size="small"
-            style="width: 220px"
-            @keyup.enter="loadRows"
-            @clear="loadRows"
+            class="search-input"
+            @keyup.enter="searchRows"
+            @clear="searchRows"
           />
-          <n-button class="search-btn" size="small" @click="loadRows">
+          <n-button class="search-btn" size="small" @click="searchRows">
             搜索
           </n-button>
           <n-popover
-            v-model:show="filterOpen"
+            :show="filterOpen"
             trigger="click"
             placement="bottom-start"
-            :width="600"
+            style="width: min(640px, 92vw)"
+            @update:show="onFilterShow"
           >
             <template #trigger>
               <n-badge
@@ -435,13 +476,14 @@ onMounted(loadModels);
               v-model:conditions="filterConditions"
               :fields="activeFields"
               :groups="currentModel?.field_groups ?? []"
-            />
-            <div class="filter-footer">
-              <n-button size="small" @click="clearFilters">清空</n-button>
-              <n-button size="small" type="primary" @click="applyFilters">
-                确定
-              </n-button>
-            </div>
+            >
+              <template #footer>
+                <n-button size="small" @click="clearFilters">清空</n-button>
+                <n-button size="small" type="primary" @click="applyFilters">
+                  确定
+                </n-button>
+              </template>
+            </QueryBuilder>
           </n-popover>
           <span
             v-if="appliedSpec || filterOpen"
@@ -465,7 +507,7 @@ onMounted(loadModels);
                   text
                   type="primary"
                   size="tiny"
-                  @click="selectedFieldCodes = activeFields.map(f => f.code)"
+                  @click="saveSelectedFields(activeFields.map(f => f.code))"
                 >
                   全选
                 </n-button>
@@ -473,7 +515,7 @@ onMounted(loadModels);
                   text
                   type="primary"
                   size="tiny"
-                  @click="selectedFieldCodes = []"
+                  @click="saveSelectedFields([])"
                 >
                   清空
                 </n-button>
@@ -514,6 +556,8 @@ onMounted(loadModels);
       </n-alert>
 
       <n-data-table
+        flex-height
+        :scroll-x="330 + selectedFieldCodes.length * 130"
         :columns="columns"
         :data="rows"
         :loading="loading"
@@ -527,6 +571,8 @@ onMounted(loadModels);
         <n-pagination
           v-model:page="page"
           v-model:page-size="pageSize"
+          size="small"
+          :page-slot="5"
           :item-count="total"
           :page-sizes="[20, 50, 100]"
           show-size-picker
@@ -536,16 +582,25 @@ onMounted(loadModels);
           <template #prefix>共 {{ total }} 条</template>
         </n-pagination>
       </div>
-    </template>
-    <div v-else-if="modelsLoading" class="models-loading">
-      <n-spin size="large" />
-      <span class="models-loading-text">模型加载中…</span>
+    </section>
+    <div v-else class="page models-loading">
+      <template v-if="modelsLoading">
+        <n-spin size="large" />
+        <span class="models-loading-text">模型加载中…</span>
+      </template>
+      <n-empty v-else-if="modelsError" :description="modelsError">
+        <template #extra>
+          <n-button size="small" @click="loadModels">重新加载</n-button>
+        </template>
+      </n-empty>
+      <n-empty v-else description="暂无已订阅的模型">
+        <template #extra>
+          <n-button size="small" @click="$router.push('/cmdb/subscriptions')">
+            前往模型订阅
+          </n-button>
+        </template>
+      </n-empty>
     </div>
-    <n-empty
-      v-else
-      description="暂无已订阅的模型，请联系管理员开通订阅"
-      class="empty"
-    />
 
     <n-modal
       v-model:show="dialogVisible"
@@ -574,6 +629,48 @@ onMounted(loadModels);
 </template>
 
 <style scoped>
+@media (width > 760px) {
+  .assets-layout {
+    gap: 16px;
+    height: calc(100vh - 88px);
+    min-height: 420px;
+  }
+
+  .page {
+    flex: 1;
+  }
+
+  .pager {
+    justify-content: safe flex-end;
+    padding-right: 48px; /* 避开右下角的助手按钮 */
+  }
+}
+
+@media (width <= 760px) {
+  .assets-layout {
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .page {
+    height: max(460px, calc(100vh - 88px));
+  }
+
+  .pager {
+    padding-bottom: 48px;
+  }
+}
+
+.assets-layout {
+  display: flex;
+}
+
+.page {
+  min-width: 0;
+  min-height: 0;
+  padding: clamp(12px, 3vw - 18px, 20px);
+}
+
 .toolbar-right {
   display: flex;
   flex-shrink: 0;
@@ -603,9 +700,17 @@ onMounted(loadModels);
 
 .search-box {
   display: flex;
-  flex: 1;
+  flex: 1 1 360px;
+  flex-wrap: wrap;
+  row-gap: 8px;
   align-items: center;
   min-width: 0;
+}
+
+.search-input {
+  flex: 1 1 120px;
+  min-width: 0;
+  max-width: 220px;
 }
 
 .search-btn {
@@ -618,7 +723,7 @@ onMounted(loadModels);
 
 .applied-preview {
   display: inline-flex;
-  flex: 1;
+  flex: 1 1 180px;
   gap: 6px;
   align-items: center;
   min-width: 0;
@@ -647,21 +752,11 @@ onMounted(loadModels);
   color: #a8abb2;
 }
 
-.filter-footer {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
-  margin-top: 10px;
-}
-
 .pager {
   display: flex;
-  justify-content: flex-end;
   margin-top: 16px;
-}
-
-.empty {
-  padding: 48px 0;
+  overflow-x: auto;
+  white-space: nowrap;
 }
 
 .models-loading {
@@ -684,7 +779,7 @@ onMounted(loadModels);
   justify-content: flex-end;
 }
 
-.row-actions {
+.page :deep(.row-actions) {
   display: flex;
   gap: 4px;
   align-items: center;
@@ -696,6 +791,7 @@ onMounted(loadModels);
   display: flex;
   flex: 1;
   flex-direction: column;
+  min-height: 0;
   font-size: 12px;
 }
 

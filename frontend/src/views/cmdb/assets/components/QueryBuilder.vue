@@ -156,6 +156,7 @@ function removeCondition(i: number) {
             filterable
             size="small"
             class="cell field-cell"
+            :virtual-scroll="false"
             @update:value="onFieldChange(c)"
           />
           <n-select
@@ -172,6 +173,7 @@ function removeCondition(i: number) {
               :options="fieldOf(c)?.options ?? []"
               placeholder="选择值"
               filterable
+              clearable
               size="small"
               class="cell value-cell"
             />
@@ -180,6 +182,7 @@ function removeCondition(i: number) {
               v-model:value="c.value"
               :options="boolOptions"
               placeholder="选择值"
+              clearable
               size="small"
               class="cell value-cell"
             />
@@ -196,6 +199,7 @@ function removeCondition(i: number) {
               v-model:formatted-value="c.value"
               type="date"
               value-format="yyyy-MM-dd"
+              clearable
               size="small"
               class="cell value-cell"
             />
@@ -204,6 +208,7 @@ function removeCondition(i: number) {
               v-model:formatted-value="c.value"
               type="datetime"
               value-format="yyyy-MM-dd HH:mm:ss"
+              clearable
               size="small"
               class="cell value-cell"
             />
@@ -211,11 +216,18 @@ function removeCondition(i: number) {
               v-else
               v-model:value="c.value"
               placeholder="输入值"
+              clearable
               size="small"
               class="cell value-cell"
             />
           </template>
-          <span v-else class="no-value">—</span>
+          <n-input
+            v-else
+            :placeholder="c.op ? '无需输入值' : '请先选择字段'"
+            disabled
+            size="small"
+            class="cell value-cell"
+          />
         </div>
 
         <div class="cond-actions">
@@ -258,16 +270,22 @@ function removeCondition(i: number) {
       class="cond-empty"
     />
 
-    <n-button
-      text
-      type="primary"
-      size="small"
-      class="add-btn"
-      @click="addCondition"
-    >
-      <template #icon><AddIcon /></template>
-      新增条件
-    </n-button>
+    <div class="qb-footer">
+      <n-button
+        text
+        type="primary"
+        size="small"
+        class="add-btn"
+        :disabled="conditions.length >= 20"
+        @click="addCondition"
+      >
+        <template #icon><AddIcon /></template>
+        新增条件
+      </n-button>
+      <div class="footer-actions">
+        <slot name="footer" />
+      </div>
+    </div>
   </div>
 </template>
 
@@ -275,22 +293,21 @@ function removeCondition(i: number) {
 .query-builder {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .cond-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 45vh;
-  padding: 2px;
+  max-height: 50vh;
   overflow-y: auto;
 }
 
 /* 与/或连接符：每行行首，首行显示「条件」 */
 .connector {
   flex-shrink: 0;
-  width: 64px;
+  width: 56px;
 }
 
 .first-tag {
@@ -300,27 +317,21 @@ function removeCondition(i: number) {
   width: 100%;
   height: 28px;
   font-size: 12px;
-  color: #909399;
-  background: #f5f7fa;
-  border: 1px solid #ebedf0;
-  border-radius: 4px;
+  color: #8a8f99;
 }
 
 .cond-row {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   align-items: center;
 }
 
 .cond-body {
   display: flex;
   flex: 1;
-  gap: 6px;
+  gap: 8px;
   align-items: center;
   min-width: 0;
-  padding: 5px 6px;
-  background: #f7f8fa;
-  border-radius: 6px;
 }
 
 .cell {
@@ -328,44 +339,43 @@ function removeCondition(i: number) {
 }
 
 .field-cell {
-  width: 140px;
+  flex: 0 0 148px;
+  width: 148px;
 }
 
 .op-cell {
-  width: 96px;
+  flex: 0 0 104px;
+  width: 104px;
 }
 
 .value-cell {
   flex: 1;
-  min-width: 130px;
-}
-
-.no-value {
-  display: inline-flex;
-  flex: 1;
-  align-items: center;
-  min-width: 130px;
-  padding-left: 4px;
-  color: #a8abb2;
+  width: 100%;
+  min-width: 0;
 }
 
 .cond-actions {
   display: flex;
   flex-shrink: 0;
   gap: 2px;
-  opacity: 0;
-  transition: opacity 0.15s ease;
-}
-
-.cond-row:hover .cond-actions {
-  opacity: 1;
+  align-items: center;
 }
 
 .cond-empty {
-  padding: 8px 0;
+  padding: 4px 0;
 }
 
-.add-btn {
-  align-self: flex-start;
+.qb-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 10px;
+  border-top: 1px solid #f0f0f0;
+}
+
+.footer-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
 }
 </style>
