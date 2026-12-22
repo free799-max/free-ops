@@ -6,7 +6,7 @@ type Paged<T> = { total: number; list: T[] };
 
 // ---------------- 枚举与展示映射 ----------------
 
-export type TaskEngine = "ansible" | "terraform";
+export type TaskEngine = "ansible" | "terraform" | "internal";
 export type TaskRunStatus =
   | "queued"
   | "preparing"
@@ -22,7 +22,8 @@ export type TaskInventoryType = "static" | "dynamic" | "cmdb";
 
 export const ENGINE_LABELS: Record<TaskEngine, string> = {
   ansible: "Ansible",
-  terraform: "Terraform"
+  terraform: "Terraform",
+  internal: "内部任务"
 };
 
 export const ENGINE_TAG_TYPE: Record<
@@ -30,7 +31,8 @@ export const ENGINE_TAG_TYPE: Record<
   "default" | "info" | "success" | "warning" | "error"
 > = {
   ansible: "success",
-  terraform: "info"
+  terraform: "info",
+  internal: "warning"
 };
 
 export const RUN_STATUS_LABELS: Record<TaskRunStatus, string> = {
@@ -167,13 +169,27 @@ export interface TaskHostPage {
   items: TaskHostOption[];
 }
 
+export interface InternalAction {
+  module: string;
+  action: string;
+  label: string;
+  fields: Array<{ name: string; label: string; type: string }>;
+}
+
+export const assetSyncInputs = (sourceId: number) => ({
+  module: "CMDB",
+  action: "sync",
+  source_id: sourceId
+});
+
 export interface TaskTemplate {
   id: number;
   project: number;
   project_name: string;
   name: string;
   engine: TaskEngine;
-  repository: number;
+  internal_actions: InternalAction[];
+  repository: number | null;
   repository_name: string;
   ref_policy: TaskRefPolicy;
   ref: string;
@@ -214,7 +230,6 @@ export interface TaskArtifact {
 
 export const RUN_ENGINES = {
   ...ENGINE_LABELS,
-  cmdb_sync: "资产同步",
   monitor_check: "监控告警",
   jenkins_logs: "发布日志"
 };
@@ -295,6 +310,7 @@ export interface TaskLogPage {
 }
 
 export interface TaskRunPayload {
+  rows?: unknown;
   mode: TaskRunMode;
   inputs?: Record<string, any>;
   ref?: string;

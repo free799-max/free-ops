@@ -28,12 +28,12 @@ export function formatSize(size: number) {
   return `${(size / 1024 / 1024).toFixed(1)} MB`;
 }
 
-const ENTRYPOINT_LABELS: Record<TaskEngine, string> = {
+const ENTRYPOINT_LABELS: Partial<Record<TaskEngine, string>> = {
   ansible: "Playbook 路径",
   terraform: "Terraform 目录"
 };
 
-const ENTRYPOINT_PLACEHOLDERS: Record<TaskEngine, string> = {
+const ENTRYPOINT_PLACEHOLDERS: Partial<Record<TaskEngine, string>> = {
   ansible: "如 playbooks/deploy.yml",
   terraform: "如 environments/prod"
 };

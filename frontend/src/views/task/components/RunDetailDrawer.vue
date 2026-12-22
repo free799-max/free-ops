@@ -34,8 +34,12 @@ import {
 defineOptions({ name: "TaskRunDetailDrawer" });
 
 const props = withDefaults(
-  defineProps<{ show: boolean; runId?: number | null }>(),
-  { runId: null }
+  defineProps<{
+    show: boolean;
+    runId?: number | null;
+    hideSyncLink?: boolean;
+  }>(),
+  { runId: null, hideSyncLink: false }
 );
 
 const emit = defineEmits<{
@@ -66,7 +70,7 @@ const STEP_TONE: Record<string, string> = {
 
 const detail = ref<TaskRunDetail | null>(null);
 const admin = computed(() => useUserStoreHook().roles.includes("admin"));
-const sync = computed(() => detail.value?.engine === "cmdb_sync");
+const sync = computed(() => !!detail.value?.sync_run_id);
 const periodic = computed(
   () =>
     detail.value?.engine === "monitor_check" ||
@@ -75,6 +79,9 @@ const periodic = computed(
 const parameterLabels: Record<string, string> = {
   interval_seconds: "调度间隔（秒）",
   history_limit: "每轮历史补录上限",
+  module: "内部模块",
+  action: "操作",
+  source_name: "数据源",
   source_id: "数据源 ID",
   provider: "接入平台",
   account: "账号 / 项目",
@@ -93,6 +100,7 @@ const params = computed(() =>
   )
 );
 function display(name: string, value: unknown) {
+  if (sync.value && name === "action" && value === "sync") return "资产同步";
   if (sync.value && name === "kinds" && Array.isArray(value))
     return value.map(k => kinds[k] || k).join("、");
   if (sync.value && name === "cron" && !value) return "手动执行";
@@ -353,8 +361,6 @@ function downloadLog() {
           </div>
         </div>
 
-        <div v-if="detail.error" class="error-box">{{ detail.error }}</div>
-
         <div class="kpis">
           <div class="kpi">
             <span class="kpi-label">总耗时</span>
@@ -464,7 +470,7 @@ function downloadLog() {
           <section v-if="sync" class="panel">
             <h3 class="panel-title">资产同步</h3>
             <router-link
-              v-if="detail.sync_run_id"
+              v-if="detail.sync_run_id && !hideSyncLink"
               :to="{
                 path: '/cmdb/sync/runs',
                 query: { run: detail.sync_run_id }
@@ -472,7 +478,8 @@ function downloadLog() {
               >查看 CMDB 批次 #{{ detail.sync_run_id }} →</router-link
             >
             <p class="sync-note">
-              采集成功后可在 CMDB 复核差异。新增与首次关联仍需确认。
+              已建档资产按数据源同步设置自动更新，新资源在
+              CMDB「资产发现」中确认导入。
             </p>
           </section>
           <section v-else-if="periodic" class="panel">
@@ -679,17 +686,6 @@ function downloadLog() {
   gap: 8px;
   align-items: center;
   margin-left: auto;
-}
-
-.error-box {
-  padding: 12px 14px;
-  margin-bottom: 14px;
-  font-size: 13px;
-  color: var(--db-error);
-  white-space: pre-wrap;
-  background: var(--db-error-soft);
-  border: 1px solid rgba(239, 68, 68, 0.18);
-  border-radius: 10px;
 }
 
 .kpis {

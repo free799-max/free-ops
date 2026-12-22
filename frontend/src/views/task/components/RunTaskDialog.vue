@@ -24,6 +24,8 @@ import {
   type TaskTemplate,
   type TaskVariableDef
 } from "@/api/task";
+import { useRouter } from "vue-router";
+import InternalTaskInputs from "./InternalTaskInputs.vue";
 import CmdbHostSelect from "./CmdbHostSelect.vue";
 
 defineOptions({ name: "TaskRunDialog" });
@@ -47,6 +49,9 @@ const visible = computed({
   set: value => emit("update:show", value)
 });
 
+const router = useRouter();
+const internalForm = ref<InstanceType<typeof InternalTaskInputs>>();
+const params = ref<Record<string, any>>({});
 const mode = ref<TaskRunMode>("apply");
 const targetHosts = ref<TaskHostTarget[]>([]);
 const inputs = reactive<Record<string, any>>({});
@@ -74,6 +79,7 @@ const heading = computed(() => {
   return `${action} · ${props.template.name}`;
 });
 
+const isInternal = computed(() => props.template?.engine === "internal");
 const isAnsible = computed(() => props.template?.engine === "ansible");
 
 const modeOptions = computed(() => [
@@ -95,7 +101,8 @@ const modeOptions = computed(() => [
 
 function reset() {
   const initial = props.initial;
-  mode.value = initial?.mode || "apply";
+  params.value = { ...initial?.inputs };
+  mode.value = isInternal.value ? "apply" : initial?.mode || "apply";
   debug.value = !!initial?.debug;
   targetHosts.value = (initial?.targetHosts || []).map(item => ({ ...item }));
   for (const key of Object.keys(inputs)) delete inputs[key];
@@ -168,6 +175,17 @@ function extraInitialInputs() {
 
 async function submit() {
   if (!props.template) return;
+  if (isInternal.value) {
+    if (!internalForm.value?.validate()) return;
+    if (internalForm.value.inventory) {
+      visible.value = false;
+      router.push({
+        path: "/cmdb/sync/discovery",
+        query: { source: params.value.source_id, import: "1" }
+      });
+      return;
+    }
+  }
   if (!validate()) return;
   const typeMap = new Map(schema.value.map(item => [item.name, item.type]));
   const payload: Record<string, any> = extraInitialInputs();
@@ -179,7 +197,7 @@ async function submit() {
   try {
     const res = await runTaskTemplate(props.template.id, {
       mode: mode.value,
-      inputs: payload,
+      inputs: isInternal.value ? params.value : payload,
       ref: props.initial?.ref || undefined,
       debug: debug.value,
       target_hosts: isAnsible.value
@@ -226,11 +244,15 @@ function pickSecret(name: string, id: number) {
             {{ ENGINE_LABELS[template.engine as TaskEngine] }}
           </span>
         </div>
-        <div class="run-meta__item">
+        <div v-if="isInternal" class="run-meta__item">
+          <span class="run-meta__label">项目</span>
+          <span class="run-meta__value">{{ template.project_name }}</span>
+        </div>
+        <div v-else class="run-meta__item">
           <span class="run-meta__label">任务仓库</span>
           <span class="run-meta__value">{{ template.repository_name }}</span>
         </div>
-        <div class="run-meta__item">
+        <div v-if="!isInternal" class="run-meta__item">
           <span class="run-meta__label">模板版本</span>
           <span class="run-meta__value mono">{{
             initial?.ref || template.ref
@@ -240,148 +262,157 @@ function pickSecret(name: string, id: number) {
           <span class="run-meta__label">环境</span>
           <span class="run-meta__value">{{ template.environment_name }}</span>
         </div>
-        <div class="run-meta__item">
+        <div v-if="!isInternal" class="run-meta__item">
           <span class="run-meta__label">超时</span>
           <span class="run-meta__value">{{ template.timeout_seconds }} 秒</span>
         </div>
       </div>
 
-      <div class="run-title">执行模式</div>
-      <div class="mode-cards" role="radiogroup" aria-label="执行模式">
-        <label
-          v-for="opt in modeOptions"
-          :key="opt.value"
-          class="mode-card"
-          :class="{ 'mode-card--active': mode === opt.value }"
-        >
-          <input
-            v-model="mode"
-            class="mode-card__input"
-            type="radio"
-            name="task-run-mode"
-            :value="opt.value"
-          />
-          <span class="mode-card__icon">
-            <n-icon :component="opt.icon" :size="16" />
-          </span>
-          <span class="mode-card__body">
-            <span class="mode-card__title">{{ opt.label }}</span>
-            <span class="mode-card__desc">{{ opt.description }}</span>
-          </span>
-        </label>
-      </div>
-
-      <div class="debug-row">
-        <span class="debug-icon">
-          <n-icon :component="DebugIcon" :size="16" />
-        </span>
-        <div class="debug-text">
-          <span class="debug-title">调试模式</span>
-          <span class="debug-desc"
-            >输出更详细日志：Ansible 增加 -vvv，Terraform 开启
-            TF_LOG=DEBUG</span
-          >
-        </div>
-        <n-switch v-model:value="debug" size="small" />
-      </div>
-
-      <section v-if="isAnsible" class="run-card">
-        <header class="run-card__head">
-          <span class="run-card__icon">
-            <n-icon :component="TargetIcon" :size="16" />
-          </span>
-          <div class="run-card__heading">
-            <h3>执行目标</h3>
-          </div>
-        </header>
-
-        <div class="field">
-          <label class="field__label">
-            目标主机<span class="required">*</span>
-          </label>
-          <CmdbHostSelect v-model:value="targetHosts" size="small" />
-        </div>
+      <section v-if="isInternal" class="run-card">
+        <InternalTaskInputs
+          ref="internalForm"
+          v-model="params"
+          :actions="template.internal_actions"
+        />
       </section>
+      <template v-else>
+        <div class="run-title">执行模式</div>
+        <div class="mode-cards" role="radiogroup" aria-label="执行模式">
+          <label
+            v-for="opt in modeOptions"
+            :key="opt.value"
+            class="mode-card"
+            :class="{ 'mode-card--active': mode === opt.value }"
+          >
+            <input
+              v-model="mode"
+              class="mode-card__input"
+              type="radio"
+              name="task-run-mode"
+              :value="opt.value"
+            />
+            <span class="mode-card__icon">
+              <n-icon :component="opt.icon" :size="16" />
+            </span>
+            <span class="mode-card__body">
+              <span class="mode-card__title">{{ opt.label }}</span>
+              <span class="mode-card__desc">{{ opt.description }}</span>
+            </span>
+          </label>
+        </div>
 
-      <section class="run-card">
-        <header class="run-card__head">
-          <span class="run-card__icon">
-            <n-icon :component="VariableIcon" :size="16" />
+        <div class="debug-row">
+          <span class="debug-icon">
+            <n-icon :component="DebugIcon" :size="16" />
           </span>
-          <div class="run-card__heading">
-            <h3>运行时变量</h3>
+          <div class="debug-text">
+            <span class="debug-title">调试模式</span>
+            <span class="debug-desc"
+              >输出更详细日志：Ansible 增加 -vvv，Terraform 开启
+              TF_LOG=DEBUG</span
+            >
           </div>
-          <div v-if="schema.length" class="run-card__extra">
-            <n-tag size="small" round :bordered="false" type="info">
-              {{ schema.length }} 项
-            </n-tag>
-          </div>
-        </header>
+          <n-switch v-model:value="debug" size="small" />
+        </div>
 
-        <div v-if="schema.length" class="var-list">
-          <div v-for="item in schema" :key="item.name" class="var-row">
-            <div class="var-label">
-              {{ item.label || item.name }}
-              <span v-if="item.required" class="required">*</span>
+        <section v-if="isAnsible" class="run-card">
+          <header class="run-card__head">
+            <span class="run-card__icon">
+              <n-icon :component="TargetIcon" :size="16" />
+            </span>
+            <div class="run-card__heading">
+              <h3>执行目标</h3>
             </div>
-            <div class="var-control">
-              <n-select
-                v-if="item.type === 'choice'"
-                v-model:value="inputs[item.name]"
-                size="small"
-                clearable
-                :options="choiceOptions(item)"
-              />
-              <n-select
-                v-else-if="item.type === 'bool'"
-                v-model:value="inputs[item.name]"
-                size="small"
-                clearable
-                placeholder="未设置"
-                :options="BOOL_OPTIONS"
-              />
-              <n-input-number
-                v-else-if="item.type === 'number'"
-                v-model:value="inputs[item.name]"
-                size="small"
-                clearable
-                style="width: 100%"
-              />
-              <n-input
-                v-else-if="item.type === 'text'"
-                v-model:value="inputs[item.name]"
-                type="textarea"
-                :rows="3"
-                size="small"
-              />
-              <div v-else-if="item.type === 'secret'" class="secret-row">
-                <n-input
+          </header>
+
+          <div class="field">
+            <label class="field__label">
+              目标主机<span class="required">*</span>
+            </label>
+            <CmdbHostSelect v-model:value="targetHosts" size="small" />
+          </div>
+        </section>
+
+        <section class="run-card">
+          <header class="run-card__head">
+            <span class="run-card__icon">
+              <n-icon :component="VariableIcon" :size="16" />
+            </span>
+            <div class="run-card__heading">
+              <h3>运行时变量</h3>
+            </div>
+            <div v-if="schema.length" class="run-card__extra">
+              <n-tag size="small" round :bordered="false" type="info">
+                {{ schema.length }} 项
+              </n-tag>
+            </div>
+          </header>
+
+          <div v-if="schema.length" class="var-list">
+            <div v-for="item in schema" :key="item.name" class="var-row">
+              <div class="var-label">
+                {{ item.label || item.name }}
+                <span v-if="item.required" class="required">*</span>
+              </div>
+              <div class="var-control">
+                <n-select
+                  v-if="item.type === 'choice'"
                   v-model:value="inputs[item.name]"
                   size="small"
-                  placeholder="secret://<id>"
+                  clearable
+                  :options="choiceOptions(item)"
                 />
-                <SecretPicker
-                  @select="(id: number) => pickSecret(item.name, id)"
+                <n-select
+                  v-else-if="item.type === 'bool'"
+                  v-model:value="inputs[item.name]"
+                  size="small"
+                  clearable
+                  placeholder="未设置"
+                  :options="BOOL_OPTIONS"
                 />
-              </div>
-              <n-input
-                v-else
-                v-model:value="inputs[item.name]"
-                size="small"
-                :placeholder="item.default ? String(item.default) : ''"
-              />
-              <div v-if="item.description" class="var-desc">
-                {{ item.description }}
+                <n-input-number
+                  v-else-if="item.type === 'number'"
+                  v-model:value="inputs[item.name]"
+                  size="small"
+                  clearable
+                  style="width: 100%"
+                />
+                <n-input
+                  v-else-if="item.type === 'text'"
+                  v-model:value="inputs[item.name]"
+                  type="textarea"
+                  :rows="3"
+                  size="small"
+                />
+                <div v-else-if="item.type === 'secret'" class="secret-row">
+                  <n-input
+                    v-model:value="inputs[item.name]"
+                    size="small"
+                    placeholder="secret://<id>"
+                  />
+                  <SecretPicker
+                    @select="(id: number) => pickSecret(item.name, id)"
+                  />
+                </div>
+                <n-input
+                  v-else
+                  v-model:value="inputs[item.name]"
+                  size="small"
+                  :placeholder="item.default ? String(item.default) : ''"
+                />
+                <div v-if="item.description" class="var-desc">
+                  {{ item.description }}
+                </div>
               </div>
             </div>
           </div>
-        </div>
 
-        <div v-else class="run-empty">
-          <n-icon :component="VariableIcon" :size="16" />
-          无运行时变量
-        </div>
-      </section>
+          <div v-else class="run-empty">
+            <n-icon :component="VariableIcon" :size="16" />
+            无运行时变量
+          </div>
+        </section>
+      </template>
     </template>
 
     <template #footer>
@@ -394,7 +425,13 @@ function pickSecret(name: string, id: number) {
           :disabled="!template"
           @click="submit"
         >
-          {{ mode === "plan" ? "预检" : "执行" }}
+          {{
+            internalForm?.inventory
+              ? "上传清单"
+              : mode === "plan"
+                ? "预检"
+                : "执行"
+          }}
         </n-button>
       </div>
     </template>

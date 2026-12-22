@@ -12,6 +12,7 @@ import {
   type FormInst,
   type FormRules
 } from "naive-ui";
+import { useRouter } from "vue-router";
 import { message } from "@/utils/message";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import { useUserStoreHook } from "@/store/modules/user";
@@ -20,6 +21,7 @@ import { formatTime } from "../helpers";
 
 defineOptions({ name: "TaskProjects" });
 
+const router = useRouter();
 const isAdmin = computed(() => useUserStoreHook().roles.includes("admin"));
 
 const rows = ref<TaskProject[]>([]);
@@ -131,7 +133,22 @@ const EditIcon = useRenderIcon("ri:edit-2-line");
 const DeleteIcon = useRenderIcon("ri:delete-bin-6-line");
 
 const columns = computed<DataTableColumns<TaskProject>>(() => [
-  { title: "项目名称", key: "name", minWidth: 160 },
+  {
+    title: "项目名称",
+    key: "name",
+    minWidth: 160,
+    render: row =>
+      h(
+        NButton,
+        {
+          text: true,
+          type: "primary",
+          onClick: () =>
+            router.push({ path: "/task/templates", query: { project: row.id } })
+        },
+        { default: () => row.name }
+      )
+  },
   {
     title: "描述",
     key: "description",

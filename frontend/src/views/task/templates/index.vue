@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref } from "vue";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import {
   NButton,
   NInput,
@@ -31,6 +31,7 @@ import RunTaskDialog from "../components/RunTaskDialog.vue";
 defineOptions({ name: "TaskTemplates" });
 
 const router = useRouter();
+const route = useRoute();
 const isAdmin = computed(() => useUserStoreHook().roles.includes("admin"));
 
 const ENGINE_OPTIONS = (Object.keys(ENGINE_LABELS) as TaskEngine[]).map(
@@ -40,7 +41,7 @@ const ENGINE_OPTIONS = (Object.keys(ENGINE_LABELS) as TaskEngine[]).map(
 const rows = ref<TaskTemplate[]>([]);
 const loading = ref(false);
 const keyword = ref("");
-const projectFilter = ref<number | null>(null);
+const projectFilter = ref<number | null>(Number(route.query.project) || null);
 const engineFilter = ref<TaskEngine | null>(null);
 const enabledFilter = ref<string | null>(null);
 
@@ -103,6 +104,10 @@ function openEdit(row: TaskTemplate) {
 }
 
 function openRun(row: TaskTemplate) {
+  if (!row.enabled) {
+    message("请先启用任务模板", { type: "warning" });
+    return;
+  }
   runTemplate.value = row;
   runVisible.value = true;
 }
@@ -138,6 +143,7 @@ async function remove(row: TaskTemplate) {
 }
 
 const PlayIcon = useRenderIcon("ri:play-circle-line");
+const ScheduleIcon = useRenderIcon("ri:time-line");
 const HistoryIcon = useRenderIcon("ri:file-list-3-line");
 const EditIcon = useRenderIcon("ri:edit-2-line");
 const DeleteIcon = useRenderIcon("ri:delete-bin-6-line");
@@ -202,15 +208,18 @@ const columns = computed<DataTableColumns<TaskTemplate>>(() => [
       )
   },
   {
-    title: "仓库 / 版本",
+    title: "仓库版本 / 模块",
     key: "repository_name",
     minWidth: 190,
     render: row =>
-      `${row.repository_name} · ${REF_POLICY_LABELS[row.ref_policy]} ${row.ref}`
+      row.engine === "internal"
+        ? [...new Set(row.internal_actions.map(item => item.module))].join("、")
+        : `${row.repository_name} · ${REF_POLICY_LABELS[row.ref_policy]} ${row.ref}`
   },
   {
     title: "入口",
     key: "entrypoint",
+    render: row => (row.engine === "internal" ? "运行时传参" : row.entrypoint),
     minWidth: 180,
     ellipsis: { tooltip: true }
   },
@@ -242,7 +251,7 @@ const columns = computed<DataTableColumns<TaskTemplate>>(() => [
   {
     title: "操作",
     key: "actions",
-    width: 150,
+    width: 185,
     align: "center",
     fixed: "right",
     render: row => {
@@ -270,25 +279,38 @@ const columns = computed<DataTableColumns<TaskTemplate>>(() => [
           onClick: () => openRuns(row)
         }),
         iconButton({
+          icon: ScheduleIcon,
+          tip: "定时任务",
+          type: "primary",
+          onClick: () =>
+            router.push({
+              path: "/task/schedules",
+              query: { template: row.id }
+            })
+        }),
+        iconButton({
           icon: EditIcon,
           tip: "编辑",
           type: "primary",
           onClick: () => openEdit(row)
         }),
-        h(
-          NPopconfirm,
-          { onPositiveClick: () => remove(row) },
-          {
-            default: () => `确认删除模板「${row.name}」？已有执行记录会保留。`,
-            trigger: () =>
-              iconButton({
-                icon: DeleteIcon,
-                tip: "删除",
-                type: "error",
-                onClick: () => {}
-              })
-          }
-        )
+        row.engine === "internal"
+          ? null
+          : h(
+              NPopconfirm,
+              { onPositiveClick: () => remove(row) },
+              {
+                default: () =>
+                  `确认删除模板「${row.name}」？已有执行记录会保留。`,
+                trigger: () =>
+                  iconButton({
+                    icon: DeleteIcon,
+                    tip: "删除",
+                    type: "error",
+                    onClick: () => {}
+                  })
+              }
+            )
       ]);
     }
   }
@@ -297,6 +319,14 @@ const columns = computed<DataTableColumns<TaskTemplate>>(() => [
 onMounted(async () => {
   await loadTaskProjectOptions();
   load();
+  if (!isAdmin.value) return;
+  if (Number(route.query.edit)) {
+    try {
+      openEdit((await taskTemplates.get(Number(route.query.edit))).data);
+    } catch (e) {
+      message((e as Error).message, { type: "error" });
+    }
+  }
 });
 </script>
 

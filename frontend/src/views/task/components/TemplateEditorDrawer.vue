@@ -59,8 +59,12 @@ const drawerVisible = computed({
   set: value => emit("update:show", value)
 });
 
-const ENGINE_OPTIONS = (Object.keys(ENGINE_LABELS) as TaskEngine[]).map(
-  value => ({ label: ENGINE_LABELS[value], value })
+const ENGINE_OPTIONS = computed(() =>
+  (Object.keys(ENGINE_LABELS) as TaskEngine[])
+    .filter(
+      engine => engine !== "internal" || editing.value?.engine === "internal"
+    )
+    .map(value => ({ label: ENGINE_LABELS[value], value }))
 );
 
 const REF_POLICY_OPTIONS: Array<{ label: string; value: TaskRefPolicy }> = [
@@ -99,6 +103,7 @@ const saving = ref(false);
 const formRef = ref<FormInst | null>(null);
 const editing = ref<TaskTemplate | null>(null);
 
+const isInternal = computed(() => form.engine === "internal");
 const repositoryOptions = computed(() =>
   repositories.value.map(item => ({
     label: `${item.name}（${item.default_branch}）`,
@@ -206,11 +211,10 @@ async function load() {
   await loadTaskProjectOptions();
   if (props.template) {
     fillForm(props.template);
-    await loadScoped(props.template.project, false);
   } else {
     resetForm(props.defaultProject);
-    await loadScoped(form.project, false);
   }
+  if (!isInternal.value) await loadScoped(form.project, false);
 }
 
 watch(
@@ -223,7 +227,7 @@ watch(
 async function onProjectChange(value: number | null) {
   form.repository = null;
   form.environment = null;
-  await loadScoped(value, false);
+  if (!isInternal.value) await loadScoped(value, false);
 }
 
 /** 清空空字符串/空对象/空数字，避免后端存下一堆无意义参数 */
@@ -275,22 +279,29 @@ async function save() {
   }
   saving.value = true;
   try {
-    const payload: Partial<TaskTemplate> = {
-      project: form.project!,
-      name: form.name.trim(),
-      engine: form.engine,
-      repository: form.repository!,
-      ref_policy: form.ref_policy,
-      ref: form.ref.trim() || "main",
-      entrypoint: form.entrypoint.trim(),
-      workdir: form.workdir.trim(),
-      environment: form.environment,
-      variable_schema: form.variable_schema,
-      engine_options: buildEngineOptions(),
-      timeout_seconds: form.timeout_seconds || 3600,
-      concurrency_key: "",
-      enabled: form.enabled
-    };
+    const payload: Partial<TaskTemplate> = isInternal.value
+      ? {
+          project: form.project!,
+          name: form.name.trim(),
+          engine: form.engine,
+          enabled: form.enabled
+        }
+      : {
+          project: form.project!,
+          name: form.name.trim(),
+          engine: form.engine,
+          repository: form.repository!,
+          ref_policy: form.ref_policy,
+          ref: form.ref.trim() || "main",
+          entrypoint: form.entrypoint.trim(),
+          workdir: form.workdir.trim(),
+          environment: form.environment,
+          variable_schema: form.variable_schema,
+          engine_options: buildEngineOptions(),
+          timeout_seconds: form.timeout_seconds || 3600,
+          concurrency_key: "",
+          enabled: form.enabled
+        };
     if (editing.value) {
       await taskTemplates.update(editing.value.id, payload);
     } else {
@@ -327,11 +338,7 @@ async function save() {
               {{ editing ? "编辑任务模板" : "新建任务模板" }}
             </div>
             <div class="drawer-head__meta">
-              {{
-                editing
-                  ? editing.name
-                  : "配置任务仓库入口、执行参数与运行时变量"
-              }}
+              {{ editing ? editing.name : "选择所属项目、执行引擎和任务配置" }}
             </div>
           </div>
           <n-tag
@@ -361,7 +368,7 @@ async function save() {
             </span>
             <div class="form-card__heading">
               <h3>基本信息</h3>
-              <p>模板归属、执行引擎与任务仓库入口</p>
+              <p>模板归属、执行引擎与任务来源</p>
             </div>
             <div class="form-card__extra">
               <span class="form-card__extra-label">启用</span>
@@ -385,9 +392,18 @@ async function save() {
               />
             </n-form-item-gi>
             <n-form-item-gi :span="6" label="执行引擎" path="engine">
-              <n-select v-model:value="form.engine" :options="ENGINE_OPTIONS" />
+              <n-select
+                v-model:value="form.engine"
+                :options="ENGINE_OPTIONS"
+                :disabled="editing?.engine === 'internal'"
+              />
             </n-form-item-gi>
-            <n-form-item-gi :span="6" label="任务仓库" path="repository">
+            <n-form-item-gi
+              v-if="!isInternal"
+              :span="6"
+              label="任务仓库"
+              path="repository"
+            >
               <n-select
                 v-model:value="form.repository"
                 placeholder="选择仓库"
@@ -395,6 +411,7 @@ async function save() {
               />
             </n-form-item-gi>
             <n-form-item-gi
+              v-if="!isInternal"
               :span="form.engine === 'ansible' ? 6 : 9"
               :label="entrypointLabel(form.engine)"
               path="entrypoint"
@@ -405,7 +422,7 @@ async function save() {
                 :placeholder="entrypointPlaceholder(form.engine)"
               />
             </n-form-item-gi>
-            <n-form-item-gi :span="3" label="超时（秒）">
+            <n-form-item-gi v-if="!isInternal" :span="3" label="超时（秒）">
               <n-input-number
                 v-model:value="form.timeout_seconds"
                 :min="30"
@@ -427,9 +444,19 @@ async function save() {
               />
             </n-form-item-gi>
           </n-grid>
+          <div v-if="isInternal" class="form-hint">
+            内部任务共用此模板，执行时或创建定时任务时选择模块、操作并填写参数。停用后将暂停所有内部任务的新增执行。
+            <div
+              v-for="item in editing?.internal_actions"
+              :key="item.module + item.action"
+            >
+              {{ item.module }} / {{ item.label }} ·
+              {{ item.fields.map(field => field.label).join("、") }}
+            </div>
+          </div>
         </section>
 
-        <section v-if="form.engine !== 'ansible'" class="form-card">
+        <section v-if="form.engine === 'terraform'" class="form-card">
           <header class="form-card__head">
             <span class="form-card__icon">
               <n-icon :component="VersionIcon" :size="16" />
@@ -472,7 +499,7 @@ async function save() {
           </n-grid>
         </section>
 
-        <section v-if="form.engine !== 'ansible'" class="form-card">
+        <section v-if="form.engine === 'terraform'" class="form-card">
           <header class="form-card__head">
             <span class="form-card__icon">
               <n-icon :component="CodeIcon" :size="16" />
@@ -524,7 +551,7 @@ async function save() {
           </div>
         </section>
 
-        <section class="form-card">
+        <section v-if="!isInternal" class="form-card">
           <header class="form-card__head">
             <span class="form-card__icon">
               <n-icon :component="VariableIcon" :size="16" />

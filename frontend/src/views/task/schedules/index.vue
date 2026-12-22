@@ -4,8 +4,6 @@ import {
   NButton,
   NForm,
   NFormItem,
-  NGrid,
-  NGridItem,
   NInput,
   NModal,
   NPopconfirm,
@@ -17,6 +15,7 @@ import {
   type FormInst,
   type FormRules
 } from "naive-ui";
+import { useRoute } from "vue-router";
 import { message } from "@/utils/message";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import { useUserStoreHook } from "@/store/modules/user";
@@ -25,12 +24,16 @@ import {
   runTaskScheduleNow,
   taskSchedules,
   taskTemplates,
+  assetSyncInputs,
+  type InternalAction,
   type TaskEngine,
   type TaskHostTarget,
   type TaskSchedule
 } from "@/api/task";
 import { formatTime } from "../helpers";
+import InternalTaskInputs from "../components/InternalTaskInputs.vue";
 import CmdbHostSelect from "../components/CmdbHostSelect.vue";
+import TimeIcon from "~icons/ri/time-line";
 
 defineOptions({ name: "TaskSchedules" });
 
@@ -51,12 +54,33 @@ const TIMEZONE_OPTIONS = [
   { label: "Europe/London", value: "Europe/London" }
 ];
 
+const CRON_PRESETS = [
+  { label: "每 5 分钟", value: "*/5 * * * *" },
+  { label: "每 15 分钟", value: "*/15 * * * *" },
+  { label: "每 30 分钟", value: "*/30 * * * *" },
+  { label: "每小时", value: "0 * * * *" },
+  { label: "每天 02:00", value: "0 2 * * *" },
+  { label: "每天 03:00", value: "0 3 * * *" },
+  { label: "每天 09:00", value: "0 9 * * *" },
+  { label: "每周一 09:00", value: "0 9 * * 1" }
+];
+
 const rows = ref<TaskSchedule[]>([]);
 const loading = ref(false);
 const keyword = ref("");
+const sourceFilter = ref(Number(useRoute().query.source) || null);
+const internalForm = ref<InstanceType<typeof InternalTaskInputs>>();
+const templateFilter = ref<number | null>(
+  Number(useRoute().query.template) || null
+);
 const enabledFilter = ref<string | null>(null);
 const templateOptions = ref<
-  Array<{ label: string; value: number; engine: TaskEngine }>
+  Array<{
+    label: string;
+    value: number;
+    engine: TaskEngine;
+    actions: InternalAction[];
+  }>
 >([]);
 
 const dialog = ref(false);
@@ -74,11 +98,23 @@ const form = reactive({
   target_hosts: [] as TaskHostTarget[]
 });
 
+const selectedActions = computed(
+  () =>
+    templateOptions.value.find(item => item.value === form.template)?.actions ??
+    []
+);
 const selectedTemplateEngine = computed(
   () =>
     templateOptions.value.find(item => item.value === form.template)?.engine ||
     null
 );
+const internalActionLabel = computed(() => {
+  const actions = selectedActions.value;
+  const action =
+    actions.find(item => item.action === form.input_overrides?.action) ||
+    actions[0];
+  return action ? `${action.module} · ${action.label}` : "内部操作";
+});
 
 const rules: FormRules = {
   template: {
@@ -87,7 +123,15 @@ const rules: FormRules = {
     message: "请选择任务模板",
     trigger: "change"
   },
-  cron: { required: true, message: "请填写 Cron 表达式", trigger: "blur" },
+  cron: {
+    trigger: "blur",
+    validator: (_rule, value: string) => {
+      if (!value?.trim()) return new Error("请填写 Cron 表达式");
+      if (value.trim().split(/\s+/).length !== 5)
+        return new Error("Cron 需为五段格式：分 时 日 月 周");
+      return true;
+    }
+  },
   target_hosts: {
     type: "array",
     trigger: "change",
@@ -126,7 +170,8 @@ async function loadTemplateOptions() {
     templateOptions.value = (res.data?.list || []).map(item => ({
       label: `${item.project_name} / ${item.name}`,
       value: item.id,
-      engine: item.engine
+      engine: item.engine,
+      actions: item.internal_actions
     }));
   } catch {
     templateOptions.value = [];
@@ -140,6 +185,8 @@ async function load() {
       page: pagination.page,
       page_size: pagination.pageSize,
       search: keyword.value.trim() || undefined,
+      template: templateFilter.value || undefined,
+      source_id: sourceFilter.value || undefined,
       enabled: enabledFilter.value || undefined,
       ordering: "next_run_at,id"
     });
@@ -159,17 +206,23 @@ function search() {
 
 function onTemplateChange() {
   form.target_hosts = [];
+  form.input_overrides = {};
+  if (selectedTemplateEngine.value === "internal") {
+    if (form.overlap_policy === "queue") form.overlap_policy = "skip";
+  }
 }
 
 function openCreate() {
   editing.value = null;
-  form.template = null;
+  form.template = templateFilter.value;
   form.name = "";
   form.cron = "0 2 * * *";
   form.timezone = "Asia/Shanghai";
   form.enabled = true;
   form.overlap_policy = "skip";
-  form.input_overrides = {};
+  form.input_overrides = sourceFilter.value
+    ? assetSyncInputs(sourceFilter.value)
+    : {};
   form.target_hosts = [];
   dialog.value = true;
 }
@@ -182,12 +235,17 @@ function openEdit(row: TaskSchedule) {
   form.timezone = row.timezone;
   form.enabled = row.enabled;
   form.overlap_policy = row.overlap_policy;
-  form.input_overrides = row.input_overrides || {};
+  form.input_overrides = { ...row.input_overrides };
   form.target_hosts = (row.target_hosts || []).map(item => ({ ...item }));
   dialog.value = true;
 }
 
 async function save() {
+  if (
+    selectedTemplateEngine.value === "internal" &&
+    !internalForm.value?.validate()
+  )
+    return;
   try {
     await formRef.value?.validate();
   } catch {
@@ -268,6 +326,11 @@ const columns = computed<DataTableColumns<TaskSchedule>>(() => [
   {
     title: "任务模板",
     key: "template_name",
+    render: row =>
+      row.input_overrides?.module === "CMDB" &&
+      row.input_overrides?.action === "sync"
+        ? row.template_name + " · CMDB"
+        : row.template_name,
     minWidth: 180,
     ellipsis: { tooltip: true }
   },
@@ -409,6 +472,28 @@ onMounted(() => {
         @clear="search"
       />
       <n-select
+        v-model:value="templateFilter"
+        clearable
+        filterable
+        size="small"
+        placeholder="任务模板"
+        style="width: 250px"
+        :options="templateOptions"
+        @update:value="
+          sourceFilter = null;
+          search();
+        "
+      />
+      <n-tag
+        v-if="sourceFilter"
+        closable
+        @close="
+          sourceFilter = null;
+          search();
+        "
+        >数据源 #{{ sourceFilter }}</n-tag
+      >
+      <n-select
         v-model:value="enabledFilter"
         clearable
         size="small"
@@ -448,73 +533,160 @@ onMounted(() => {
     <n-modal
       v-model:show="dialog"
       preset="card"
-      :title="editing ? '编辑定时任务' : '新建定时任务'"
-      style="width: 760px"
+      class="schedule-modal"
+      :style="{
+        width: 'min(760px, calc(100vw - 32px))',
+        maxHeight: 'calc(100dvh - 32px)'
+      }"
+      :bordered="false"
+      :mask-closable="false"
+      :closable="!saving"
+      :content-style="{
+        minHeight: '0',
+        display: 'flex',
+        flexDirection: 'column',
+        padding: '0'
+      }"
+      :segmented="{ footer: true }"
     >
-      <n-form
-        ref="formRef"
-        :model="form"
-        :rules="rules"
-        size="small"
-        label-placement="left"
-        label-width="100px"
-      >
-        <n-grid :cols="2" :x-gap="20">
-          <n-form-item-gi label="任务模板" path="template" :span="2">
-            <n-select
-              v-model:value="form.template"
-              filterable
-              placeholder="选择要定时执行的任务模板"
-              :options="templateOptions"
-              @update:value="onTemplateChange"
-            />
-          </n-form-item-gi>
-          <n-form-item-gi
-            v-if="selectedTemplateEngine === 'ansible'"
-            label="目标主机"
-            path="target_hosts"
-            :span="2"
-            required
-          >
-            <CmdbHostSelect v-model:value="form.target_hosts" size="small" />
-          </n-form-item-gi>
-          <n-form-item-gi label="名称">
-            <n-input v-model:value="form.name" placeholder="选填" />
-          </n-form-item-gi>
-          <n-form-item-gi label="时区">
-            <n-select
-              v-model:value="form.timezone"
-              :options="TIMEZONE_OPTIONS"
-            />
-          </n-form-item-gi>
-          <n-form-item-gi label="Cron" path="cron">
-            <n-input v-model:value="form.cron" placeholder="分 时 日 月 周" />
-          </n-form-item-gi>
-          <n-form-item-gi label="重叠策略">
-            <n-select
-              v-model:value="form.overlap_policy"
-              :options="OVERLAP_OPTIONS"
-            />
-          </n-form-item-gi>
-          <n-form-item-gi label="启用">
-            <n-switch v-model:value="form.enabled" size="small" />
-          </n-form-item-gi>
-        </n-grid>
-        <div class="cron-hint">
-          5 段 Cron：分钟 小时 日 月 星期，例如
-          <code>0 2 * * *</code> 每天 02:00，<code>*/30 * * * *</code> 每 30
-          分钟。
+      <template #header>
+        <div class="modal-title">
+          <span class="title-icon"><TimeIcon aria-hidden="true" /></span>
+          <span>{{ editing ? "编辑定时任务" : "新建定时任务" }}</span>
+          <span v-if="editing?.name" class="title-context">{{
+            editing.name
+          }}</span>
         </div>
-        <n-form-item label="变量覆盖" label-placement="top">
-          <JsonEditor v-model="form.input_overrides" height="160px" />
-        </n-form-item>
-      </n-form>
+      </template>
+      <div class="modal-body">
+        <n-form
+          ref="formRef"
+          :model="form"
+          :rules="rules"
+          label-placement="top"
+          @submit.prevent
+        >
+          <section class="form-section">
+            <div class="section-title">
+              <span>执行内容</span>
+              <small>{{
+                selectedTemplateEngine === "internal"
+                  ? `内部操作：${internalActionLabel}`
+                  : "选择要定时执行的任务模板与参数"
+              }}</small>
+            </div>
+            <div class="fields-grid">
+              <n-form-item
+                label="任务模板"
+                path="template"
+                required
+                :class="{ wide: selectedTemplateEngine !== 'internal' }"
+              >
+                <n-select
+                  v-model:value="form.template"
+                  filterable
+                  placeholder="选择要定时执行的任务模板"
+                  :options="templateOptions"
+                  @update:value="onTemplateChange"
+                />
+              </n-form-item>
+              <n-form-item
+                v-if="selectedTemplateEngine === 'ansible'"
+                label="目标主机"
+                path="target_hosts"
+                required
+                class="wide"
+              >
+                <CmdbHostSelect v-model:value="form.target_hosts" />
+              </n-form-item>
+              <InternalTaskInputs
+                v-if="selectedTemplateEngine === 'internal'"
+                ref="internalForm"
+                v-model="form.input_overrides"
+                :actions="selectedActions"
+                scheduled
+                flat
+              />
+              <n-form-item v-else label="变量覆盖" class="wide">
+                <JsonEditor v-model="form.input_overrides" height="150px" />
+              </n-form-item>
+            </div>
+          </section>
+
+          <section class="form-section">
+            <div class="section-title">
+              <span>执行计划</span>
+              <small>按所选时区的 Cron 时间触发</small>
+            </div>
+            <div class="fields-grid">
+              <n-form-item label="名称">
+                <n-input
+                  v-model:value="form.name"
+                  maxlength="128"
+                  placeholder="选填，默认使用模板名称"
+                />
+              </n-form-item>
+              <n-form-item label="重叠策略">
+                <n-select
+                  v-model:value="form.overlap_policy"
+                  :options="
+                    selectedTemplateEngine === 'internal'
+                      ? OVERLAP_OPTIONS.filter(item => item.value !== 'queue')
+                      : OVERLAP_OPTIONS
+                  "
+                />
+              </n-form-item>
+            </div>
+            <div class="preset-row">
+              <span class="preset-label">常用周期</span>
+              <div class="preset-chips">
+                <button
+                  v-for="item in CRON_PRESETS"
+                  :key="item.value"
+                  type="button"
+                  class="preset-chip"
+                  :class="{ active: form.cron.trim() === item.value }"
+                  @click="form.cron = item.value"
+                >
+                  {{ item.label }}
+                </button>
+              </div>
+            </div>
+            <div class="fields-grid">
+              <n-form-item label="Cron 表达式" path="cron" required>
+                <n-input
+                  v-model:value="form.cron"
+                  maxlength="100"
+                  placeholder="如 0 3 * * *"
+                  class="cron-input"
+                />
+              </n-form-item>
+              <n-form-item label="时区">
+                <n-select
+                  v-model:value="form.timezone"
+                  :options="TIMEZONE_OPTIONS"
+                />
+              </n-form-item>
+              <div class="cron-format wide">
+                五段格式：分 时 日 月 周。例如 <code>0 3 * * *</code> 每天
+                03:00，<code>*/30 * * * *</code> 每 30 分钟。
+              </div>
+              <div class="enable-row wide">
+                <div class="enable-copy">
+                  <strong>启用定时任务</strong>
+                </div>
+                <n-switch v-model:value="form.enabled" />
+              </div>
+            </div>
+          </section>
+        </n-form>
+      </div>
       <template #footer>
         <div class="dialog-footer">
-          <n-button size="small" @click="dialog = false">取消</n-button>
-          <n-button size="small" type="primary" :loading="saving" @click="save">
-            保存
-          </n-button>
+          <n-button :disabled="saving" @click="dialog = false">取消</n-button>
+          <n-button type="primary" :loading="saving" @click="save"
+            >保存</n-button
+          >
         </div>
       </template>
     </n-modal>
@@ -547,22 +719,187 @@ onMounted(() => {
   justify-content: center;
 }
 
-.dialog-footer {
-  display: flex;
-  gap: 12px;
-  justify-content: flex-end;
+:global(.n-card.schedule-modal) {
+  overflow: hidden;
+  border-radius: 14px;
 }
 
-.cron-hint {
-  margin: -4px 0 12px;
+:global(.schedule-modal .n-card-header) {
+  padding: 18px 24px 14px;
+}
+
+:global(.schedule-modal .n-card__footer) {
+  padding: 14px 24px;
+}
+
+.modal-title {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-width: 0;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.title-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  font-size: 19px;
+  color: var(--primary);
+  background: var(--primary-light);
+  border-radius: 9px;
+}
+
+.title-context {
+  min-width: 0;
+  padding-left: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  border-left: 1px solid var(--db-border);
+}
+
+.modal-body {
+  min-height: 0;
+  padding: 4px 24px 22px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.form-section + .form-section {
+  padding-top: 18px;
+  margin-top: 6px;
+  border-top: 1px solid var(--db-border-light);
+}
+
+.section-title {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--db-text-title);
+}
+
+.section-title small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.fields-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 16px;
+}
+
+.wide {
+  grid-column: 1 / -1;
+}
+
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 14px;
+}
+
+.preset-label {
+  flex: none;
+  font-size: 13px;
+  color: var(--db-text-secondary);
+}
+
+.preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.preset-chip {
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--db-text-body);
+  cursor: pointer;
+  background: var(--db-bg-inset);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  transition:
+    color 0.15s,
+    background-color 0.15s,
+    border-color 0.15s;
+}
+
+.preset-chip:hover {
+  color: var(--primary);
+}
+
+.preset-chip.active {
+  color: var(--primary);
+  background: var(--primary-light);
+  border-color: var(--primary-mid);
+}
+
+.cron-format {
+  margin: -8px 0 12px;
   font-size: 12px;
   color: var(--text-secondary);
 }
 
-.cron-hint code {
-  padding: 1px 4px;
-  background: var(--primary-light);
+.cron-format code {
+  padding: 1px 5px;
+  font-size: 11px;
+  background: var(--db-bg-inset);
   border-radius: 4px;
+}
+
+.cron-input :deep(.n-input__input-el) {
+  font-variant-numeric: tabular-nums;
+}
+
+.enable-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 14px;
+  margin-bottom: 4px;
+  background: var(--db-bg-inset);
+  border: 1px solid var(--db-border-light);
+  border-radius: 9px;
+}
+
+.enable-copy strong {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--db-text-body);
+}
+
+.dialog-footer {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+@media (width < 640px) {
+  .fields-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .section-title small {
+    display: none;
+  }
 }
 
 .page :deep(.n-data-table) {

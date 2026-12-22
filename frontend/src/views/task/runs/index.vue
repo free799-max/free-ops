@@ -166,7 +166,7 @@ async function cancel(row: TaskRun) {
 }
 
 function retry(row: TaskRun) {
-  const sync = row.engine === "cmdb_sync";
+  const sync = !!row.sync_run_id;
   if (sync && row.input_snapshot.provider === "inventory") {
     router.push({
       path: "/cmdb/sync/discovery",
@@ -177,7 +177,7 @@ function retry(row: TaskRun) {
   confirm({
     title: "重试任务 #" + row.id,
     content: sync
-      ? "将按数据源当前配置重新采集并生成差异，等待人工确认。"
+      ? "将按当前模板重新采集，自动更新已有资产。新资源需在「资产发现」确认导入。"
       : row.engine === "jenkins_logs"
         ? "将处理当前到期的发布记录。已归档或无法匹配的历史构建会自动跳过。"
         : row.engine === "monitor_check"
@@ -286,7 +286,10 @@ const columns = computed<DataTableColumns<TaskRun>>(() => [
     key: "template_name",
     minWidth: 180,
     ellipsis: { tooltip: true },
-    render: row => row.template_name || "-"
+    render: row =>
+      row.sync_run_id && row.input_snapshot.source_name
+        ? `CMDB · 资产同步 · ${row.input_snapshot.source_name}`
+        : row.template_name || "-"
   },
   {
     title: "引擎",
@@ -300,12 +303,9 @@ const columns = computed<DataTableColumns<TaskRun>>(() => [
               size: "small",
               bordered: false,
               type:
-                row.engine === "cmdb_sync"
-                  ? "warning"
-                  : row.engine === "monitor_check" ||
-                      row.engine === "jenkins_logs"
-                    ? "info"
-                    : ENGINE_TAG_TYPE[row.engine]
+                row.engine === "monitor_check" || row.engine === "jenkins_logs"
+                  ? "info"
+                  : ENGINE_TAG_TYPE[row.engine]
             },
             { default: () => RUN_ENGINES[row.engine] || row.engine }
           )
@@ -316,7 +316,7 @@ const columns = computed<DataTableColumns<TaskRun>>(() => [
     key: "mode",
     width: 95,
     render: row =>
-      row.engine === "cmdb_sync"
+      row.sync_run_id
         ? row.mode === "plan"
           ? "差异预览"
           : "自动更新"
