@@ -5,59 +5,11 @@ from django.utils import timezone
 
 from apps.task.models import TaskRun, TaskStep
 from apps.task.services import queue
-from apps.task.services.cron import next_run_time, CronError
 from ..models import SyncDiff, SyncSource, SyncRun
-from .catalog import SyncError, inventory_rows
+from .catalog import SyncError
 from .providers import collect
 from .reconcile import confirm, prepare, revision
-
-
-def authorized(user):
-    return bool(user and user.is_active and user.is_superuser)
-
-
-@transaction.atomic
-def enqueue(source_id, operator, trigger="manual", rows=None, retry_of=None):
-    source = SyncSource.objects.select_for_update().get(pk=source_id)
-    if not source.enabled or not authorized(operator):
-        raise SyncError("数据源已停用或执行账号不可用")
-    snapshot = revision(source)
-    if source.provider == "inventory":
-        rows = inventory_rows(source, rows, snapshot.get("mapping", {}).get("physical_machine"))
-    if SyncRun.objects.filter(source=source, status__in=["queued", "running"]).exists():
-        if trigger == "cron":
-            return None
-        raise SyncError("该数据源已有排队或采集中的批次")
-    automatic = trigger == "cron" and source.auto_update
-    # 工作池只保存可展示的执行参数。凭证、导入原文与字段映射保留在 CMDB。
-    task = TaskRun.objects.create(
-        pool_id="cmdb", engine="cmdb_sync", template_name=f"资产同步 · {source.name}",
-        mode="apply" if automatic else "plan", retry_of=retry_of, triggered_by=operator,
-        trigger_type="schedule" if trigger == "cron" else "manual",
-        input_snapshot={"source_id": source.pk, "provider": source.provider, "account": source.account,
-                        "region": source.region, "kinds": source.kinds, "auto_update": automatic,
-                        "cron": source.cron, "row_count": len(rows or [])})
-    return SyncRun.objects.create(source=source, task_run=task, operator=operator, trigger=trigger,
-                                  input_rows=rows or [], revision=snapshot)
-
-
-@transaction.atomic
-def schedule(now=None):
-    now = now or timezone.now()
-    created = []
-    for source in SyncSource.objects.select_for_update(skip_locked=True, of=("self",)).filter(
-            enabled=True, next_run__lte=now).exclude(cron=""):
-        try:
-            source.next_run = next_run_time(source.cron, now)
-            batch = enqueue(source.pk, source.operator, "cron")
-            if batch:
-                created.append(batch.task_run_id)
-        except (CronError, SyncError):
-            source.enabled, source.next_run = False, None
-            source.save(update_fields=["enabled", "next_run", "updated_at"])
-            continue
-        source.save(update_fields=["next_run"])
-    return created
+from .tasks import AssetSync, authorized
 
 
 def safe_message(exc):
@@ -88,7 +40,8 @@ def execute_sync(task):
         step = TaskStep.objects.create(run=task, phase="plan")
         queue.append_system_log(task.pk, f"开始采集 CMDB 批次 #{run.pk}，准备比对资源。\n")
     try:
-        if (not authorized(run.operator) or not run.source.enabled
+        if (not task.template or task.inputs != AssetSync.inputs(run.source_id)
+                or not authorized(run.operator) or not run.source.enabled
                 or run.revision != revision(run.source)):
             raise SyncError("授权或数据源配置发生变化，请重新执行")
         diffs = prepare(run, collect(run))
@@ -111,7 +64,7 @@ def execute_sync(task):
             TaskStep.objects.filter(pk=step.pk).update(
                 status="success", finished_at=timezone.now(), meta=locked.summary, exit_code=0)
             queue.append_system_log(task.pk, f"采集完成，共 {len(diffs)} 条资源。\n")
-            if run.trigger == "cron" and source.auto_update and diffs:
+            if diffs and source.auto_update:
                 apply = TaskStep.objects.create(run=task, phase="apply")
                 try:
                     locked = confirm(run.pk, locked.operator, automatic=True)
@@ -124,8 +77,13 @@ def execute_sync(task):
                     return
                 TaskStep.objects.filter(pk=apply.pk).update(status="success", finished_at=timezone.now(), exit_code=0)
             queue.finish_run(task.pk, "success", exit_code=0, summary=locked.summary)
+            pending = locked.summary.get("create", 0)
             queue.append_system_log(task.pk, (locked.error or (
-                "差异已处理" if locked.status == "applied" else "已生成差异，请在 CMDB 复核")) + "\n")
+                "未开启已存在资产自动更新，本次仅采集比对" if not source.auto_update
+                else "审核通过，变更已写入 CMDB" if locked.status == "applied" and not pending
+                else "已有资产已自动更新，新发现资源请在「资产发现」导入" if pending and locked.summary.get("applied")
+                else "新发现资源请在「资产发现」导入" if pending
+                else "已生成差异，请在 CMDB 复核")) + "\n")
     except Exception as exc:
         reason = safe_message(exc)
         with transaction.atomic():

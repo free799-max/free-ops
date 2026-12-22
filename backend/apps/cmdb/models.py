@@ -547,10 +547,8 @@ class SyncSource(models.Model):
     excluded = models.JSONField(default=list, blank=True)
     enabled = models.BooleanField(default=True)
     kinds = models.JSONField(default=list)
-    cron = models.CharField(max_length=100, blank=True)
-    auto_update = models.BooleanField(default=False)
+    auto_update = models.BooleanField(default=True)
     operator = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
-    next_run = models.DateTimeField(null=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import F, Q
+from django.db.models import F, OuterRef, Q, Subquery
 from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from rest_framework import serializers, viewsets
@@ -12,7 +12,9 @@ from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 
 from apps.secret.models import Secret
-from apps.task.services.queue import request_cancel
+from apps.task.models import TaskSchedule, TaskTemplate
+from apps.task.services.queue import create_run, request_cancel
+from apps.task.services.variables import VariableError
 from apps.task.services.cron import next_run_time, CronError
 from ..models import (
     AssetModel, ModelField, SyncSource, SyncPlatformMapping, SyncRun, SyncDiff, SyncBinding, split_regions, validate_regions,
@@ -24,7 +26,8 @@ from .catalog import (
 )
 from .providers import collect
 from .reconcile import confirm
-from .worker import authorized, enqueue, safe_message
+from .tasks import AssetSync, authorized
+from .worker import safe_message
 
 
 class SyncAdmin(BasePermission):
@@ -85,14 +88,21 @@ class SourceSerializer(serializers.ModelSerializer):
     networks = serializers.ListField(child=serializers.CharField(), required=False)
     excluded = serializers.ListField(child=serializers.CharField(), required=False)
     kinds = serializers.ListField(child=serializers.CharField(), allow_empty=False, required=False)
+    cron = serializers.CharField(max_length=100, allow_blank=True, required=False, write_only=True)
     secret_name = serializers.CharField(source="secret.name", read_only=True, default="")
 
     class Meta:
         model = SyncSource
         fields = ("id", "provider", "name", "account", "region", "endpoint",
                   "secret", "secret_name", "enabled", "networks", "excluded",
-                  "kinds", "cron", "auto_update", "next_run")
-        read_only_fields = ("next_run",)
+                  "kinds", "cron", "auto_update")
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        template = self.context["internal_template"]
+        data.update(task_template=template.pk, template_name=template.name,
+                    template_enabled=template.enabled, project_name=template.project.name)
+        return data
 
     def validate_endpoint(self, value):
         return value.rstrip("/")
@@ -137,20 +147,39 @@ class SourceSerializer(serializers.ModelSerializer):
         kinds = attrs.setdefault("kinds", source.kinds or [next(iter(allowed))])
         if len(set(kinds)) != len(kinds) or not set(kinds).issubset(allowed):
             raise serializers.ValidationError("请选择当前平台支持的同步范围，资源类型不可重复")
-        cron = attrs.get("cron", source.cron if self.instance else (
-            "" if provider == "inventory" else "0 3 * * *"))
-        if provider == "inventory" and cron:
-            raise serializers.ValidationError("机房清单仅支持手动导入")
-        if attrs.get("auto_update", source.auto_update) and (not cron or provider in ("inventory", "netbox")):
-            raise serializers.ValidationError("仅定时采集云资源时可以自动更新已绑定资产")
-        try:
-            next_run = next_run_time(cron, timezone.now()) if cron else None
-        except CronError as exc:
-            raise serializers.ValidationError(str(exc))
-        attrs["cron"] = cron
-        attrs["next_run"] = next_run if attrs.get("enabled", source.enabled) else None
+        if "task_project" in self.initial_data:
+            raise serializers.ValidationError("请在任务模板中修改所属项目")
+        if self.instance and "cron" in attrs:
+            raise serializers.ValidationError("请在任务平台的定时任务中修改执行计划")
+        if not self.instance:
+            cron = attrs.setdefault("cron", "" if provider == "inventory" else "0 3 * * *")
+            if provider == "inventory" and cron:
+                raise serializers.ValidationError("机房清单仅支持手动导入")
+            try:
+                attrs["next_run"] = next_run_time(cron, timezone.now()) if cron else None
+            except CronError as exc:
+                raise serializers.ValidationError(str(exc))
+        if attrs.get("auto_update"):
+            if provider in ("inventory", "netbox"):
+                raise serializers.ValidationError("该数据源不支持自动更新已绑定资产")
+            if self.instance and not TaskSchedule.objects.filter(
+                    template__engine="internal", input_overrides=AssetSync.inputs(source.pk),
+                    enabled=True).exists():
+                raise serializers.ValidationError("手动执行模式不能开启自动更新，请先启用定时采集")
         attrs["operator"] = self.context["request"].user
         return attrs
+
+    @transaction.atomic
+    def create(self, validated_data):
+        cron = validated_data.pop("cron")
+        next_run = validated_data.pop("next_run")
+        source = super().create(validated_data)
+        if cron:
+            TaskSchedule.objects.create(
+                template=self.context["internal_template"], input_overrides=AssetSync.inputs(source.pk),
+                name=f"{source.get_provider_display()} · {source.name}", cron=cron, timezone="Asia/Shanghai",
+                next_run_at=next_run, created_by=source.operator)
+        return source
 
     @transaction.atomic
     def update(self, instance, validated_data):
@@ -183,12 +212,13 @@ class SourceSerializer(serializers.ModelSerializer):
 class RunSerializer(serializers.ModelSerializer):
     target_models = serializers.JSONField(source="revision.target_models", default=dict, read_only=True)
     source_name = serializers.CharField(source="source.name")
+    provider = serializers.CharField(source="source.provider", read_only=True)
     operator_name = serializers.CharField(source="operator.username", default="")
     reviewer = serializers.CharField(source="confirmed_by.username", default="")
 
     class Meta:
         model = SyncRun
-        fields = ("id", "task_run", "source", "source_name", "operator_name", "trigger", "status",
+        fields = ("id", "task_run", "source", "source_name", "provider", "operator_name", "trigger", "status",
                   "created_at", "finished_at", "confirmed_at", "reviewer", "summary", "error", "target_models")
 
 
@@ -199,14 +229,119 @@ class DiffSerializer(serializers.ModelSerializer):
                   "after", "reason", "applied", "change")
 
 
+def pending_discoveries():
+    """最新批次中尚未写入 CMDB 的新资源，已存在的资产由同步自动更新。"""
+    latest = SyncRun.objects.filter(
+        source_id=OuterRef("run__source_id"), status__in=["ready", "applied"],
+    ).order_by("-pk").values("pk")[:1]
+    return SyncDiff.objects.filter(
+        run_id=Subquery(latest), action="create", applied=False,
+        run__status="ready", run__source__enabled=True,
+    ).select_related("run", "run__source")
+
+
+class DiscoverySerializer(serializers.ModelSerializer):
+    run = serializers.IntegerField(source="run_id")
+    source = serializers.IntegerField(source="run.source_id")
+    source_name = serializers.CharField(source="run.source.name")
+    provider = serializers.CharField(source="run.source.provider")
+    collected_at = serializers.DateTimeField(source="run.finished_at")
+    target_model = serializers.SerializerMethodField()
+
+    class Meta:
+        model = SyncDiff
+        fields = ("id", "run", "source", "source_name", "provider", "kind", "region",
+                  "external_id", "attrs", "after", "reason", "target_model", "collected_at")
+
+    def get_target_model(self, obj):
+        return obj.run.revision.get("target_models", {}).get(obj.kind, obj.kind)
+
+
+class DiscoveryQuery(serializers.Serializer):
+    keyword = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    kind = serializers.ChoiceField(choices=list(KEYS), required=False)
+    source = serializers.IntegerField(min_value=1, max_value=2**63 - 1, required=False)
+    provider = serializers.ChoiceField(choices=SyncSource.PROVIDERS, required=False)
+
+
+class DiscoveryViewSet(viewsets.GenericViewSet):
+    permission_classes = [SyncAdmin]
+    serializer_class = DiscoverySerializer
+
+    def get_queryset(self):
+        qs = pending_discoveries().order_by("-run_id", "pk")
+        if self.action == "list":
+            query = DiscoveryQuery(data=self.request.query_params)
+            query.is_valid(raise_exception=True)
+            filters = query.validated_data
+            if keyword := filters.get("keyword"):
+                qs = qs.filter(Q(external_id__icontains=keyword) | Q(kind__icontains=keyword)
+                               | Q(run__source__name__icontains=keyword))
+            if "kind" in filters:
+                qs = qs.filter(kind=filters["kind"])
+            if "source" in filters:
+                qs = qs.filter(run__source_id=filters["source"])
+            if "provider" in filters:
+                qs = qs.filter(run__source__provider=filters["provider"])
+        return qs
+
+    def list(self, request):
+        page = self.paginate_queryset(self.get_queryset())
+        if page is not None:
+            return self.get_paginated_response(self.get_serializer(page, many=True).data)
+        return Response(self.get_serializer(self.get_queryset(), many=True).data)
+
+    @action(detail=False, methods=["post"], url_path="import")
+    def import_(self, request):
+        raw_ids = request.data.get("ids")
+        if raw_ids is not None:
+            ids = serializers.ListField(child=serializers.IntegerField(min_value=1),
+                                        allow_empty=False).run_validation(raw_ids)
+            if len(set(ids)) != len(ids):
+                raise serializers.ValidationError("导入记录重复")
+            selected = list(pending_discoveries().filter(pk__in=ids).values_list("pk", "run_id"))
+            if len(selected) != len(ids):
+                raise serializers.ValidationError("部分记录已导入、已失效或不在最新批次中，请刷新后重试")
+        else:
+            selected = list(pending_discoveries().values_list("pk", "run_id"))
+        if not selected:
+            raise serializers.ValidationError("暂无可导入的新发现资源")
+        groups = {}
+        for diff_id, run_id in selected:
+            groups.setdefault(run_id, []).append(diff_id)
+        imported, failed = 0, []
+        for run_id in sorted(groups):
+            ids = groups[run_id]
+            try:
+                confirm(run_id, request.user, selected=set(ids))
+                imported += len(ids)
+            except IntegrityError:
+                failed.append({"run": run_id, "error": "资产或关系存在并发冲突，本批次已回滚"})
+            except SyncError as exc:
+                failed.append({"run": run_id, "error": str(exc)})
+            except serializers.ValidationError as exc:
+                failed.append({"run": run_id, "error": str(exc.detail)})
+            except Exception as exc:
+                failed.append({"run": run_id, "error": f"导入失败（{type(exc).__name__}）"})
+        return Response({"imported": imported, "failed": failed})
+
+
 class SourceViewSet(viewsets.ModelViewSet):
     queryset = SyncSource.objects.select_related("secret").order_by("-pk")
     serializer_class = SourceSerializer
     permission_classes = [SyncAdmin]
     pagination_class = None
 
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context["internal_template"] = TaskTemplate.objects.select_related("project").get(engine="internal")
+        return context
+
+    @transaction.atomic
     def perform_destroy(self, instance):
         try:
+            TaskSchedule.objects.filter(template__engine="internal",
+                                        input_overrides=AssetSync.inputs(instance.pk)).delete()
             instance.delete()
         except ProtectedError:
             raise serializers.ValidationError("已有同步记录，请停用以保留审计信息")
@@ -312,10 +447,11 @@ class SourceViewSet(viewsets.ModelViewSet):
         source = self.get_object()
         rows = request.data.get("rows") if source.provider == "inventory" else []
         try:
-            run = enqueue(source.pk, request.user, rows=rows)
-        except SyncError as exc:
+            task = create_run(TaskTemplate.objects.get(engine="internal"), inputs=AssetSync.inputs(source.pk),
+                              user=request.user, rows=rows)
+        except VariableError as exc:
             raise serializers.ValidationError(str(exc))
-        return Response(RunSerializer(run).data, status=202)
+        return Response(RunSerializer(task.sync_run).data, status=202)
 
 
 class RunQuery(serializers.Serializer):
@@ -324,8 +460,6 @@ class RunQuery(serializers.Serializer):
     trigger = serializers.ChoiceField(choices=["manual", "cron"], required=False)
     status = serializers.ChoiceField(
         choices=["queued", "running", "ready", "failed", "cancelled", "applied"], required=False)
-    diff = serializers.ChoiceField(
-        choices=["create", "link", "update", "unchanged", "conflict"], required=False)
     start = serializers.DateTimeField(required=False)
     end = serializers.DateTimeField(required=False)
 
@@ -343,8 +477,6 @@ class RunViewSet(viewsets.ReadOnlyModelViewSet):
         query = RunQuery(data=params)
         query.is_valid(raise_exception=True)
         filters = query.validated_data
-        if params.get("pending") == "1":
-            qs = qs.filter(status="ready")
         if params.get("inventory") == "1":
             qs = qs.filter(source__provider__in=["inventory", "netbox"])
         if keyword := filters.get("keyword"):
@@ -360,8 +492,6 @@ class RunViewSet(viewsets.ReadOnlyModelViewSet):
             qs = qs.filter(trigger=filters["trigger"])
         if "status" in filters:
             qs = qs.filter(status=filters["status"])
-        if "diff" in filters:
-            qs = qs.filter(pk__in=SyncDiff.objects.filter(action=filters["diff"]).values("run_id"))
         if "start" in filters:
             qs = qs.filter(created_at__gte=filters["start"])
         if "end" in filters:
@@ -374,21 +504,6 @@ class RunViewSet(viewsets.ReadOnlyModelViewSet):
         if request.query_params.get("action"):
             rows = rows.filter(action=request.query_params["action"])
         return self.get_paginated_response(DiffSerializer(self.paginate_queryset(rows), many=True).data)
-
-    @action(detail=True, methods=["post"])
-    def confirm(self, request, pk=None):
-        run = self.get_object()
-        ids = request.data.get("ids")
-        if ids is not None:
-            ids = serializers.ListField(child=serializers.IntegerField(min_value=1),
-                                        allow_empty=False).run_validation(ids)
-        try:
-            result = confirm(run.pk, request.user, set(ids) if ids else None)
-        except SyncError as exc:
-            raise serializers.ValidationError(str(exc))
-        except IntegrityError:
-            raise serializers.ValidationError("资产或关系存在并发冲突，本次写入已回滚")
-        return Response(RunSerializer(result).data)
 
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):

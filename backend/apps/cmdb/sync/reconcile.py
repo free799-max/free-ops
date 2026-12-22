@@ -125,8 +125,6 @@ def compare(run, kind, ext, attrs, pending):
         raise SyncError("已关联的资产被删除或标识已改变")
     if instance and not binding and SyncBinding.objects.filter(instance=instance).exists():
         raise SyncError("已绑定其他来源或范围，禁止重复认领")
-    if physical and not instance:
-        raise SyncError("未匹配物理机，请先核实业务 IP 和序列号并建档")
     current = read_instance_values(instance) if instance else {}
     provider_field = mapping.get("provider", "provider")
     if not physical and "provider" in attrs and current.get(provider_field) and attrs["provider"] != current[provider_field]:
@@ -156,7 +154,7 @@ def compare(run, kind, ext, attrs, pending):
     reserved = set(mapping.values())
     incoming = {k: v for k, v in attrs.items()
                 if k in FIELDS[kind] or (k.startswith(EXTRA_PREFIX) and k in mapping)}
-    if not instance and not physical and "name" not in attrs:
+    if not instance and "name" not in attrs and "name" not in incoming:
         incoming["name"] = ext
     for code, value in incoming.items():
         if code not in mapping and code in reserved:
@@ -389,7 +387,7 @@ def confirm(pk, actor, selected=None, automatic=False):
     todo = [i for i in items if i.action in WRITABLE and not i.applied and
             (selected is None or i.pk in selected or i.action == "unchanged")]
     if automatic:
-        todo = [i for i in todo if i.action in ("update", "unchanged")]
+        todo = [i for i in todo if i.action in ("link", "update", "unchanged")]
     if selected is not None and not selected.issubset({i.pk for i in todo}):
         raise SyncError("选区有已处理或不可写的记录，请刷新")
     if not todo and not automatic:
