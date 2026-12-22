@@ -22,6 +22,7 @@ from .models import (
     ModelRelation,
     ModelRelationBinding,
     ModelSubscription,
+    ServiceTree,
 )
 from .serializers import (
     AssetModelSerializer,
@@ -80,6 +81,14 @@ class ModelGroupViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             ModelGroup.objects.bulk_update(updates, ["order"])
         return ok(None)
+
+
+def tree_dependency(**lookup):
+    names = ServiceTree.objects.filter(
+        status=ServiceTree.Status.PUBLISHED, **lookup
+    ).values_list("name", flat=True).distinct()
+    if names:
+        return fail(f"请先停用或修改引用此关联的服务树：{'、'.join(names)}", 409)
 
 
 class AssetModelViewSet(viewsets.ModelViewSet):
@@ -156,6 +165,11 @@ class AssetModelViewSet(viewsets.ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         model = self.get_object()
+        bindings = ModelRelationBinding.objects.filter(
+            Q(source_model=model) | Q(target_model=model)
+        )
+        if conflict := tree_dependency(steps__binding__in=bindings):
+            return conflict
         force = request.query_params.get("force") == "true"
         if not force:
             field_count = model.fields.count()
@@ -275,6 +289,10 @@ class ModelRelationViewSet(viewsets.ModelViewSet):
             return super().get_permissions()
         return [IsAdminUser()]
 
+    def destroy(self, request, *args, **kwargs):
+        return (tree_dependency(steps__binding__relation=self.get_object())
+                or super().destroy(request, *args, **kwargs))
+
 
 class ModelRelationBindingViewSet(viewsets.ModelViewSet):
     """模型关联：关系类型在具体模型对之间的绑定。"""
@@ -302,30 +320,27 @@ class ModelRelationBindingViewSet(viewsets.ModelViewSet):
             return super().get_permissions()
         return [IsAdminUser()]
 
+    def destroy(self, request, *args, **kwargs):
+        return (tree_dependency(steps__binding=self.get_object())
+                or super().destroy(request, *args, **kwargs))
 
-class InstanceViewSet(viewsets.ViewSet):
-    """资产实例：动态列 + EAV 读写 + 订阅/字段权限。"""
+    def update(self, request, *args, **kwargs):
+        obj = self.get_object()
+        for key in ("source_model", "target_model", "relation"):
+            if key in request.data and str(request.data[key]) != str(getattr(obj, key + "_id")):
+                if conflict := tree_dependency(steps__binding=obj):
+                    return conflict
+        return super().update(request, *args, **kwargs)
 
-    def _get_model(self, request):
-        code = request.query_params.get("model") or request.data.get("model")
-        if not code:
-            return None, fail("缺少 model 参数")
-        try:
-            model = AssetModel.objects.prefetch_related("fields").get(code=code)
-        except AssetModel.DoesNotExist:
-            return None, fail(f"模型不存在: {code}", 404)
-        return model, None
 
-    def _check_view(self, request, model):
-        if not perms_svc.has_subscription(request.user, model):
-            return fail(f"未订阅模型 {model.name}，无法查看数据", 403)
-        return None
+class InstanceListMixin:
+    """普通资产与服务树共用的筛选、分页和字段序列化。"""
 
     def _serialize(self, instance, readable):
         row = {
             "id": instance.id,
             "model": instance.model.code,
-            "display_name": instance.display_name,
+            "display_name": instance.readable_name(readable),
             "created_at": instance.created_at,
             "updated_at": instance.updated_at,
         }
@@ -355,7 +370,7 @@ class InstanceViewSet(viewsets.ViewSet):
             .select_related("model")
             .prefetch_related("values__field")
         )
-        names = {t.id: t.display_name for t in targets}
+        names = perms_svc.visible_names(self.request.user, targets)
         for row in rows:
             ref_display = {}
             for f in ref_fields:
@@ -369,6 +384,62 @@ class InstanceViewSet(viewsets.ViewSet):
         rows = [self._serialize(inst, readable) for inst in instances]
         self._attach_ref_display(model, rows)
         return rows
+
+    def instance_page(self, request, model, qs, readable, **metadata):
+        search = request.query_params.get("search")
+        if search:
+            if not any(f.code == "name" for f in readable):
+                return fail("名称字段不可搜索")
+            name_ids = InstanceValue.objects.filter(
+                field__model=model, field__code="name", value_char__icontains=search
+            ).values("instance_id")
+            qs = qs.filter(id__in=name_ids)
+
+        # 组合查询：?query={"logic": "and"|"or", "conditions": [...]}
+        query_raw = request.query_params.get("query")
+        if query_raw:
+            try:
+                spec = json.loads(query_raw)
+            except json.JSONDecodeError:
+                return fail("query 参数不是合法 JSON")
+            try:
+                qs = qs.filter(query_svc.build_filter_q(model, spec, readable))
+            except query_svc.QueryError as e:
+                return fail(str(e))
+
+        # 手动分页（与 StandardPagination 格式一致）
+        try:
+            page = max(int(request.query_params.get("page", 1)), 1)
+            page_size = min(max(int(request.query_params.get("page_size", 20)), 1), 500)
+        except ValueError:
+            page, page_size = 1, 20
+        total = qs.count()
+        items = qs[(page - 1) * page_size: page * page_size]
+
+        return ok({
+            **metadata,
+            "total": total,
+            "list": self._serialize_many(model, items, readable),
+        })
+
+
+class InstanceViewSet(InstanceListMixin, viewsets.ViewSet):
+    """资产实例：动态列 + EAV 读写 + 订阅/字段权限。"""
+
+    def _get_model(self, request):
+        code = request.query_params.get("model") or request.data.get("model")
+        if not code:
+            return None, fail("缺少 model 参数")
+        try:
+            model = AssetModel.objects.prefetch_related("fields").get(code=code)
+        except AssetModel.DoesNotExist:
+            return None, fail(f"模型不存在: {code}", 404)
+        return model, None
+
+    def _check_view(self, request, model):
+        if not perms_svc.has_subscription(request.user, model):
+            return fail(f"未订阅模型 {model.name}，无法查看数据", 403)
+        return None
 
     def list(self, request):
         model, err = self._get_model(request)
@@ -401,38 +472,7 @@ class InstanceViewSet(viewsets.ViewSet):
             ).values("instance_id")
             qs = qs.filter(id__in=ids)
 
-        search = request.query_params.get("search")
-        if search:
-            name_ids = InstanceValue.objects.filter(
-                field__model=model, field__code="name", value_char__icontains=search
-            ).values("instance_id")
-            qs = qs.filter(id__in=name_ids)
-
-        # 组合查询：?query={"logic": "and"|"or", "conditions": [...]}
-        query_raw = request.query_params.get("query")
-        if query_raw:
-            try:
-                spec = json.loads(query_raw)
-            except json.JSONDecodeError:
-                return fail("query 参数不是合法 JSON")
-            try:
-                qs = qs.filter(query_svc.build_filter_q(model, spec, readable))
-            except query_svc.QueryError as e:
-                return fail(str(e))
-
-        # 手动分页（与 StandardPagination 格式一致）
-        try:
-            page = max(int(request.query_params.get("page", 1)), 1)
-            page_size = min(max(int(request.query_params.get("page_size", 20)), 1), 500)
-        except ValueError:
-            page, page_size = 1, 20
-        total = qs.count()
-        items = qs[(page - 1) * page_size: page * page_size]
-
-        return ok({
-            "total": total,
-            "list": self._serialize_many(model, items, readable),
-        })
+        return self.instance_page(request, model, qs, readable)
 
     def retrieve(self, request, pk=None):
         try:
@@ -699,7 +739,13 @@ class InstanceViewSet(viewsets.ViewSet):
                 InstanceRelation.objects.filter(Q(source=instance) | Q(target=instance))
                 .select_related("relation", "source__model", "target__model")
             )
-            return ok(InstanceRelationSerializer(qs, many=True).data)
+            subscribed = perms_svc.subscribed_model_ids(request.user)
+            if subscribed is not None:
+                qs = qs.filter(source__model_id__in=subscribed, target__model_id__in=subscribed)
+            qs = qs.prefetch_related("source__values__field", "target__values__field")
+            peers = {inst.id: inst for edge in qs for inst in (edge.source, edge.target)}
+            names = perms_svc.visible_names(request.user, peers.values())
+            return ok(InstanceRelationSerializer(qs, many=True, context={"names": names}).data)
 
         # POST: 添加关系 {relation: <类型id或code>, target: <instance_id>}
         rel_key = request.data.get("relation")

@@ -224,8 +224,15 @@ class InstanceRelationSerializer(serializers.ModelSerializer):
     relation_is_symmetric = serializers.BooleanField(source="relation.is_symmetric",
                                                      read_only=True)
     color = serializers.CharField(source="relation.color", read_only=True)
-    source_display = serializers.CharField(source="source.display_name", read_only=True)
-    target_display = serializers.CharField(source="target.display_name", read_only=True)
+    source_display = serializers.SerializerMethodField()
+    target_display = serializers.SerializerMethodField()
+
+    def get_source_display(self, obj):
+        return self.context["names"][obj.source_id] if "names" in self.context else obj.source.display_name
+
+    def get_target_display(self, obj):
+        return self.context["names"][obj.target_id] if "names" in self.context else obj.target.display_name
+
     source_model_icon = serializers.CharField(source="source.model.icon",
                                               read_only=True)
     target_model_icon = serializers.CharField(source="target.model.icon",
@@ -339,7 +346,9 @@ def read_instance_values(instance: AssetInstance, readable_fields=None,
     password 字段不再存值（认证密钥在密钥管理-资源关联维护），一律返回
     None；mask_secrets 参数为兼容调用方保留，已无实际作用。
     """
-    values = instance.values.select_related("field").all()
+    values = instance.values.all()
+    if "values" not in getattr(instance, "_prefetched_objects_cache", {}):
+        values = values.select_related("field")
     result = {}
     allowed = None if readable_fields is None else {f.id for f in readable_fields}
     for v in values:

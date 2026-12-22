@@ -8,6 +8,9 @@ import {
   ref,
   watch
 } from "vue";
+import ServiceTreeManager from "./ServiceTreeManager.vue";
+import { useServiceTrees } from "@/store/modules/serviceTrees";
+import TreeIcon from "~icons/ri/node-tree";
 import { useRouter } from "vue-router";
 import * as echarts from "echarts/core";
 import { GraphChart } from "echarts/charts";
@@ -30,6 +33,20 @@ echarts.use([GraphChart, TooltipComponent, CanvasRenderer]);
 defineOptions({ name: "CmdbGraph" });
 
 const router = useRouter();
+const serviceTrees = useServiceTrees();
+const editing = ref<{ root?: number; edge?: number } | null>(null);
+
+function openEditor(root?: number, edge?: number) {
+  editing.value = { root, edge };
+}
+
+async function closeEditor() {
+  editing.value = null;
+  await nextTick();
+  chart?.resize();
+}
+
+const selectedEdge = ref<number>();
 
 const loading = ref(false);
 const models = ref<AssetModel[]>([]);
@@ -151,7 +168,12 @@ function buildOption() {
       target: String(b.target_model),
       symbol: b.relation_is_symmetric ? ["none", "none"] : ["none", "arrow"],
       symbolSize: 10,
-      lineStyle: { color, width: 1.6, curveness, opacity: 0.75 },
+      lineStyle: {
+        color,
+        width: 1.6,
+        curveness,
+        opacity: 0.85
+      },
       label: {
         show: true,
         fontSize: 11,
@@ -251,9 +273,11 @@ function goModelConfig() {
 
 function onChartClick(params: any) {
   if (params.dataType === "node") {
+    selectedEdge.value = undefined;
     selectedId.value = Number(params.data.id);
   } else if (params.dataType === "edge") {
     const b = params.data.binding as ModelRelationBinding;
+    selectedEdge.value = b.id;
     selectedId.value = b.source_model;
   }
 }
@@ -263,7 +287,9 @@ let resizeObserver: ResizeObserver | null = null;
 onMounted(async () => {
   chart = echarts.init(chartRef.value!);
   chart.on("click", onChartClick);
-  resizeObserver = new ResizeObserver(() => chart?.resize());
+  resizeObserver = new ResizeObserver(() => {
+    if (!editing.value) chart?.resize();
+  });
   resizeObserver.observe(chartRef.value!);
   await load();
 });
@@ -276,12 +302,18 @@ onBeforeUnmount(() => {
   chart = null;
 });
 
+watch(
+  () => serviceTrees.canManage,
+  canManage => {
+    if (!canManage && editing.value) closeEditor();
+  }
+);
 watch([enabledRelations, layout], () => render(), { deep: true });
 </script>
 
 <template>
   <div class="graph-page">
-    <div class="graph-toolbar">
+    <div v-show="!editing" class="graph-toolbar">
       <div class="toolbar-left">
         <span class="page-title">关系图谱</span>
         <span class="stat">{{ models.length }} 个模型</span>
@@ -289,6 +321,20 @@ watch([enabledRelations, layout], () => render(), { deep: true });
         <span class="stat">{{ relationTypes.length }} 种关系</span>
       </div>
       <div class="toolbar-right">
+        <n-button
+          v-if="serviceTrees.canManage"
+          type="primary"
+          size="small"
+          :disabled="loading"
+          @click="openEditor()"
+          ><template #icon><TreeIcon /></template>服务树管理</n-button
+        >
+        <n-button
+          v-if="serviceTrees.error"
+          size="small"
+          @click="serviceTrees.load(true)"
+          >重试加载服务树</n-button
+        >
         <n-radio-group
           v-model:value="layout"
           size="small"
@@ -301,7 +347,7 @@ watch([enabledRelations, layout], () => render(), { deep: true });
       </div>
     </div>
 
-    <div class="graph-body">
+    <div v-show="!editing" class="graph-body">
       <aside class="graph-legend">
         <div class="legend-title">关系类型</div>
         <div
@@ -381,12 +427,32 @@ watch([enabledRelations, layout], () => render(), { deep: true });
               暂无关联
             </div>
           </div>
+          <n-button
+            v-if="
+              serviceTrees.canManage &&
+              selectedBindings.some(b => b.source_model !== b.target_model)
+            "
+            type="primary"
+            size="small"
+            block
+            @click="openEditor(selectedModel.id, selectedEdge)"
+            >{{
+              selectedEdge ? "使用此关联创建服务树" : "以此为根创建服务树"
+            }}</n-button
+          >
           <n-button size="small" block @click="goModelConfig">
             前往模型配置
           </n-button>
         </aside>
       </transition>
     </div>
+    <ServiceTreeManager
+      v-if="editing && serviceTrees.canManage"
+      :initial="editing"
+      :models="models"
+      :bindings="bindings"
+      @close="closeEditor"
+    />
   </div>
 </template>
 
@@ -400,6 +466,8 @@ watch([enabledRelations, layout], () => render(), { deep: true });
 }
 
 .graph-toolbar {
+  flex-wrap: wrap;
+  gap: 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -427,9 +495,25 @@ watch([enabledRelations, layout], () => render(), { deep: true });
   }
 
   .toolbar-right {
+    flex-wrap: wrap;
     display: flex;
     align-items: center;
     gap: 10px;
+  }
+
+  .layout-switch {
+    :deep(.n-radio-button) {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      line-height: 1;
+    }
+
+    :deep(.n-radio__label) {
+      padding: 0;
+      font-size: 14px;
+      line-height: 1;
+    }
   }
 }
 

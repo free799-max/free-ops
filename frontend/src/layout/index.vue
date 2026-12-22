@@ -1,7 +1,10 @@
 <script setup lang="ts">
 // 注册本地图标（addIcon 过的图标才能在菜单中通过 IconifyIconOffline 渲染）
 import "@/components/ReIcon/src/offlineIcon";
-import { computed, onMounted, onBeforeUnmount } from "vue";
+import { useUserStoreHook } from "@/store/modules/user";
+import { useModuleStoreHook } from "@/store/modules/module";
+import { useServiceTrees } from "@/store/modules/serviceTrees";
+import { watch, computed, onMounted, onBeforeUnmount } from "vue";
 import { useAppStoreHook } from "@/store/modules/app";
 
 import LayNavbar from "./components/navbar/index.vue";
@@ -10,6 +13,23 @@ import LaySidebar from "./components/sidebar/index.vue";
 import AgentChat from "@/components/AgentChat/index.vue";
 
 const appStore = useAppStoreHook();
+
+const moduleStore = useModuleStoreHook();
+const serviceTrees = useServiceTrees();
+const user = useUserStoreHook();
+watch(
+  () => user.username,
+  () => serviceTrees.reset(),
+  { immediate: true }
+);
+watch(
+  () => [moduleStore.currentModule, user.username],
+  () => {
+    if (moduleStore.currentModule === "cmdb" && user.username)
+      serviceTrees.load();
+  },
+  { immediate: true }
+);
 
 const isMobile = computed(() => appStore.getDevice === "mobile");
 const drawerShow = computed(() => isMobile.value && appStore.sidebar.opened);

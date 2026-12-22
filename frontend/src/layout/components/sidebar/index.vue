@@ -10,6 +10,8 @@ import { usePermissionStoreHook } from "@/store/modules/permission";
 import { h, ref, toRaw, watch, computed, type Component } from "vue";
 import type { MenuOption } from "naive-ui";
 
+import { useServiceTrees } from "@/store/modules/serviceTrees";
+import NodeTree from "~icons/ri/node-tree";
 import MenuFold from "~icons/ri/menu-fold-line";
 import MenuUnfold from "~icons/ri/menu-unfold-line";
 import GitBranch from "~icons/ri/git-branch-line";
@@ -24,6 +26,7 @@ import Settings from "~icons/ri/settings-3-line";
 import Key from "~icons/ri/key-2-line";
 import Sparkling from "~icons/ri/sparkling-2-line";
 import Database from "~icons/ri/database-2-line";
+import Archive from "~icons/ri/archive-line";
 import Server from "~icons/ri/server-line";
 import Refresh from "~icons/ri/refresh-line";
 import Folder from "~icons/ri/folder-3-line";
@@ -39,6 +42,7 @@ const menuLayout = {
 };
 
 const groupIcons: Record<string, Component> = {
+  资产数据: Archive,
   模型管理: Database,
   资产同步: Refresh,
   CMDB管理: Server,
@@ -73,6 +77,7 @@ const router = useRouter();
 const appStore = useAppStoreHook();
 const moduleStore = useModuleStoreHook();
 
+const serviceTrees = useServiceTrees();
 const collapsed = computed(() =>
   props.inDrawer ? false : !appStore.getSidebarStatus
 );
@@ -84,9 +89,34 @@ const wholeMenus = computed(() => usePermissionStoreHook().wholeMenus as any[]);
 const moduleMenus = computed(() =>
   wholeMenus.value
     .filter(item => item.meta?.module === moduleStore.currentModule)
-    .flatMap(item =>
-      item.meta?.flatMenu && item.children?.length ? item.children : [item]
-    )
+    .flatMap(item => {
+      if (item.name === "Assets") {
+        const all = item.children?.[0];
+        if (!all) return [];
+        return [
+          {
+            ...all,
+            meta: {
+              ...all.meta,
+              title: "全部资产",
+              icon: item.meta?.icon,
+              menuGroup: "资产数据"
+            }
+          },
+          ...serviceTrees.trees.map(tree => ({
+            path: "/assets/tree/" + tree.id,
+            meta: {
+              title: tree.name,
+              icon: NodeTree,
+              menuGroup: "资产数据"
+            }
+          }))
+        ];
+      }
+      return item.meta?.flatMenu && item.children?.length
+        ? item.children
+        : [item];
+    })
 );
 
 /** key（解析后的完整路径） -> 菜单节点，用于外链判断 */
@@ -203,8 +233,8 @@ function findParentKeys(
 }
 
 watch(
-  activeKey,
-  key => {
+  [activeKey, moduleMenus],
+  ([key]) => {
     if (collapsed.value) return;
     // 手风琴模式：只展开当前激活菜单的父级链，其余目录自动收起
     expandedKeys.value = findParentKeys(moduleMenus.value, key);

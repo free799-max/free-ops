@@ -7,6 +7,7 @@ import {
   ref,
   watch
 } from "vue";
+import { useServiceTrees } from "@/store/modules/serviceTrees";
 import { useRouter } from "vue-router";
 import Sortable from "sortablejs";
 import { IconifyIconOnline } from "@/components/ReIcon";
@@ -29,6 +30,7 @@ import { modelIconColor } from "../models/modelIcons";
 defineOptions({ name: "CmdbSubscriptions" });
 
 const router = useRouter();
+const serviceTrees = useServiceTrees();
 const models = ref<AssetModel[]>([]);
 const loading = ref(false);
 const actingId = ref<number | null>(null);
@@ -47,6 +49,7 @@ async function load() {
   try {
     const res = await getModels();
     models.value = res.data || [];
+    serviceTrees.load(true);
   } catch {
     message("加载模型列表失败", { type: "error" });
   } finally {

@@ -1,6 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
+from .service_trees import ServiceTreeViewSet
 from .sync.api import DiscoveryViewSet, RunViewSet, SourceViewSet
 from .views import (
     AssetModelViewSet,
@@ -17,6 +18,7 @@ from .views import (
 )
 
 router = DefaultRouter()
+router.register("service-trees", ServiceTreeViewSet, basename="service-tree")
 router.register("sync/sources", SourceViewSet, basename="cmdb-sync-source")
 router.register("sync/runs", RunViewSet, basename="cmdb-sync-run")
 router.register("sync/discoveries", DiscoveryViewSet, basename="cmdb-sync-discovery")

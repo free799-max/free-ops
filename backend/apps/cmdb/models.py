@@ -292,7 +292,12 @@ class AssetInstance(models.Model):
         picked = self._pick_display(values)
         return picked if picked is not None else str(self)
 
-    def _pick_display(self, values):
+    def readable_name(self, fields, *, prefer_name=False):
+        allowed = {f.id for f in fields if f.field_type != "password"}
+        values = (v for v in self.values.all() if v.field_id in allowed)
+        return self._pick_display(values, prefer_name=prefer_name) or f"{self.model.name} #{self.pk}"
+
+    def _pick_display(self, values, *, prefer_name=False):
         display_field_id = self.model.display_field_id
         uniq_val = name_val = None
         for v in values:
@@ -305,7 +310,7 @@ class AssetInstance(models.Model):
                 uniq_val = val
             if v.field.code == "name" and name_val is None:
                 name_val = val
-        for val in (uniq_val, name_val):
+        for val in ((name_val, uniq_val) if prefer_name else (uniq_val, name_val)):
             if val is not None:
                 return self._fmt_display(val)
         return None
@@ -633,3 +638,36 @@ class SyncDiff(models.Model):
         constraints = [models.UniqueConstraint(
             fields=["run", "kind", "region", "external_id"], name="uniq_cmdb_sync_diff",
         )]
+
+
+class ServiceTree(models.Model):
+    """命名的模型路径。实例始终从实际关联中读取。"""
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "草稿"
+        PUBLISHED = "published", "已发布"
+        DISABLED = "disabled", "已停用"
+
+    name = models.CharField("名称", max_length=48, unique=True)
+    root = models.ForeignKey(AssetModel, null=True, on_delete=models.SET_NULL)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+    order = models.PositiveIntegerField(default=0)
+    version = models.PositiveIntegerField(default=1)
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["order", "id"]
+
+
+class ServiceTreeStep(models.Model):
+    tree = models.ForeignKey(ServiceTree, related_name="steps", on_delete=models.CASCADE)
+    level = models.PositiveSmallIntegerField()
+    binding = models.ForeignKey(ModelRelationBinding, null=True, on_delete=models.SET_NULL)
+    reverse = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["level"]
+        constraints = [
+            models.UniqueConstraint(fields=["tree", "level"], name="uniq_service_tree_level")
+        ]

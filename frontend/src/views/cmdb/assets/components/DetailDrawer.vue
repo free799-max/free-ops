@@ -20,6 +20,7 @@ defineOptions({ name: "CmdbAssetDetailDrawer" });
 const props = withDefaults(
   defineProps<{
     show: boolean;
+    readonly?: boolean;
     model: AssetModel | null;
     /** 要展示的实例 id */
     instanceId: number | null;
@@ -79,7 +80,9 @@ const sections = computed<FieldSection[]>(() => {
 
 /** 模型级编辑权限：决定是否出现字段悬停编辑入口（字段级写权限由后端校验兜底） */
 const canChange = computed(() =>
-  props.model ? hasPerms([`*:*:*`, `cmdb:${props.model.code}:change`]) : false
+  !props.readonly && props.model
+    ? hasPerms([`*:*:*`, `cmdb:${props.model.code}:change`])
+    : false
 );
 
 /** 单字段保存成功：先就地更新，再静默拉取实例刷新系统信息（updated_at 等） */
@@ -135,8 +138,8 @@ watch(
         <n-tabs v-model:value="activeTab" type="line" class="tabs-nav">
           <n-tab name="data" tab="数据详情" />
           <n-tab name="relation" tab="关联关系" />
-          <n-tab name="relTable" tab="关联表格" />
-          <n-tab name="history" tab="数据变更" />
+          <n-tab v-if="!readonly" name="relTable" tab="关联表格" />
+          <n-tab v-if="!readonly" name="history" tab="数据变更" />
         </n-tabs>
         <n-button quaternary circle @click="drawerShow = false">
           <template #icon>

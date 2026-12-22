@@ -27,6 +27,13 @@ import {
   type InstanceRow,
   type ModelField
 } from "@/api/cmdb";
+import { useServiceTrees } from "@/store/modules/serviceTrees";
+import {
+  treeRows,
+  type ResourceCount,
+  type TreeMenu
+} from "@/api/serviceTrees";
+import TreeNavigation from "./components/TreeNavigation.vue";
 import ModelNavigation from "./components/ModelNavigation.vue";
 import InstanceForm from "./components/InstanceForm.vue";
 import DetailDrawer from "./components/DetailDrawer.vue";
@@ -37,6 +44,15 @@ import { fmtCell } from "./fieldFormat";
 defineOptions({ name: "CmdbAssets" });
 
 const route = useRoute();
+const treeId = route.params.treeId;
+const serviceTrees = useServiceTrees();
+const tree = ref<TreeMenu | null>(null);
+const path = ref("");
+const missing = ref("");
+const totals = ref<ResourceCount[]>([]);
+const target = ref<number>();
+const modelById = (id: number) => subscribedModels.value.find(m => m.id === id);
+
 const subscribedModels = ref<AssetModel[]>([]);
 const modelsError = ref("");
 const currentModel = ref<AssetModel | null>(null);
@@ -144,11 +160,29 @@ const detailId = ref<number | null>(null);
 const detailTab = ref<"data" | "relation">("data");
 
 async function loadModels() {
+  ++requestId;
   modelsLoading.value = true;
+  currentModel.value = null;
+  tree.value = null;
   modelsError.value = "";
   try {
-    const res = await getModels();
+    const [res] = await Promise.all([
+      getModels(),
+      treeId ? serviceTrees.load() : null
+    ]);
     subscribedModels.value = (res.data || []).filter(m => m.subscribed);
+    if (treeId) {
+      const config = serviceTrees.trees.find(t => String(t.id) === treeId);
+      if (serviceTrees.error) throw new Error("服务树加载失败");
+      if (
+        !config ||
+        config.models.some(id => !subscribedModels.value.some(m => m.id === id))
+      )
+        throw new Error("服务树已停用或未订阅全部关联模型");
+      tree.value = config;
+      selectPath("");
+      return;
+    }
     const { code, groupId } = route.redirectedFrom?.params ?? {};
     const model =
       subscribedModels.value.find(m =>
@@ -162,8 +196,20 @@ async function loadModels() {
   }
 }
 
+function selectPath(key: string, modelId?: number) {
+  path.value = key;
+  if (!modelId) totals.value = [];
+  target.value = modelId;
+  // 目标模型由后端根据实际关联决定，加载期间不显示旧分支的列和筛选。
+  resetTable(null);
+}
 function selectModel(m: AssetModel) {
   if (currentModel.value?.id === m.id) return;
+  resetTable(m);
+}
+function resetTable(m: AssetModel | null) {
+  missing.value = "";
+  detailVisible.value = false;
   currentModel.value = m;
   rows.value = [];
   total.value = 0;
@@ -172,33 +218,67 @@ function selectModel(m: AssetModel) {
   filterOpen.value = false;
   filterConditions.value = [];
   appliedSpec.value = null;
-  initSelectedFields(m);
+  if (m) initSelectedFields(m);
   loadRows();
 }
 
 // 快速切换模型或翻页时，只有最后一次请求可以更新当前表格。
 let requestId = 0;
 async function loadRows() {
-  if (!currentModel.value) return;
+  if (!tree.value && !currentModel.value) return;
   const id = ++requestId;
   loading.value = true;
   loadError.value = "";
   try {
-    const res = await getInstances(currentModel.value.code, {
+    const params = {
       page: page.value,
       page_size: pageSize.value,
       search: search.value || undefined,
       query: appliedSpec.value?.conditions.length
         ? JSON.stringify(appliedSpec.value)
         : undefined
-    });
-    if (id !== requestId) return;
-    rows.value = res.data.list;
-    total.value = res.data.total;
+    };
+    if (tree.value) {
+      const { data } = await treeRows(tree.value, path.value, {
+        ...params,
+        target: target.value
+      });
+      if (id !== requestId) return;
+      const model = subscribedModels.value.find(m => m.id === data.model_id);
+      if (!model) throw new Error("模型已变化，请刷新");
+      const filtered = {
+        ...model,
+        fields: model.fields.filter(f => data.fields.includes(f.id))
+      };
+      if (
+        currentModel.value?.id !== model.id ||
+        currentModel.value.fields.length !== filtered.fields.length ||
+        currentModel.value.fields.some(
+          (field, i) => field.id !== filtered.fields[i].id
+        )
+      ) {
+        currentModel.value = filtered;
+        initSelectedFields(filtered);
+      }
+      totals.value = data.totals;
+      missing.value = data.missing;
+      rows.value = data.list;
+      total.value = data.total;
+    } else {
+      const res = await getInstances(currentModel.value.code, params);
+      if (id !== requestId) return;
+      rows.value = res.data.list;
+      total.value = res.data.total;
+    }
   } catch (e: any) {
     if (id !== requestId) return;
     rows.value = [];
     total.value = 0;
+    if (tree.value && [403, 404, 409].includes(e?.response?.status)) {
+      message(e.message || "服务树已变化", { type: "warning" });
+      if (path.value) return loadModels();
+      if (e.response.status !== 409) serviceTrees.load(true);
+    }
     loadError.value = e?.message || "加载失败";
   } finally {
     if (id === requestId) loading.value = false;
@@ -246,7 +326,7 @@ function clearFilters() {
 }
 
 function can(action: "add" | "change" | "delete") {
-  if (!currentModel.value) return false;
+  if (treeId || !currentModel.value) return false;
   return hasPerms([`*:*:*`, `cmdb:${currentModel.value.code}:${action}`]);
 }
 
@@ -427,8 +507,16 @@ onMounted(loadModels);
 
 <template>
   <div class="assets-layout">
+    <TreeNavigation
+      v-if="tree"
+      :tree="tree"
+      :models="subscribedModels"
+      :selected="path"
+      @select="selectPath"
+      @refresh="loadModels"
+    />
     <ModelNavigation
-      v-if="currentModel"
+      v-else-if="currentModel"
       :models="subscribedModels"
       :current="currentModel"
       @select="selectModel"
@@ -439,6 +527,21 @@ onMounted(loadModels);
       class="page"
       :aria-label="currentModel.name"
     >
+      <n-tabs
+        v-if="tree && totals.length > 1 && !missing"
+        class="resource-tabs"
+        size="small"
+        type="line"
+        :value="currentModel.id"
+        @update:value="selectPath(path, $event)"
+      >
+        <n-tab
+          v-for="item in totals"
+          :key="item.model"
+          :name="item.model"
+          :tab="modelById(item.model)?.name + ' (' + item.count + ')'"
+        />
+      </n-tabs>
       <div class="toolbar">
         <div class="search-box">
           <n-input
@@ -450,7 +553,12 @@ onMounted(loadModels);
             @keyup.enter="searchRows"
             @clear="searchRows"
           />
-          <n-button class="search-btn" size="small" @click="searchRows">
+          <n-button
+            class="search-btn"
+            type="primary"
+            size="small"
+            @click="searchRows"
+          >
             搜索
           </n-button>
           <n-popover
@@ -547,6 +655,20 @@ onMounted(loadModels);
       </div>
 
       <n-alert
+        v-if="missing && !loadError"
+        type="info"
+        :bordered="false"
+        class="load-error"
+        >未关联{{ missing }}，当前显示所选{{ currentModel.name }}。</n-alert
+      >
+      <n-alert
+        v-if="!treeId && serviceTrees.error"
+        type="warning"
+        class="load-error"
+        >服务树菜单加载失败
+        <n-button text @click="serviceTrees.load(true)">重试</n-button></n-alert
+      >
+      <n-alert
         v-if="loadError"
         type="error"
         :bordered="false"
@@ -584,11 +706,16 @@ onMounted(loadModels);
       </div>
     </section>
     <div v-else class="page models-loading">
-      <template v-if="modelsLoading">
+      <template v-if="modelsLoading || (tree && loading)">
         <n-spin size="large" />
-        <span class="models-loading-text">模型加载中…</span>
+        <span class="models-loading-text">{{
+          treeId ? "服务树加载中…" : "模型加载中…"
+        }}</span>
       </template>
-      <n-empty v-else-if="modelsError" :description="modelsError">
+      <n-empty
+        v-else-if="modelsError || loadError"
+        :description="modelsError || loadError"
+      >
         <template #extra>
           <n-button size="small" @click="loadModels">重新加载</n-button>
         </template>
@@ -620,6 +747,7 @@ onMounted(loadModels);
 
     <DetailDrawer
       v-model:show="detailVisible"
+      :readonly="!!treeId"
       :model="currentModel"
       :instance-id="detailId"
       :initial-tab="detailTab"
@@ -669,6 +797,10 @@ onMounted(loadModels);
   min-width: 0;
   min-height: 0;
   padding: clamp(12px, 3vw - 18px, 20px);
+}
+
+.resource-tabs {
+  margin-bottom: 12px;
 }
 
 .toolbar-right {

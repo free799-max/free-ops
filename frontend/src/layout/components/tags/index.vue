@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useServiceTrees } from "@/store/modules/serviceTrees";
 import { routerArrays } from "@/layout/types";
 import { useRoute, useRouter } from "vue-router";
 import { NIcon } from "naive-ui";
@@ -14,6 +15,7 @@ import ArrowDown from "~icons/ri/arrow-down-s-line";
 import ChromeBg from "./ChromeBg.vue";
 
 const route = useRoute();
+const serviceTrees = useServiceTrees();
 const router = useRouter();
 const multiTagsStore = useMultiTagsStoreHook();
 
@@ -46,7 +48,10 @@ watch(
     const tag: any = {
       path: route.path,
       name: route.name,
-      meta: route.meta
+      meta:
+        route.name === "AssetServiceTree"
+          ? { ...route.meta, showLink: true }
+          : route.meta
     };
     if (Object.keys(route.query).length) tag.query = route.query;
     if (Object.keys(route.params).length) tag.params = route.params;
@@ -197,7 +202,7 @@ watch(
             <div class="chrome-tab__bg">
               <ChromeBg />
             </div>
-            <span class="tag-title">{{ item.meta?.title }}</span>
+            <span class="tag-title">{{ serviceTrees.title(item) }}</span>
             <span
               v-if="!isFixedTag(item)"
               class="chrome-close-btn"

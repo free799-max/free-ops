@@ -149,3 +149,17 @@ def get_user_model_permissions(user) -> dict:
             "delete": op.get("can_delete", False),
         }
     return result
+
+
+def visible_names(user, instances):
+    """批量解析关联实例名称，每个可见模型只计算一次可读字段。"""
+    subscribed = subscribed_model_ids(user)
+    fields = {}
+    names = {}
+    for inst in instances:
+        if subscribed is not None and inst.model_id not in subscribed:
+            continue
+        if inst.model_id not in fields:
+            fields[inst.model_id] = readable_field_ids(user, inst.model)
+        names[inst.pk] = inst.readable_name(fields[inst.model_id])
+    return names
