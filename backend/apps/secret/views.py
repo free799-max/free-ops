@@ -55,7 +55,13 @@ def log_access(secret, action, operator, source="", detail="",
         action=action, operator=operator, source=source, detail=detail)
 
 
+class CharInFilter(django_filters.BaseInFilter, django_filters.CharFilter):
+    pass
+
+
 class SecretFilter(django_filters.FilterSet):
+    secret_type__in = CharInFilter(field_name="secret_type", lookup_expr="in")
+
     class Meta:
         model = Secret
         fields = {"secret_type": ["exact"], "created_by": ["exact"]}
@@ -74,7 +80,7 @@ class SecretViewSet(viewsets.GenericViewSet,
 
     def get_queryset(self):
         qs = Secret.objects.select_related("created_by") \
-            .annotate(binding_count=Count("bindings"))
+            .annotate(binding_count=Count("bindings")).order_by("-id")
         user = self.request.user
         if user.is_staff and self.request.query_params.get("all") == "1":
             return qs

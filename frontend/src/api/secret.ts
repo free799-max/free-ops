@@ -187,6 +187,8 @@ export interface SecretAccessLog {
 
 export interface SecretQuery {
   secret_type?: SecretType;
+  /** 多个类型过滤（逗号分隔） */
+  secret_type__in?: string;
   /** 名称模糊搜索 */
   search?: string;
   /** 管理员传 1 查看全部 */
