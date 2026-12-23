@@ -32,10 +32,11 @@ import {
 } from "./modelIcons";
 import FieldCards from "./components/FieldCards.vue";
 import RelationDefs from "./components/RelationDefs.vue";
+import HookPanel from "./components/HookPanel.vue";
 
 defineOptions({ name: "CmdbModels" });
 
-/** 右侧面板当前 tab：模型字段 / 模型关联 */
+/** 右侧面板当前 tab：模型字段 / 模型关联 / 触发器 */
 const activeTab = ref("fields");
 
 /** 图标选择器弹层开关与搜索关键字 */
@@ -522,6 +523,9 @@ onBeforeUnmount(() => {
         </n-tab-pane>
         <n-tab-pane name="relations" tab="模型关联">
           <RelationDefs :model="current" :models="models" />
+        </n-tab-pane>
+        <n-tab-pane name="hooks" tab="触发器">
+          <HookPanel :model="current" :models="models" />
         </n-tab-pane>
       </n-tabs>
       <n-empty v-else description="请选择左侧模型" class="empty" />

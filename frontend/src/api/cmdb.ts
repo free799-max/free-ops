@@ -453,3 +453,140 @@ export const saveFieldPermissionsBulk = (data: {
   model: number;
   fields: Array<{ field: number; can_read: boolean; can_write: boolean }>;
 }) => http.post<R, any>(`${base}/field-permissions/bulk/`, { data });
+
+// ---------------- 模型触发器 ----------------
+
+export type ModelHookActionType = "http" | "task";
+export type ModelHookEvent = "create" | "update" | "delete";
+export type ModelHookSource = "manual" | "sync";
+
+export type ModelHookConditionOp =
+  | "eq"
+  | "ne"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "contains"
+  | "in"
+  | "empty"
+  | "not_empty";
+
+export interface ModelHookCondition {
+  field: string;
+  op: ModelHookConditionOp;
+  value?: any;
+}
+
+export interface HookTargetHost {
+  resource: "vm" | "physical_machine" | "cloud_vm";
+  value: string;
+  label?: string;
+}
+
+export interface ModelHookActionConfig {
+  method?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  body_type?: "json" | "raw";
+  body?: string;
+  expected_status?: number[];
+  verify_ssl?: boolean;
+  mode?: "apply" | "plan";
+  inputs?: Record<string, any>;
+  target_hosts?: HookTargetHost[];
+}
+
+export interface ModelHook {
+  id: number;
+  model: number;
+  model_name: string | null;
+  name: string;
+  action_type: ModelHookActionType;
+  events: ModelHookEvent[];
+  sources: ModelHookSource[];
+  watch_fields: string[];
+  conditions: ModelHookCondition[];
+  action_config: ModelHookActionConfig;
+  template: number | null;
+  template_name: string | null;
+  project_name: string | null;
+  timeout_seconds: number;
+  is_active: boolean;
+  order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type HookExecutionStatus =
+  | "queued"
+  | "running"
+  | "success"
+  | "failed"
+  | "canceled"
+  | "timeout";
+
+export interface HookExecution {
+  id: number;
+  hook: number | null;
+  hook_name: string;
+  model: number;
+  instance_id: number;
+  instance_label: string;
+  event: ModelHookEvent;
+  action_type: ModelHookActionType;
+  source: string;
+  status: HookExecutionStatus;
+  request_data: Record<string, any>;
+  response_status: number | null;
+  response_body: string;
+  error: string;
+  duration_ms: number | null;
+  operator: number | null;
+  operator_name: string | null;
+  task_run: number | null;
+  task_run_status: string | null;
+  retry_of: number | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export const getModelHooks = (params?: {
+  model?: number | string;
+  action_type?: string;
+}) => http.get<R<ModelHook[]>, any>(`${base}/hooks/`, { params });
+
+export const createModelHook = (data: Partial<ModelHook>) =>
+  http.post<R<ModelHook>, any>(`${base}/hooks/`, { data });
+
+export const updateModelHook = (id: number, data: Partial<ModelHook>) =>
+  http.request<R<ModelHook>>("patch", `${base}/hooks/${id}/`, { data });
+
+export const deleteModelHook = (id: number) =>
+  http.request<R>("delete", `${base}/hooks/${id}/`);
+
+export const testModelHook = (
+  id: number,
+  data?: { instance_id?: number | null; event?: ModelHookEvent }
+) =>
+  http.post<R<HookExecution>, any>(`${base}/hooks/${id}/test/`, {
+    data: data || {}
+  });
+
+export const getHookExecutions = (params: {
+  instance_id?: number;
+  model?: number | string;
+  hook?: number;
+  status?: string;
+  event?: string;
+  page?: number;
+  page_size?: number;
+}) =>
+  http.get<R<{ total: number; list: HookExecution[] }>, any>(
+    `${base}/hook-executions/`,
+    { params }
+  );
+
+export const retryHookExecution = (id: number) =>
+  http.post<R<HookExecution>, any>(`${base}/hook-executions/${id}/retry/`);

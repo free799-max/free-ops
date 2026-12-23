@@ -16,7 +16,12 @@ export type TaskRunStatus =
   | "canceled"
   | "timeout";
 export type TaskRunMode = "apply" | "plan";
-export type TaskTriggerType = "manual" | "schedule" | "webhook" | "api";
+export type TaskTriggerType =
+  | "manual"
+  | "schedule"
+  | "webhook"
+  | "api"
+  | "hook";
 export type TaskRefPolicy = "branch" | "tag" | "commit";
 export type TaskInventoryType = "static" | "dynamic" | "cmdb";
 
@@ -67,7 +72,8 @@ export const TRIGGER_LABELS: Record<TaskTriggerType, string> = {
   manual: "手动",
   schedule: "定时",
   webhook: "Git Webhook",
-  api: "API"
+  api: "API",
+  hook: "CMDB 触发器"
 };
 
 export const REF_POLICY_LABELS: Record<TaskRefPolicy, string> = {
@@ -231,14 +237,16 @@ export interface TaskArtifact {
 export const RUN_ENGINES = {
   ...ENGINE_LABELS,
   monitor_check: "监控告警",
-  jenkins_logs: "发布日志"
+  jenkins_logs: "发布日志",
+  cmdb_hook: "CMDB 触发器"
 };
 export type RunEngine = keyof typeof RUN_ENGINES;
 export const POOL_LABELS: Record<string, string> = {
   default: "自动化执行",
   cmdb: "资产同步",
   monitor: "监控告警",
-  jenkins: "发布日志"
+  jenkins: "发布日志",
+  hook: "CMDB 触发器"
 };
 export interface WorkerNode {
   worker_id: string;

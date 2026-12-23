@@ -14,8 +14,11 @@ import InlineEditCell from "./InlineEditCell.vue";
 import RelationsPanel from "./RelationsPanel.vue";
 import RelationsTable from "./RelationsTable.vue";
 import HistoryPanel from "./HistoryPanel.vue";
+import HookLogsTable from "@/views/cmdb/components/HookLogsTable.vue";
 
 defineOptions({ name: "CmdbAssetDetailDrawer" });
+
+type DetailTab = "data" | "relation" | "relTable" | "history" | "hookLogs";
 
 const props = withDefaults(
   defineProps<{
@@ -25,7 +28,7 @@ const props = withDefaults(
     /** 要展示的实例 id */
     instanceId: number | null;
     /** 打开时定位的标签页（详情按钮用 data，关联关系按钮用 relation） */
-    initialTab?: "data" | "relation" | "relTable" | "history";
+    initialTab?: DetailTab;
   }>(),
   { initialTab: "data" }
 );
@@ -41,7 +44,7 @@ const drawerShow = computed({
   set: v => emit("update:show", v)
 });
 
-const activeTab = ref<"data" | "relation" | "relTable" | "history">("data");
+const activeTab = ref<DetailTab>("data");
 const loading = ref(false);
 const instance = ref<InstanceRow | null>(null);
 
@@ -140,6 +143,7 @@ watch(
           <n-tab name="relation" tab="关联关系" />
           <n-tab v-if="!readonly" name="relTable" tab="关联表格" />
           <n-tab v-if="!readonly" name="history" tab="数据变更" />
+          <n-tab v-if="!readonly" name="hookLogs" tab="触发记录" />
         </n-tabs>
         <n-button quaternary circle @click="drawerShow = false">
           <template #icon>
@@ -260,6 +264,11 @@ watch(
           :instance-id="instanceId"
           @rolled-back="onRolledBack"
         />
+      </div>
+
+      <!-- 触发记录 -->
+      <div v-if="activeTab === 'hookLogs'" class="pane">
+        <HookLogsTable :model="model" :instance-id="instanceId" />
       </div>
     </n-drawer-content>
   </n-drawer>
