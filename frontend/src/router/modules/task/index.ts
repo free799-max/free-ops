@@ -26,12 +26,6 @@ export default {
       }
     },
     {
-      path: "/task/workers",
-      name: "TaskWorkers",
-      component: () => import("@/views/task/workers/index.vue"),
-      meta: { icon: "ri:server-line", title: "工作池与节点", menuGroup: "执行" }
-    },
-    {
       path: "/task/templates",
       name: "TaskTemplates",
       component: () => import("@/views/task/templates/index.vue"),
@@ -46,6 +40,26 @@ export default {
       name: "TaskSchedules",
       component: () => import("@/views/task/schedules/index.vue"),
       meta: { icon: "ri:time-line", title: "定时任务", menuGroup: "执行" }
+    },
+    {
+      path: "/task/workers",
+      name: "TaskWorkers",
+      component: () => import("@/views/task/workers/index.vue"),
+      meta: {
+        icon: "ri:node-tree",
+        title: "执行节点",
+        menuGroup: "运行资源"
+      }
+    },
+    {
+      path: "/task/inventories",
+      name: "TaskInventories",
+      component: () => import("@/views/task/inventories/index.vue"),
+      meta: {
+        icon: "ri:server-line",
+        title: "主机清单",
+        menuGroup: "运行资源"
+      }
     },
     {
       path: "/task/projects",
@@ -68,12 +82,6 @@ export default {
       name: "TaskEnvironments",
       component: () => import("@/views/task/environments/index.vue"),
       meta: { icon: "ri:settings-6-line", title: "环境变量", menuGroup: "配置" }
-    },
-    {
-      path: "/task/inventories",
-      name: "TaskInventories",
-      component: () => import("@/views/task/inventories/index.vue"),
-      meta: { icon: "ri:server-line", title: "主机清单", menuGroup: "配置" }
     }
   ]
 } satisfies RouteConfigsTable;

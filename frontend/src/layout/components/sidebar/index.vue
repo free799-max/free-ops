@@ -46,6 +46,7 @@ const groupIcons: Record<string, Component> = {
   模型管理: Database,
   资产同步: Refresh,
   CMDB管理: Server,
+  运行资源: Server,
   流水线: GitBranch,
   应用: Apps,
   配置: Equalizer,

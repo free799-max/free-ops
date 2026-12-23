@@ -186,6 +186,7 @@ const columns = computed<DataTableColumns<TaskTemplate>>(() => [
         {
           text: true,
           type: "primary",
+          style: "font-size: 12px",
           onClick: () => openRuns(row)
         },
         { default: () => row.name }
@@ -251,7 +252,8 @@ const columns = computed<DataTableColumns<TaskTemplate>>(() => [
   {
     title: "操作",
     key: "actions",
-    width: 185,
+    width: 164,
+    className: "ops-col",
     align: "center",
     fixed: "right",
     render: row => {
@@ -388,6 +390,7 @@ onMounted(async () => {
     <n-data-table
       remote
       size="small"
+      :scroll-x="1290"
       :columns="columns"
       :data="rows"
       :loading="loading"
@@ -414,12 +417,14 @@ onMounted(async () => {
 .page {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   height: calc(100vh - 60px - 28px);
 }
 
 .toolbar {
   display: flex;
   flex: 0 0 auto;
+  flex-wrap: wrap;
   gap: 12px;
   align-items: center;
   margin-bottom: 16px;
@@ -431,21 +436,33 @@ onMounted(async () => {
 
 .action-cell {
   display: flex;
-  gap: 4px;
+  gap: 3px;
   align-items: center;
   justify-content: center;
+}
+
+.page :deep(.ops-col) {
+  padding-right: 6px !important;
+  padding-left: 6px !important;
 }
 
 .page :deep(.n-data-table) {
   display: flex;
   flex: 1;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   font-size: 12px;
 }
 
 .page :deep(.n-data-table-wrapper) {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+}
+
+.page :deep(.n-data-table__pagination) {
+  /* 避开右下角的助手悬浮按钮 */
+  padding-right: 48px;
 }
 </style>
