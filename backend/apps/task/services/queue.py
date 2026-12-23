@@ -17,14 +17,15 @@ ACTIVE_STATUSES = ("preparing", "running")
 @transaction.atomic
 def create_run(template, *, inputs=None, target_hosts=None, mode="apply",
                user=None, trigger_type="manual", ref=None, debug=False, retry_of=None,
-               rows=None, cron=""):
+               rows=None, cron="", allow_empty_targets=False):
     if not template.enabled:
         raise VariableError("任务模板已停用")
     if mode not in dict(TaskRun.MODE_CHOICES):
         raise VariableError(f"执行模式非法: {mode}")
 
     target_hosts = normalize_target_hosts(
-        target_hosts, required=template.engine == "ansible")
+        target_hosts,
+        required=template.engine == "ansible" and not allow_empty_targets)
     inputs = inputs or {}
     pool_id, attach = "default", None
     if template.engine == "internal":

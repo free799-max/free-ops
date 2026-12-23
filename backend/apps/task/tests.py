@@ -158,6 +158,12 @@ class QueueTests(TestCase):
         with self.assertRaises(TargetValidationError):
             queue.create_run(self.template, target_hosts=[])
 
+    def test_ansible_allow_empty_targets_opt_in(self):
+        run = queue.create_run(
+            self.template, target_hosts=[], trigger_type="hook",
+            allow_empty_targets=True)
+        self.assertEqual(run.target_hosts, [])
+
 
 class ApiTests(TestCase):
     def setUp(self):
@@ -618,6 +624,17 @@ class AnsibleInventoryTests(TestCase):
         self.assertFalse(key_path.exists())
         self.assertTrue(repo_file.exists())
         self.assertTrue((self.repo_root / "legacy.yml").exists())
+
+    @mock.patch("apps.task.engines.ansible.resolve_host_credential")
+    def test_empty_targets_writes_localhost_inventory(self, resolve):
+        self.run.target_hosts = []
+        inventory = AnsibleEngine()._inventory(self.ctx)
+        resolve.assert_not_called()
+        self.assertEqual(inventory, self.workspace / "inventory.yml")
+        data = yaml.safe_load(inventory.read_text(encoding="utf-8"))
+        self.assertEqual(
+            data["all"]["hosts"]["localhost"], {"ansible_connection": "local"})
+        self.assertIn(inventory, self.ctx.extras["sensitive_files"])
 
     @mock.patch("apps.task.engines.ansible.resolve_host_credential")
     def test_credential_error_identifies_target(self, resolve):

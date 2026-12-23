@@ -100,6 +100,10 @@ def execute_run(run_id: int, *, worker_id: str) -> None:
     if run.engine in periodic.JOBS:
         periodic.execute(run)
         return
+    if run.engine == "cmdb_hook":
+        from apps.cmdb.hooks.executor import execute_http_hook
+        execute_http_hook(run)
+        return
     if run.engine == "internal":
         from .services.internal import resolve
         resolve(run.inputs).execute(run)

@@ -207,6 +207,7 @@ class TaskRun(models.Model):
     TRIGGER_CHOICES = [
         ("manual", "手动"), ("schedule", "定时"),
         ("webhook", "Git Webhook"), ("api", "API"),
+        ("hook", "CMDB 触发器"),
     ]
 
     pool = models.ForeignKey(WorkPool, on_delete=models.PROTECT, default="default", related_name="runs")

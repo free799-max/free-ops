@@ -254,9 +254,10 @@ class TaskRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
         if source.template is None:
             return fail("任务模板已删除，无法重试")
         try:
+            is_hook = source.trigger_type == "hook"
             target_hosts = validate_target_hosts(
                 source.target_hosts, user=request.user,
-                required=source.template.engine == "ansible")
+                required=source.template.engine == "ansible" and not is_hook)
             run = queue.create_run(
                 source.template,
                 inputs=source.inputs or {},
@@ -266,6 +267,7 @@ class TaskRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
                 trigger_type="manual",
                 ref=source.ref or None,
                 debug=source.debug, retry_of=source, rows=request.data.get("rows"),
+                allow_empty_targets=is_hook,
             )
         except (TargetValidationError, VariableError) as exc:
             return fail(str(exc))

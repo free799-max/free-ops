@@ -316,9 +316,18 @@ def persist(run, item, actor):
     if diff:
         instance.updated_by = actor
         instance.save(update_fields=["updated_by", "updated_at"])
-        item.change = record_change(instance, "create" if item.action == "create" else "update",
+        event_action = "create" if item.action == "create" else "update"
+        item.change = record_change(instance, event_action,
                                     snapshot=cleaned if item.action == "create" else None,
                                     diff=diff if item.action != "create" else [], operator=actor)
+        from ..hooks.service import dispatch_hook_event, fallback_label
+        current_data = cleaned if event_action == "create" else read_instance_values(instance)
+        dispatch_hook_event(model, event_action, [{
+            "instance_id": instance.pk,
+            "data": current_data,
+            "changes": item.change.changes,
+            "display_name": fallback_label(model.name, instance.pk, current_data),
+        }], operator=actor, source="sync")
     mapping = run.revision.get("mapping", {}).get(item.kind, {})
     link_relation(instance, cleaned, item.kind, mapping)
     binding, _ = SyncBinding.objects.get_or_create(

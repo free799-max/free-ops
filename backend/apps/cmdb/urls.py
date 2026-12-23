@@ -7,10 +7,12 @@ from .views import (
     AssetModelViewSet,
     FieldPermissionViewSet,
     FieldTemplateViewSet,
+    HookExecutionViewSet,
     InstanceViewSet,
     ModelFieldGroupViewSet,
     ModelFieldViewSet,
     ModelGroupViewSet,
+    ModelHookViewSet,
     ModelPermissionViewSet,
     ModelRelationBindingViewSet,
     ModelRelationViewSet,
@@ -34,5 +36,7 @@ router.register("instances", InstanceViewSet, basename="instance")
 router.register("subscriptions", ModelSubscriptionViewSet, basename="subscription")
 router.register("model-permissions", ModelPermissionViewSet, basename="model-permission")
 router.register("field-permissions", FieldPermissionViewSet, basename="field-permission")
+router.register("hooks", ModelHookViewSet, basename="model-hook")
+router.register("hook-executions", HookExecutionViewSet, basename="hook-execution")
 
 urlpatterns = [path("", include(router.urls))]

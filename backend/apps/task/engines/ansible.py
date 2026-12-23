@@ -37,9 +37,16 @@ class AnsibleEngine(EngineAdapter):
         return path
 
     def _inventory(self, ctx: ExecutionContext):
-        targets = normalize_target_hosts(ctx.run.target_hosts, required=True)
-        resolved_targets = []
+        targets = normalize_target_hosts(ctx.run.target_hosts, required=False)
         sensitive_files = ctx.extras.setdefault("sensitive_files", [])
+        if not targets:
+            inventory = write_private(
+                Path(ctx.workspace) / "inventory.yml",
+                "all:\n  hosts:\n    localhost:\n      ansible_connection: local\n",
+            )
+            sensitive_files.append(inventory)
+            return inventory
+        resolved_targets = []
         for target in targets:
             try:
                 resolved, error = resolve_host_credential(

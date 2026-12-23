@@ -520,6 +520,124 @@ class InstanceChange(models.Model):
         return f"{self.model.code}#{self.instance_id} {self.action}"
 
 
+class ModelHook(models.Model):
+    """模型触发器：实例新增/更新/删除后异步触发 HTTP 接口或任务模板。"""
+
+    class ActionType(models.TextChoices):
+        HTTP = "http", "请求接口"
+        TASK = "task", "执行任务"
+
+    EVENT_CHOICES = [
+        ("create", "新增"), ("update", "更新"), ("delete", "删除"),
+    ]
+    SOURCE_CHOICES = [
+        ("manual", "手动/API 变更"), ("sync", "资产同步"),
+    ]
+
+    model = models.ForeignKey(
+        AssetModel, on_delete=models.CASCADE, related_name="hooks", verbose_name="所属模型"
+    )
+    name = models.CharField("触发器名称", max_length=64)
+    action_type = models.CharField(
+        "动作类型", max_length=16, choices=ActionType.choices, default=ActionType.HTTP
+    )
+    events = models.JSONField("触发事件", default=list)
+    sources = models.JSONField("触发来源", default=list)
+    watch_fields = models.JSONField(
+        "监听字段", default=list, blank=True,
+        help_text="仅对更新事件生效：至少一个字段变化才触发，空为任意字段变化",
+    )
+    conditions = models.JSONField(
+        "触发条件", default=list, blank=True,
+        help_text='如 [{"field": "status", "op": "eq", "value": "running"}]，全部满足才触发',
+    )
+    action_config = models.JSONField("动作配置", default=dict)
+    template = models.ForeignKey(
+        "task.TaskTemplate", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="cmdb_hooks", verbose_name="任务模板",
+    )
+    timeout_seconds = models.PositiveIntegerField("HTTP 超时（秒）", default=30)
+    is_active = models.BooleanField("启用", default=True)
+    order = models.PositiveIntegerField("排序", default=0)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="+", verbose_name="创建人",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["order", "id"]
+        verbose_name = "触发器"
+        verbose_name_plural = "触发器"
+
+    def __str__(self):
+        return f"{self.model.code}:{self.name}"
+
+
+class HookExecution(models.Model):
+    """触发器执行记录：instance_id 用普通列保留，实例删除后仍可追溯。"""
+
+    class Status(models.TextChoices):
+        QUEUED = "queued", "排队中"
+        RUNNING = "running", "执行中"
+        SUCCESS = "success", "成功"
+        FAILED = "failed", "失败"
+        CANCELED = "canceled", "已取消"
+        TIMEOUT = "timeout", "超时"
+
+    hook = models.ForeignKey(
+        ModelHook, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="executions", verbose_name="触发器",
+    )
+    hook_name = models.CharField("触发器名称快照", max_length=64)
+    model = models.ForeignKey(
+        AssetModel, on_delete=models.CASCADE,
+        related_name="hook_executions", verbose_name="模型",
+    )
+    instance_id = models.BigIntegerField("实例 ID", db_index=True)
+    instance_label = models.CharField("实例名称快照", max_length=255, blank=True, default="")
+    event = models.CharField("触发事件", max_length=16)
+    action_type = models.CharField("动作类型", max_length=16)
+    source = models.CharField("触发来源", max_length=16, default="manual")
+    status = models.CharField(
+        "状态", max_length=16, choices=Status.choices,
+        default=Status.QUEUED, db_index=True,
+    )
+    context_snapshot = models.JSONField("触发数据快照", default=dict, blank=True)
+    request_data = models.JSONField("请求/任务参数快照", default=dict, blank=True)
+    response_status = models.IntegerField("响应状态码", null=True, blank=True)
+    response_body = models.TextField("响应内容", blank=True, default="")
+    error = models.TextField("错误信息", blank=True, default="")
+    duration_ms = models.PositiveIntegerField("耗时（ms）", null=True, blank=True)
+    operator = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="cmdb_hook_executions", verbose_name="操作人",
+    )
+    task_run = models.ForeignKey(
+        "task.TaskRun", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="cmdb_hook_executions", verbose_name="关联任务执行",
+    )
+    retry_of = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.SET_NULL, related_name="retries"
+    )
+    created_at = models.DateTimeField("触发时间", auto_now_add=True, db_index=True)
+    started_at = models.DateTimeField("开始时间", null=True, blank=True)
+    finished_at = models.DateTimeField("结束时间", null=True, blank=True)
+
+    class Meta:
+        ordering = ["-id"]
+        indexes = [
+            models.Index(fields=["model", "instance_id"], name="idx_hookexec_model_inst"),
+            models.Index(fields=["hook", "created_at"], name="idx_hookexec_hook_time"),
+        ]
+        verbose_name = "触发器执行记录"
+        verbose_name_plural = "触发器执行记录"
+
+    def __str__(self):
+        return f"{self.hook_name} {self.instance_id} {self.status}"
+
+
 def split_regions(value):
     """地域或网络域支持逗号分隔的多个取值，返回去空白后的列表。"""
     return [r.strip() for r in value.split(",") if r.strip()]

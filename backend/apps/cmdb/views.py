@@ -12,12 +12,14 @@ from .models import (
     AssetModel,
     FieldPermission,
     FieldTemplate,
+    HookExecution,
     InstanceChange,
     InstanceRelation,
     InstanceValue,
     ModelField,
     ModelFieldGroup,
     ModelGroup,
+    ModelHook,
     ModelPermission,
     ModelRelation,
     ModelRelationBinding,
@@ -40,6 +42,15 @@ from .serializers import (
     record_change,
     validate_instance_data,
     write_instance_values,
+)
+from .hooks.serializers import HookExecutionSerializer, ModelHookSerializer
+from .hooks.service import (
+    TERMINAL_STATUSES,
+    dispatch_hook_event,
+    fallback_label,
+    retry_execution,
+    sync_executions_status,
+    trigger_test,
 )
 from .services import permissions as perms_svc
 from .services import query as query_svc
@@ -515,6 +526,12 @@ class InstanceViewSet(InstanceListMixin, viewsets.ViewSet):
             write_instance_values(instance, cleaned)
             record_change(instance, "create", snapshot=cleaned,
                           operator=request.user)
+            dispatch_hook_event(model, "create", [{
+                "instance_id": instance.pk,
+                "data": cleaned,
+                "changes": [],
+                "display_name": fallback_label(model.name, instance.pk, cleaned),
+            }], operator=request.user, source="manual")
         readable = perms_svc.readable_field_ids(request.user, model)
         return ok(self._serialize_many(model, [instance], readable)[0], status_code=201)
 
@@ -570,6 +587,15 @@ class InstanceViewSet(InstanceListMixin, viewsets.ViewSet):
                                snapshot=cleaned, operator=request.user)
                 for inst, cleaned in zip(instances, cleaned_rows)
             ])
+            dispatch_hook_event(model, "create", [
+                {
+                    "instance_id": inst.pk,
+                    "data": cleaned_row,
+                    "changes": [],
+                    "display_name": fallback_label(model.name, inst.pk, cleaned_row),
+                }
+                for inst, cleaned_row in zip(instances, cleaned_rows)
+            ], operator=request.user, source="manual")
         return ok({"created": len(instances)}, status_code=201)
 
     def partial_update(self, request, pk=None):
@@ -601,7 +627,13 @@ class InstanceViewSet(InstanceListMixin, viewsets.ViewSet):
             instance.updated_by = request.user
             instance.save(update_fields=["updated_by", "updated_at"])
             if diff:
-                record_change(instance, "update", diff=diff, operator=request.user)
+                change = record_change(instance, "update", diff=diff, operator=request.user)
+                dispatch_hook_event(instance.model, "update", [{
+                    "instance_id": instance.pk,
+                    "data": read_instance_values(instance),
+                    "changes": change.changes,
+                    "display_name": instance.display_name,
+                }], operator=request.user, source="manual")
         readable = perms_svc.readable_field_ids(request.user, instance.model)
         return ok(self._serialize_many(instance.model, [instance], readable)[0])
 
@@ -613,10 +645,18 @@ class InstanceViewSet(InstanceListMixin, viewsets.ViewSet):
         if not perms_svc.get_model_permission(request.user, instance.model)["can_delete"]:
             return fail(f"无模型 {instance.model.name} 的删除权限", 403)
         snapshot = read_instance_values(instance)
+        label = instance.display_name
+        instance_id = instance.pk
         with transaction.atomic():
             record_change(instance, "delete", snapshot=snapshot,
                           operator=request.user)
             instance.delete()
+            dispatch_hook_event(instance.model, "delete", [{
+                "instance_id": instance_id,
+                "data": snapshot,
+                "changes": [],
+                "display_name": label,
+            }], operator=request.user, source="manual")
         return ok(None)
 
     # ---- 变更历史与回退 ----
@@ -719,8 +759,14 @@ class InstanceViewSet(InstanceListMixin, viewsets.ViewSet):
             instance.updated_by = request.user
             instance.save(update_fields=["updated_by", "updated_at"])
             if diff:
-                record_change(instance, "rollback", diff=diff,
-                              operator=request.user)
+                change = record_change(instance, "rollback", diff=diff,
+                                       operator=request.user)
+                dispatch_hook_event(model, "update", [{
+                    "instance_id": instance.pk,
+                    "data": read_instance_values(instance),
+                    "changes": change.changes,
+                    "display_name": instance.display_name,
+                }], operator=request.user, source="manual")
         readable = perms_svc.readable_field_ids(request.user, model)
         return ok(self._serialize_many(model, [instance], readable)[0])
 
@@ -943,3 +989,116 @@ class FieldPermissionViewSet(viewsets.ModelViewSet):
             )
         qs = self.get_queryset().filter(role_id=role_id, field__model_id=model_id)
         return ok(self.get_serializer(qs, many=True).data)
+
+
+class ModelHookViewSet(viewsets.ModelViewSet):
+    """模型触发器配置（管理员）。"""
+
+    serializer_class = ModelHookSerializer
+    pagination_class = None
+    permission_classes = [IsAdminUser]
+
+    def get_queryset(self):
+        qs = ModelHook.objects.select_related("model", "template", "template__project").all()
+        model_key = self.request.query_params.get("model")
+        if model_key:
+            if str(model_key).isdigit():
+                qs = qs.filter(model_id=model_key)
+            else:
+                qs = qs.filter(model__code=model_key)
+        action_type = self.request.query_params.get("action_type")
+        if action_type:
+            qs = qs.filter(action_type=action_type)
+        return qs
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    @action(detail=True, methods=["post"])
+    def test(self, request, pk=None):
+        hook = self.get_object()
+        event = request.data.get("event") or (hook.events[0] if hook.events else "create")
+        if event not in ("create", "update", "delete"):
+            return fail(f"不支持的测试事件: {event}")
+        qs = (
+            AssetInstance.objects.filter(model=hook.model)
+            .select_related("model").prefetch_related("values__field")
+        )
+        instance_id = request.data.get("instance_id")
+        if instance_id not in (None, ""):
+            try:
+                instance = qs.get(pk=int(instance_id))
+            except (AssetInstance.DoesNotExist, ValueError, TypeError):
+                return fail("指定实例不存在或不属于该模型", 404)
+        else:
+            instance = qs.order_by("-id").first()
+            if instance is None:
+                return fail(f"模型 {hook.model.name} 下暂无实例，请先创建一条实例后再测试")
+        with transaction.atomic():
+            exec_row = trigger_test(hook, instance=instance, event=event, operator=request.user)
+        return ok(HookExecutionSerializer(exec_row).data, "测试已触发", status_code=202)
+
+
+class HookExecutionViewSet(viewsets.ReadOnlyModelViewSet):
+    """触发器执行记录：实例维度按订阅权限查看，模型维度仅管理员；支持终态重试。"""
+
+    serializer_class = HookExecutionSerializer
+    pagination_class = None
+
+    def get_queryset(self):
+        return HookExecution.objects.select_related("model", "operator", "task_run").all()
+
+    def list(self, request, *args, **kwargs):
+        instance_id = request.query_params.get("instance_id")
+        qs = self.get_queryset()
+        if instance_id:
+            try:
+                instance = AssetInstance.objects.select_related("model").get(pk=int(instance_id))
+            except (AssetInstance.DoesNotExist, ValueError, TypeError):
+                return fail("实例不存在", 404)
+            if not perms_svc.has_subscription(request.user, instance.model):
+                return fail(f"未订阅模型 {instance.model.name}，无法查看触发记录", 403)
+            qs = qs.filter(model_id=instance.model_id, instance_id=instance.pk)
+        else:
+            if not request.user.is_staff:
+                return fail("仅管理员可查看模型级触发记录", 403)
+            hook_id = request.query_params.get("hook")
+            if hook_id:
+                qs = qs.filter(hook_id=hook_id)
+            model_key = request.query_params.get("model")
+            if model_key:
+                if str(model_key).isdigit():
+                    qs = qs.filter(model_id=model_key)
+                else:
+                    qs = qs.filter(model__code=model_key)
+
+        status_param = request.query_params.get("status")
+        if status_param:
+            qs = qs.filter(status=status_param)
+        event = request.query_params.get("event")
+        if event in ("create", "update", "delete"):
+            qs = qs.filter(event=event)
+
+        try:
+            page = max(int(request.query_params.get("page", 1)), 1)
+            page_size = min(max(int(request.query_params.get("page_size", 20)), 1), 100)
+        except ValueError:
+            page, page_size = 1, 20
+        total = qs.count()
+        items = list(qs[(page - 1) * page_size: page * page_size])
+        sync_executions_status(items)
+        return ok({"total": total, "list": self.get_serializer(items, many=True).data})
+
+    @action(detail=True, methods=["post"])
+    def retry(self, request, pk=None):
+        log = self.get_object()
+        can_change = perms_svc.get_model_permission(request.user, log.model)["can_change"]
+        if not (request.user.is_staff or can_change):
+            return fail("无该模型的编辑权限，不能重试触发器", 403)
+        sync_executions_status([log])
+        if log.status not in TERMINAL_STATUSES:
+            return fail("执行尚未结束，请等待完成后再重试")
+        if not log.request_data:
+            return fail("该记录没有可重试的参数快照（参数渲染阶段失败），请修改触发器配置后重新触发或测试")
+        new_log = retry_execution(log, operator=request.user)
+        return ok(HookExecutionSerializer(new_log).data, "已按原参数重新入队", status_code=202)
