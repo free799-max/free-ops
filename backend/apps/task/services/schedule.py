@@ -8,6 +8,7 @@ from django.utils import timezone
 from apps.task.models import TaskRun, TaskSchedule
 
 from . import internal, queue
+from .flow_engine import start_flow
 from .variables import VariableError
 from .cron import CronError, next_run_time
 from .inventory import validate_target_hosts
@@ -44,7 +45,7 @@ def process_due(now=None, *, limit: int = 50) -> list[int]:
     for schedule_id in due_ids:
         with transaction.atomic():
             schedule = (
-                TaskSchedule.objects.select_for_update(skip_locked=True)
+                TaskSchedule.objects.select_for_update(skip_locked=True, of=("self",))
                 .select_related("template", "template__project")
                 .filter(pk=schedule_id)
                 .first()
@@ -54,8 +55,28 @@ def process_due(now=None, *, limit: int = 50) -> list[int]:
             if schedule.next_run_at > now:
                 continue
 
+            if schedule.flow_id:
+                flow = schedule.flow
+                if not flow.enabled or not flow.published_version_id:
+                    schedule.last_run_at = now
+                    _advance(schedule, now)
+                    continue
+                try:
+                    flow_run = start_flow(
+                        flow, inputs=schedule.input_overrides or {},
+                        user=schedule.created_by, trigger_type="schedule",
+                        overlap_policy=schedule.overlap_policy)
+                    created.append(flow_run.id)
+                except VariableError as exc:
+                    logger.warning("任务流计划 %s 本次跳过/未创建: %s", schedule.id, exc)
+                except Exception:
+                    logger.exception("任务流计划 %s 创建任务流实例失败", schedule.id)
+                schedule.last_run_at = now
+                _advance(schedule, now)
+                continue
+
             template = schedule.template
-            if not template.enabled:
+            if template is None or not template.enabled:
                 _advance(schedule, now)
                 continue
             active = _active_runs(template.id)

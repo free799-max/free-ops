@@ -2,7 +2,8 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from .views import (
-    TaskEnvironmentViewSet, TaskInventoryViewSet, TaskProjectViewSet,
+    TaskEnvironmentViewSet, TaskFlowRunViewSet, TaskFlowVersionViewSet,
+    TaskFlowViewSet, TaskInventoryViewSet, TaskProjectViewSet,
     TaskRepositoryViewSet, TaskRunViewSet, TaskScheduleViewSet,
     TaskTemplateViewSet, WorkPoolViewSet,
 )
@@ -17,6 +18,9 @@ router.register("environments", TaskEnvironmentViewSet,
 router.register("inventories", TaskInventoryViewSet,
                 basename="task-inventory")
 router.register("templates", TaskTemplateViewSet, basename="task-template")
+router.register("flows", TaskFlowViewSet, basename="task-flow")
+router.register("flow-versions", TaskFlowVersionViewSet, basename="task-flow-version")
+router.register("flow-runs", TaskFlowRunViewSet, basename="task-flow-run")
 router.register("runs", TaskRunViewSet, basename="task-run")
 router.register("schedules", TaskScheduleViewSet, basename="task-schedule")
 

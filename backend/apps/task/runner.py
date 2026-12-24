@@ -121,7 +121,7 @@ def execute_run(run_id: int, *, worker_id: str) -> None:
         return
 
     try:
-        lock_key = template.resolved_concurrency_key()
+        lock_key = run.concurrency_key or template.resolved_concurrency_key()
         if not queue.acquire_concurrency_lock(lock_key):
             queue.reschedule(
                 run.id, delay_seconds=30,
@@ -181,8 +181,9 @@ def execute_run(run_id: int, *, worker_id: str) -> None:
         if not workdir.is_dir():
             raise ValueError(f"工作目录不存在: {template.workdir}")
 
+        timeout_seconds = run.timeout_seconds or template.timeout_seconds
         deadline = (run.started_at or timezone.now()) + timedelta(
-            seconds=template.timeout_seconds)
+            seconds=timeout_seconds)
         ctx = ExecutionContext(
             run=run,
             template=template,
@@ -195,6 +196,9 @@ def execute_run(run_id: int, *, worker_id: str) -> None:
             logger=logger,
             deadline=deadline,
         )
+        output_file = Path(workspace) / "outputs.json"
+        ctx.env["TASK_OUTPUT_FILE"] = str(output_file)
+        ctx.extras.setdefault("sensitive_files", []).append(output_file)
         _finish_step(step, "success", exit_code=0)
         step = None
 
@@ -205,6 +209,7 @@ def execute_run(run_id: int, *, worker_id: str) -> None:
             raise TaskCanceled("任务已取消或节点租约已失效")
         engine.preflight(ctx)
 
+        outputs = {}
         if run.mode == "plan":
             step = _start_step(run, "plan")
             logger.system("[STAGE] 计划/预检\n")
@@ -215,6 +220,7 @@ def execute_run(run_id: int, *, worker_id: str) -> None:
             step = _start_step(run, "apply")
             logger.system("[STAGE] 执行\n")
             summary = engine.apply(ctx)
+            outputs = engine.collect_outputs(ctx) or {}
             _finish_step(step, "success", exit_code=0, meta=summary)
             step = None
 
@@ -228,6 +234,7 @@ def execute_run(run_id: int, *, worker_id: str) -> None:
             "mode": run.mode,
             "duration_seconds": elapsed,
             "result": summary or {},
+            "outputs": outputs,
         }
         queue.finish_run(
             run.id, "success", exit_code=0, summary=payload)

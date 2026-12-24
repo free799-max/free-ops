@@ -79,6 +79,10 @@ class ExecutionContext:
     env: dict = field(default_factory=dict)
     extras: dict = field(default_factory=dict)
 
+    @property
+    def timeout_seconds(self) -> int:
+        return self.run.timeout_seconds or self.template.timeout_seconds
+
     def resolve(self, raw, *, source=""):
         return resolve_ref(raw, source=source or f"task:{self.run.id}")
 
@@ -256,3 +260,6 @@ class EngineAdapter:
 
     def artifacts(self, ctx: ExecutionContext) -> list[dict]:
         return []
+
+    def collect_outputs(self, ctx: ExecutionContext) -> dict:
+        return {}

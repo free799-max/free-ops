@@ -1,9 +1,27 @@
 from django.contrib import admin
 
 from .models import (
-    TaskArtifact, TaskEnvironment, TaskInventory, TaskLog, TaskProject,
+    TaskArtifact, TaskEnvironment, TaskFlow, TaskFlowRun, TaskFlowVersion,
+    TaskInventory, TaskLog, TaskProject,
     TaskRepository, TaskRun, TaskSchedule, TaskStep, TaskTemplate,
 )
+
+
+@admin.register(TaskFlow)
+class TaskFlowAdmin(admin.ModelAdmin):
+    list_display = ("name", "code", "project", "enabled", "published_version")
+    list_filter = ("project", "enabled")
+
+
+@admin.register(TaskFlowVersion)
+class TaskFlowVersionAdmin(admin.ModelAdmin):
+    list_display = ("flow", "version", "published_by", "published_at")
+
+
+@admin.register(TaskFlowRun)
+class TaskFlowRunAdmin(admin.ModelAdmin):
+    list_display = ("id", "flow_name", "version", "status", "trigger_type", "created_at")
+    list_filter = ("status", "trigger_type")
 
 
 @admin.register(TaskProject)

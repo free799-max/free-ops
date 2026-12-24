@@ -142,11 +142,12 @@ class TaskTemplate(models.Model):
         TaskEnvironment, null=True, blank=True, on_delete=models.SET_NULL,
         related_name="templates", verbose_name="环境变量集")
     variable_schema = models.JSONField("变量定义", default=list, blank=True)
+    output_schema = models.JSONField("输出定义", default=list, blank=True)
     engine_options = models.JSONField("引擎参数", default=dict, blank=True)
     timeout_seconds = models.PositiveIntegerField("超时（秒）", default=3600)
     concurrency_key = models.CharField(
         "并发键", max_length=255, blank=True, default="",
-        help_text="留空时按模板+环境生成；相同并发键的任务串行执行")
+        help_text="留空时按模板+环境生成；支持 Jinja 变量模板；相同并发键的任务串行执行")
     enabled = models.BooleanField("启用", default=True)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True,
@@ -178,6 +179,216 @@ class TaskTemplate(models.Model):
         return f"task-template:{self.pk}:{env}"
 
 
+class TaskFlow(models.Model):
+    """任务流草稿定义；发布时快照为不可变的 TaskFlowVersion。"""
+
+    OVERLAP_CHOICES = [
+        ("parallel", "允许并行"), ("skip", "跳过"),
+        ("queue", "排队"), ("cancel_previous", "取消上一次"),
+    ]
+
+    project = models.ForeignKey(
+        TaskProject, on_delete=models.CASCADE, related_name="flows",
+        verbose_name="所属项目")
+    code = models.CharField("任务流编码", max_length=64)
+    name = models.CharField("任务流名称", max_length=128)
+    description = models.CharField("描述", max_length=255, blank=True, default="")
+    graph = models.JSONField("草稿编排图", default=dict, blank=True)
+    input_schema = models.JSONField("输入变量定义", default=list, blank=True)
+    output_schema = models.JSONField("输出映射", default=dict, blank=True)
+    enabled = models.BooleanField("启用", default=True)
+    overlap_policy = models.CharField(
+        "实例重叠策略", max_length=16, choices=OVERLAP_CHOICES, default="parallel")
+    overlap_key = models.CharField(
+        "重叠分组键模板", max_length=255, blank=True, default="")
+    max_parallel_nodes = models.PositiveIntegerField(
+        "单实例最大并行节点数", default=10)
+    timeout_seconds = models.PositiveIntegerField(
+        "流程超时（秒，0 为不限）", default=3600)
+    cancel_running_on_failure = models.BooleanField(
+        "失败停止时取消在途节点", default=False)
+    published_version = models.ForeignKey(
+        "TaskFlowVersion", null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="+",
+        verbose_name="当前发布版本")
+    next_version = models.PositiveIntegerField("下一个版本号", default=1)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="task_flows",
+        verbose_name="创建人")
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        ordering = ["project_id", "name"]
+        constraints = [
+            models.UniqueConstraint(fields=["project", "code"], name="uniq_task_flow_project_code"),
+            models.UniqueConstraint(fields=["project", "name"], name="uniq_task_flow_project_name"),
+        ]
+        verbose_name = "任务流"
+
+    def __str__(self):
+        return f"{self.project.name}/{self.name}"
+
+
+class TaskFlowVersion(models.Model):
+    """已发布的不可变任务流快照。"""
+
+    flow = models.ForeignKey(
+        TaskFlow, on_delete=models.CASCADE, related_name="versions",
+        verbose_name="任务流")
+    version = models.PositiveIntegerField("版本号")
+    description = models.CharField("版本说明", max_length=255, blank=True, default="")
+    graph = models.JSONField("编排图快照", default=dict, blank=True)
+    input_schema = models.JSONField("输入变量定义快照", default=list, blank=True)
+    output_schema = models.JSONField("输出映射快照", default=dict, blank=True)
+    graph_hash = models.CharField("图哈希", max_length=64, blank=True, default="")
+    published_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="published_task_flows",
+        verbose_name="发布人")
+    published_at = models.DateTimeField("发布时间", default=timezone.now)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+
+    class Meta:
+        ordering = ["-version", "-id"]
+        constraints = [
+            models.UniqueConstraint(fields=["flow", "version"], name="uniq_task_flow_version"),
+        ]
+        verbose_name = "任务流版本"
+
+    def __str__(self):
+        return f"{self.flow.name} v{self.version}"
+
+
+class TaskFlowRun(models.Model):
+    """一次任务流实例；流程推进只做数据库事务，执行由子 TaskRun 完成。"""
+
+    STATUS_CHOICES = [
+        ("queued", "排队中"), ("running", "运行中"),
+        ("success", "成功"), ("partial_success", "部分成功"),
+        ("failed", "失败"), ("canceled", "已取消"), ("timeout", "超时"),
+    ]
+    TRIGGER_CHOICES = [
+        ("manual", "手动"), ("api", "API"), ("schedule", "定时"),
+    ]
+    TERMINAL_STATUSES = (
+        "success", "partial_success", "failed", "canceled", "timeout")
+
+    flow = models.ForeignKey(
+        TaskFlow, on_delete=models.PROTECT, related_name="runs",
+        verbose_name="任务流")
+    flow_version = models.ForeignKey(
+        TaskFlowVersion, on_delete=models.PROTECT, related_name="runs",
+        verbose_name="任务流版本")
+    flow_name = models.CharField("任务流名称快照", max_length=128)
+    version = models.PositiveIntegerField("版本号快照")
+    status = models.CharField(
+        "状态", max_length=20, choices=STATUS_CHOICES, default="queued")
+    stop_reason = models.CharField("停机原因", max_length=16, blank=True, default="")
+    trigger_type = models.CharField(
+        "触发方式", max_length=16, choices=TRIGGER_CHOICES, default="manual")
+    triggered_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="task_flow_runs",
+        verbose_name="触发人")
+    inputs = models.JSONField("流程输入", default=dict, blank=True)
+    outputs = models.JSONField("流程输出", default=dict, blank=True)
+    overlap_key = models.CharField("重叠分组键", max_length=255, blank=True, default="")
+    overlap_policy = models.CharField(
+        "本次重叠策略", max_length=16,
+        choices=TaskFlow.OVERLAP_CHOICES, default="parallel")
+    timeout_seconds = models.PositiveIntegerField("流程超时快照", default=3600)
+    max_parallel_nodes = models.PositiveIntegerField("最大并行节点快照", default=10)
+    cancel_running_on_failure = models.BooleanField(default=False)
+    idempotency_key = models.CharField("幂等键", max_length=128, blank=True, default="")
+    request_hash = models.CharField("请求哈希", max_length=64, blank=True, default="")
+    available_at = models.DateTimeField("可启动时间", default=timezone.now)
+    deadline_at = models.DateTimeField("截止时间", null=True, blank=True)
+    retry_of = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="retries", verbose_name="重跑来源")
+    error = models.TextField("错误", blank=True, default="")
+    started_at = models.DateTimeField("开始时间", null=True, blank=True)
+    finished_at = models.DateTimeField("结束时间", null=True, blank=True)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        ordering = ["-id"]
+        indexes = [
+            models.Index(fields=["status", "available_at"]),
+            models.Index(fields=["status", "id"]),
+            models.Index(fields=["overlap_key", "status"]),
+            models.Index(fields=["flow", "-id"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["idempotency_key"],
+                condition=models.Q(idempotency_key__gt=""),
+                name="uniq_task_flow_idempotency_key"),
+        ]
+        verbose_name = "任务流执行"
+
+    def __str__(self):
+        return f"TaskFlowRun#{self.pk} {self.flow_name} ({self.status})"
+
+    @property
+    def is_terminal(self):
+        return self.status in self.TERMINAL_STATUSES
+
+
+class TaskFlowNodeRun(models.Model):
+    """一次任务流实例中的图节点状态。"""
+
+    STATUS_CHOICES = [
+        ("pending", "待调度"), ("waiting", "延迟等待"),
+        ("retry_wait", "重试等待"), ("queued", "排队中"), ("running", "执行中"),
+        ("success", "成功"), ("failed", "失败"), ("timeout", "超时"),
+        ("canceled", "已取消"), ("skipped", "已跳过"),
+    ]
+    TERMINAL_STATUSES = (
+        "success", "failed", "timeout", "canceled", "skipped")
+
+    flow_run = models.ForeignKey(
+        TaskFlowRun, on_delete=models.CASCADE, related_name="nodes",
+        verbose_name="任务流执行")
+    node_id = models.CharField("图节点标识", max_length=64)
+    node_name = models.CharField("节点名称", max_length=128)
+    node_type = models.CharField("节点类型", max_length=16)
+    status = models.CharField(
+        "状态", max_length=16, choices=STATUS_CHOICES, default="pending")
+    config = models.JSONField("节点配置快照", default=dict, blank=True)
+    resolved_inputs = models.JSONField("解析后的参数", default=dict, blank=True)
+    resolved_targets = models.JSONField("解析后的目标", default=list, blank=True)
+    outputs = models.JSONField("节点输出", default=dict, blank=True)
+    attempt = models.PositiveIntegerField("已发起尝试次数", default=0)
+    wake_at = models.DateTimeField("下次唤醒时间", null=True, blank=True)
+    reused_from = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="+", verbose_name="复用来源节点")
+    error = models.TextField("错误", blank=True, default="")
+    started_at = models.DateTimeField("开始时间", null=True, blank=True)
+    finished_at = models.DateTimeField("结束时间", null=True, blank=True)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        ordering = ["id"]
+        indexes = [
+            models.Index(fields=["flow_run", "status"]),
+            models.Index(fields=["status", "wake_at"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["flow_run", "node_id"], name="uniq_flow_run_node"),
+        ]
+        verbose_name = "任务流节点实例"
+
+    def __str__(self):
+        return f"{self.flow_run_id}/{self.node_id} ({self.status})"
+
+
 class WorkPool(models.Model):
     name = models.SlugField(primary_key=True, max_length=64)
     title = models.CharField(max_length=80)
@@ -207,11 +418,17 @@ class TaskRun(models.Model):
     TRIGGER_CHOICES = [
         ("manual", "手动"), ("schedule", "定时"),
         ("webhook", "Git Webhook"), ("api", "API"),
-        ("hook", "CMDB 触发器"),
+        ("hook", "CMDB 触发器"), ("flow", "任务流"),
     ]
 
     pool = models.ForeignKey(WorkPool, on_delete=models.PROTECT, default="default", related_name="runs")
     retry_of = models.ForeignKey("self", null=True, on_delete=models.SET_NULL, related_name="retries")
+    flow_node_run = models.ForeignKey(
+        TaskFlowNodeRun, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="task_runs", verbose_name="任务流节点实例")
+    flow_attempt = models.PositiveIntegerField("任务流尝试序号", default=1)
+    concurrency_key = models.CharField("解析后的并发键", max_length=255, blank=True, default="")
+    timeout_seconds = models.PositiveIntegerField("超时覆盖（秒）", null=True, blank=True)
     project = models.ForeignKey(
         TaskProject, null=True, on_delete=models.SET_NULL,
         related_name="runs", verbose_name="项目")
@@ -258,7 +475,13 @@ class TaskRun(models.Model):
         indexes = [
             models.Index(fields=["pool", "status", "available_at"]),
             models.Index(fields=["template", "queued_at"]),
+            models.Index(fields=["flow_node_run", "flow_attempt"]),
         ]
+        constraints = [models.UniqueConstraint(
+            fields=["flow_node_run", "flow_attempt"],
+            condition=models.Q(flow_node_run__isnull=False),
+            name="uniq_task_run_flow_attempt",
+        )]
         verbose_name = "任务执行"
 
     def __str__(self):
@@ -342,11 +565,16 @@ class TaskArtifact(models.Model):
 
 class TaskSchedule(models.Model):
     OVERLAP_CHOICES = [
-        ("skip", "跳过"), ("queue", "排队"), ("cancel_previous", "取消上一次"),
+        ("parallel", "并行"), ("skip", "跳过"),
+        ("queue", "排队"), ("cancel_previous", "取消上一次"),
     ]
 
     template = models.ForeignKey(TaskTemplate, on_delete=models.CASCADE,
+                                 null=True, blank=True,
                                  related_name="schedules", verbose_name="模板")
+    flow = models.ForeignKey(TaskFlow, on_delete=models.CASCADE,
+                             null=True, blank=True,
+                             related_name="schedules", verbose_name="任务流")
     name = models.CharField("计划名称", max_length=128, blank=True, default="")
     cron = models.CharField("Cron", max_length=100,
                             help_text="5 段 cron：分 时 日 月 周")
@@ -369,6 +597,12 @@ class TaskSchedule(models.Model):
 
     class Meta:
         ordering = ["next_run_at", "id"]
+        constraints = [models.CheckConstraint(
+            condition=(
+                models.Q(template__isnull=False, flow__isnull=True)
+                | models.Q(template__isnull=True, flow__isnull=False)
+            ), name="task_schedule_one_target",
+        )]
         verbose_name = "任务计划"
 
     def __str__(self):

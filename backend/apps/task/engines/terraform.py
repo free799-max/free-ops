@@ -7,7 +7,8 @@ from pathlib import Path
 
 from django.conf import settings
 
-from apps.task.services.variables import engine_variables
+from apps.task.services.outputs import extract_declared_outputs
+from apps.task.services.variables import engine_variables, render_text
 from apps.task.services.workspace import data_root, write_private
 
 from .base import (
@@ -30,7 +31,16 @@ class TerraformEngine(EngineAdapter):
     def _state_key(self, ctx: ExecutionContext) -> str:
         options = ctx.template.engine_options or {}
         if options.get("state_key"):
-            return str(options["state_key"])
+            rendered = render_text(
+                str(options["state_key"]), engine_variables(ctx.context)).strip()
+            if (
+                not rendered
+                or len(rendered) > 240
+                or not re.fullmatch(r"[A-Za-z0-9_./-]+", rendered)
+                or ".." in rendered.split("/")
+            ):
+                raise EngineError(f"渲染后的 state_key 非法: {rendered!r}")
+            return rendered
         env = ctx.template.environment.name if ctx.template.environment else "-"
         return (
             f"projects/{ctx.template.project_id}/templates/"
@@ -118,7 +128,7 @@ class TerraformEngine(EngineAdapter):
              f"-backend-config={ctx.extras['tf_backend']}", "-reconfigure",
              "-no-color"],
             cwd=ctx.extras["tf_workdir"],
-            timeout=max(300, ctx.template.timeout_seconds // 2),
+            timeout=max(300, ctx.timeout_seconds // 2),
         )
         runner.run(
             [ctx.extras["terraform_bin"], "validate", "-no-color"],
@@ -133,7 +143,7 @@ class TerraformEngine(EngineAdapter):
              "-out=tfplan", f"-var-file={ctx.extras['tfvars']}",
              "-detailed-exitcode", "-no-color"],
             cwd=ctx.extras["tf_workdir"],
-            timeout=ctx.template.timeout_seconds,
+            timeout=ctx.timeout_seconds,
             allow_exit_codes=(0, 2),
         )
         plan_file = ctx.extras["tf_workdir"] / "tfplan"
@@ -165,9 +175,37 @@ class TerraformEngine(EngineAdapter):
             [ctx.extras["terraform_bin"], "apply", "-input=false",
              "-auto-approve", "-no-color", str(ctx.extras["planfile"])],
             cwd=ctx.extras["tf_workdir"],
-            timeout=ctx.template.timeout_seconds,
+            timeout=ctx.timeout_seconds,
         )
         return self.summarize(ctx)
+
+    def collect_outputs(self, ctx: ExecutionContext) -> dict:
+        runner = CommandRunner(ctx, "outputs")
+        result = runner.capture(
+            [ctx.extras["terraform_bin"], "output", "-json"],
+            cwd=ctx.extras["tf_workdir"],
+            timeout=60, log_output=False, log_command=False,
+        )
+        try:
+            payload = json.loads(result.output or "{}")
+        except json.JSONDecodeError as exc:
+            raise EngineError(f"解析 terraform output JSON 失败: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise EngineError("terraform output -json 返回格式非法")
+        raw = {
+            key: item.get("value")
+            for key, item in payload.items() if isinstance(item, dict)
+        }
+        sensitive = {
+            key for key, item in payload.items()
+            if isinstance(item, dict) and item.get("sensitive")
+        }
+        try:
+            return extract_declared_outputs(
+                ctx.template.output_schema, raw,
+                tf_sensitive=sensitive, secret_values=ctx.secret_values)
+        except ValueError as exc:
+            raise EngineError(str(exc)) from exc
 
     def _summarize_plan(self, data: dict) -> dict:
         counts = {"create": 0, "update": 0, "delete": 0, "replace": 0}

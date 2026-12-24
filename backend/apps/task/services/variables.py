@@ -156,6 +156,57 @@ def build_context(template, inputs=None, *, builtins=None):
     return merged, sensitive, errors
 
 
+def validate_input_values(schema, inputs=None) -> tuple[dict, set]:
+    """按变量 schema 严格校验一组输入（不接受未声明键），供任务流入口使用。"""
+    if inputs in (None, ""):
+        inputs = {}
+    if not isinstance(inputs, dict):
+        raise VariableError("inputs 应为对象")
+    schema = schema or []
+    errors = validate_schema(schema)
+    items = {
+        item["name"]: item for item in schema
+        if isinstance(item, dict) and item.get("name")
+    }
+    extra = sorted(set(inputs) - set(items))
+    if extra:
+        errors.append("存在未声明的输入变量: " + ", ".join(extra))
+    merged = {}
+    sensitive = set()
+    for name, item in items.items():
+        if item.get("default") is not None:
+            merged[name] = item["default"]
+        if item.get("sensitive") or item.get("type") == "secret":
+            sensitive.add(name)
+    merged.update(inputs)
+    for name, value in list(merged.items()):
+        vtype = items.get(name, {}).get("type", "string")
+        try:
+            merged[name] = coerce_value(name, vtype, value)
+        except VariableError as exc:
+            errors.append(str(exc))
+    for name, item in items.items():
+        value = merged.get(name)
+        if item.get("required") and (value is None or value == ""):
+            errors.append(f"缺少必填变量: {name}")
+            continue
+        choices = item.get("choices")
+        if choices and value is not None and value != "" and value not in choices:
+            errors.append(f"变量 {name} 取值不在可选范围内: {value!r}")
+        pattern = item.get("pattern")
+        if pattern and value not in (None, "") and not re.match(str(pattern), str(value)):
+            errors.append(f"变量 {name} 不匹配校验规则: {pattern}")
+    for name in sensitive:
+        value = merged.get(name)
+        if value not in (None, "") and not (
+                isinstance(value, str) and value.startswith("secret://")):
+            errors.append(
+                f"敏感变量 {name} 必须使用 secret:// 引用密钥库，禁止明文落库")
+    if errors:
+        raise VariableError("; ".join(errors))
+    return merged, sensitive
+
+
 def snapshot_context(context, sensitive_names) -> dict:
     """落库用快照：敏感变量掩码，secret:// 引用可以保留用于审计。"""
     snapshot = {}

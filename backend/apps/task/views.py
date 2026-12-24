@@ -1,32 +1,41 @@
+import copy
+
 import django_filters
+from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
 from rest_framework import status, viewsets
 from rest_framework.exceptions import ValidationError
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.permissions import SAFE_METHODS, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 
+from apps.users.models import ApiKey
+
 from .models import (
-    TaskEnvironment, TaskInventory, TaskProject, TaskRepository, TaskRun,
-    TaskSchedule, TaskTemplate, WorkPool,
+    TaskEnvironment, TaskFlow, TaskFlowRun, TaskFlowVersion, TaskInventory,
+    TaskProject, TaskRepository, TaskRun, TaskSchedule, TaskTemplate, WorkPool,
 )
 from .serializers import (
-    TaskEnvironmentSerializer, TaskInventorySerializer, TaskLogSerializer,
-    TaskProjectSerializer, TaskRepositorySerializer,
+    TaskEnvironmentSerializer, TaskFlowRunDetailSerializer, TaskFlowRunSerializer,
+    TaskFlowSerializer, TaskFlowVersionSerializer, TaskInventorySerializer,
+    TaskLogSerializer, TaskProjectSerializer, TaskRepositorySerializer,
     TaskRunCreateSerializer, TaskRunDetailSerializer, TaskRunSerializer,
     TaskScheduleSerializer, TaskTemplateSerializer, WorkPoolSerializer,
 )
-from .services import queue
+from .services import flow_engine, queue
+from .services.flow_graph import (
+    FlowGraphError, ensure_valid_graph, flow_references_for_template,
+    graph_hash, validate_flow_graph,
+)
+from .services.variables import VariableError
 from .services import periodic
 from .services.workers import OFFLINE_AFTER
 from .services.inventory import (
     TargetValidationError, host_options, validate_target_hosts,
 )
 from .services.logs import read_logs
-from .services.variables import VariableError
-
 
 def ok(data, message="success", status_code=200):
     return Response({"code": 0, "message": message, "data": data},
@@ -55,8 +64,8 @@ class TaskProjectViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
         serializer.save(created_by=self.request.user)
 
     def perform_destroy(self, instance):
-        if instance.templates.exists():
-            raise ValidationError("项目下仍有任务模板，请先删除模板后再删除项目")
+        if instance.templates.exists() or instance.flows.exists():
+            raise ValidationError("项目下仍有任务模板或任务流，请先删除或移走后再删除项目")
         instance.delete()
 
 
@@ -101,6 +110,10 @@ class TaskTemplateViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
     def perform_destroy(self, instance):
         if instance.engine == "internal":
             raise ValidationError("内部任务共用此模板，可停用或编辑，不能删除")
+        referenced_by = flow_references_for_template(instance.pk)
+        if referenced_by:
+            names = "、".join(referenced_by[:5])
+            raise ValidationError(f"模板仍被任务流引用（{names}），请先在任务流中移除后再删除")
         instance.delete()
 
     def perform_create(self, serializer):
@@ -239,6 +252,8 @@ class TaskRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=["post"])
     def retry(self, request, pk=None):
         source = self.get_object()
+        if source.flow_node_run_id:
+            return fail("该任务由任务流触发，请在任务流执行记录中续跑或重跑")
         if source.engine in periodic.JOBS:
             if not source.is_terminal:
                 return fail("请等待任务结束")
@@ -284,7 +299,7 @@ class TaskScheduleFilter(django_filters.FilterSet):
 
     class Meta:
         model = TaskSchedule
-        fields = ["template", "enabled"]
+        fields = ["template", "flow", "enabled"]
 
 
 class TaskScheduleViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
@@ -295,8 +310,9 @@ class TaskScheduleViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
     search_fields = ["name", "cron", "template__name"]
 
     def get_queryset(self):
-        qs = super().get_queryset()
-        return qs if self.request.user.is_superuser else qs.exclude(template__engine="internal")
+        qs = super().get_queryset().select_related("flow", "flow__published_version")
+        return qs if self.request.user.is_superuser else qs.filter(
+            Q(flow__isnull=False) | ~Q(template__engine="internal"))
 
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user)
@@ -314,6 +330,17 @@ class TaskScheduleViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def run_now(self, request, pk=None):
         schedule = self.get_object()
+        if schedule.flow_id:
+            try:
+                flow_run = flow_engine.start_flow(
+                    schedule.flow, inputs=schedule.input_overrides or {},
+                    user=request.user, trigger_type="manual",
+                    overlap_policy=schedule.overlap_policy)
+            except (VariableError, ValueError) as exc:
+                return fail(str(exc))
+            return ok(
+                TaskFlowRunDetailSerializer(flow_run).data,
+                "任务流已触发", status.HTTP_202_ACCEPTED)
         try:
             target_hosts = validate_target_hosts(
                 schedule.target_hosts, user=request.user,
@@ -330,3 +357,167 @@ class TaskScheduleViewSet(TaskPermissionMixin, viewsets.ModelViewSet):
             return fail(str(exc))
         return ok(TaskRunSerializer(run).data, "任务已入队",
                   status.HTTP_202_ACCEPTED)
+
+
+class TaskFlowViewSet(viewsets.ModelViewSet):
+    queryset = TaskFlow.objects.select_related(
+        "project", "published_version", "created_by").all()
+    serializer_class = TaskFlowSerializer
+    filterset_fields = ["project", "enabled", "overlap_policy"]
+    search_fields = ["name", "code", "description"]
+    ordering_fields = ["id", "name", "updated_at", "created_at"]
+
+    def get_permissions(self):
+        if self.request.method in SAFE_METHODS or self.action == "validate":
+            return [IsAuthenticated()]
+        return [IsAdminUser()]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    def perform_destroy(self, instance):
+        if instance.runs.exists():
+            raise ValidationError("任务流已有执行记录，不能删除，可将其停用")
+        instance.delete()
+
+    @action(detail=True, methods=["post"])
+    def publish(self, request, pk=None):
+        with transaction.atomic():
+            flow = TaskFlow.objects.select_for_update().select_related("project").get(pk=self.get_object().pk)
+            try:
+                graph = ensure_valid_graph(
+                    flow.graph, flow.input_schema, flow.output_schema,
+                    check_templates=True)
+            except FlowGraphError as exc:
+                return fail("发布校验未通过", 400, {
+                    "errors": exc.errors, "warnings": exc.warnings})
+            version = TaskFlowVersion.objects.create(
+                flow=flow, version=flow.next_version,
+                description=str(request.data.get("description") or "")[:255],
+                graph=graph, input_schema=copy.deepcopy(flow.input_schema or []),
+                output_schema=copy.deepcopy(flow.output_schema or {}),
+                graph_hash=graph_hash(graph), published_by=request.user)
+            flow.next_version += 1
+            flow.published_version = version
+            flow.save(update_fields=["next_version", "published_version", "updated_at"])
+        return ok(TaskFlowVersionSerializer(version).data, "已发布新版本", status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["get"])
+    def versions(self, request, pk=None):
+        flow = self.get_object()
+        rows = flow.versions.all()[:100]
+        return ok(TaskFlowVersionSerializer(rows, many=True).data)
+
+    @action(detail=True, methods=["post"])
+    def restore_version(self, request, pk=None):
+        flow = self.get_object()
+        version_id = request.data.get("version_id")
+        version = flow.versions.filter(pk=version_id).first()
+        if version is None:
+            return fail("任务流版本不存在", 404)
+        flow.graph = copy.deepcopy(version.graph or {})
+        flow.input_schema = copy.deepcopy(version.input_schema or [])
+        flow.output_schema = copy.deepcopy(version.output_schema or {})
+        flow.save(update_fields=["graph", "input_schema", "output_schema", "updated_at"])
+        return ok(TaskFlowSerializer(flow).data, "已复制到草稿")
+
+    @action(detail=True, methods=["post"])
+    def validate(self, request, pk=None):
+        flow = self.get_object()
+        graph = request.data.get("graph", flow.graph)
+        input_schema = request.data.get("input_schema", flow.input_schema)
+        output_schema = request.data.get("output_schema", flow.output_schema)
+        result = validate_flow_graph(
+            graph, input_schema, output_schema,
+            strict=True, check_templates=True)
+        return ok(result)
+
+    @action(detail=True, methods=["post"])
+    def run(self, request, pk=None):
+        flow = self.get_object()
+        inputs = request.data.get("inputs") or {}
+        if not isinstance(inputs, dict):
+            return fail("inputs 应为对象")
+        version = None
+        version_id = request.data.get("version_id")
+        if version_id:
+            version = flow.versions.filter(pk=version_id).first()
+            if version is None:
+                return fail("指定任务流版本不存在", 404)
+        idempotency_key = (
+            request.data.get("idempotency_key")
+            or request.headers.get("Idempotency-Key") or "")
+        trigger_type = "api" if isinstance(request.auth, ApiKey) else "manual"
+        try:
+            flow_run = flow_engine.start_flow(
+                flow, inputs=inputs, user=request.user,
+                trigger_type=trigger_type, version=version,
+                idempotency_key=idempotency_key)
+        except (VariableError, ValueError) as exc:
+            return fail(str(exc))
+        return ok(
+            TaskFlowRunDetailSerializer(flow_run).data,
+            "任务流已启动" if flow_run.status == "running" else "任务流已排队",
+            status.HTTP_202_ACCEPTED)
+
+
+class TaskFlowVersionViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
+    queryset = TaskFlowVersion.objects.select_related("flow").all()
+    serializer_class = TaskFlowVersionSerializer
+    filterset_fields = ["flow"]
+
+
+class TaskFlowRunFilter(django_filters.FilterSet):
+    class Meta:
+        model = TaskFlowRun
+        fields = {
+            "flow": ["exact"], "flow_version": ["exact"], "status": ["exact"],
+            "trigger_type": ["exact"], "triggered_by": ["exact"],
+            "retry_of": ["exact"],
+        }
+
+
+class TaskFlowRunViewSet(TaskPermissionMixin, viewsets.ReadOnlyModelViewSet):
+    queryset = TaskFlowRun.objects.select_related(
+        "flow", "flow_version", "triggered_by").prefetch_related(
+        "nodes__task_runs", "nodes__reused_from__task_runs").all()
+    filterset_class = TaskFlowRunFilter
+    ordering_fields = ["id", "created_at", "started_at", "finished_at"]
+
+    def get_serializer_class(self):
+        if self.action == "retrieve":
+            return TaskFlowRunDetailSerializer
+        return TaskFlowRunSerializer
+
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        flow_run = flow_engine.request_cancel_flow(self.get_object().pk)
+        if flow_run is None:
+            return fail("任务流实例不存在", status.HTTP_404_NOT_FOUND)
+        return ok(TaskFlowRunDetailSerializer(flow_run).data, "已请求取消")
+
+    @action(detail=True, methods=["post"])
+    def resume(self, request, pk=None):
+        source = self.get_object()
+        try:
+            flow_run = flow_engine.resume_flow_run(
+                source, node_id=request.data.get("node_id") or None,
+                user=request.user)
+        except (VariableError, ValueError) as exc:
+            return fail(str(exc))
+        return ok(TaskFlowRunDetailSerializer(flow_run).data, "已创建续跑实例", status.HTTP_202_ACCEPTED)
+
+    @action(detail=True, methods=["post"])
+    def retry(self, request, pk=None):
+        source = self.get_object()
+        inputs = request.data.get("inputs")
+        if inputs is not None and not isinstance(inputs, dict):
+            return fail("inputs 应为对象")
+        try:
+            flow_run = flow_engine.retry_flow_run(
+                source, inputs=inputs,
+                use_latest_version=bool(request.data.get("use_latest_version", False)),
+                user=request.user)
+        except (VariableError, ValueError) as exc:
+            return fail(str(exc))
+        return ok(TaskFlowRunDetailSerializer(flow_run).data, "已重新启动任务流", status.HTTP_202_ACCEPTED)

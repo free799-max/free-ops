@@ -8,7 +8,7 @@ from django.core.management.base import BaseCommand
 from django.db import close_old_connections
 from django.utils import timezone
 
-from apps.task.services import periodic
+from apps.task.services import flow_engine, periodic
 from apps.task.services.schedule import process_due
 
 logger = logging.getLogger(__name__)
@@ -29,7 +29,7 @@ class Command(BaseCommand):
         while not stop.is_set():
             close_old_connections()
             now = timezone.now()
-            for schedule in (process_due, periodic.schedule):
+            for schedule in (process_due, periodic.schedule, flow_engine.process_due):
                 try:
                     created = schedule(now)
                     if created:

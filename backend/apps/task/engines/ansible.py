@@ -7,6 +7,7 @@ from pathlib import Path
 from apps.cicd.provisioning import write_inventory
 from apps.secret.services import resolve_host_credential
 from apps.task.services.inventory import normalize_target_hosts
+from apps.task.services.outputs import MAX_OUTPUT_BYTES, extract_declared_outputs
 from apps.task.services.variables import engine_variables
 from apps.task.services.workspace import write_private
 
@@ -181,7 +182,7 @@ class AnsibleEngine(EngineAdapter):
                 ctx, ctx.extras["inventory"], ctx.extras["playbook"],
                 ctx.extras["extra_vars"],
             ) + ["--check", "--diff"],
-            timeout=ctx.template.timeout_seconds,
+            timeout=ctx.timeout_seconds,
         )
         ctx.extras["ansible_output"] = result.output
         return self.summarize(ctx)
@@ -193,10 +194,38 @@ class AnsibleEngine(EngineAdapter):
                 ctx, ctx.extras["inventory"], ctx.extras["playbook"],
                 ctx.extras["extra_vars"],
             ),
-            timeout=ctx.template.timeout_seconds,
+            timeout=ctx.timeout_seconds,
         )
         ctx.extras["ansible_output"] = result.output
         return self.summarize(ctx)
+
+    def collect_outputs(self, ctx: ExecutionContext) -> dict:
+        raw_path = ctx.env.get("TASK_OUTPUT_FILE")
+        if not raw_path:
+            return {}
+        path = Path(raw_path).resolve()
+        try:
+            path.relative_to(Path(ctx.workspace).resolve())
+        except ValueError as exc:
+            raise EngineError("任务输出文件路径超出工作目录") from exc
+        if not path.is_file():
+            if any(item.get("required") for item in (ctx.template.output_schema or [])):
+                raise EngineError("任务未生成声明了必填输出的 outputs.json 文件")
+            return {}
+        if path.stat().st_size > MAX_OUTPUT_BYTES:
+            raise EngineError("任务输出文件超过 64 KiB 上限")
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if ctx.template.output_schema:
+                raise EngineError(f"解析任务输出文件失败: {exc}") from exc
+            return {}
+        try:
+            return extract_declared_outputs(
+                ctx.template.output_schema, raw,
+                secret_values=ctx.secret_values)
+        except ValueError as exc:
+            raise EngineError(str(exc)) from exc
 
     def summarize(self, ctx: ExecutionContext) -> dict:
         output = ctx.extras.get("ansible_output", "")

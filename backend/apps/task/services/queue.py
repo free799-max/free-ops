@@ -1,5 +1,6 @@
 """数据库任务队列：入队、领取、租约、取消与并发键。"""
 
+import logging
 from datetime import timedelta
 
 from django.db import connection, transaction
@@ -9,25 +10,49 @@ from apps.task.models import TaskLog, TaskRun, TaskTemplate, WorkPool
 
 from . import internal
 from .inventory import normalize_target_hosts
-from .variables import VariableError, build_context, snapshot_context
+from .variables import VariableError, build_context, render_text, snapshot_context
 
+logger = logging.getLogger(__name__)
 ACTIVE_STATUSES = ("preparing", "running")
+
+
+def _notify_flow_node_changed(run_id):
+    flow_run_id = TaskRun.objects.filter(pk=run_id).values_list(
+        "flow_node_run__flow_run_id", flat=True).first()
+    if not flow_run_id:
+        return
+
+    def callback():
+        try:
+            from .flow_engine import safe_advance_flow
+            safe_advance_flow(flow_run_id)
+        except Exception:
+            logger.exception("推进任务流失败 flow_run_id=%s", flow_run_id)
+
+    transaction.on_commit(callback)
 
 
 @transaction.atomic
 def create_run(template, *, inputs=None, target_hosts=None, mode="apply",
                user=None, trigger_type="manual", ref=None, debug=False, retry_of=None,
-               rows=None, cron="", allow_empty_targets=False):
+               rows=None, cron="", allow_empty_targets=False,
+               flow_node_run=None, flow_attempt=1, concurrency_key=None,
+               timeout_seconds=None):
     if not template.enabled:
         raise VariableError("任务模板已停用")
     if mode not in dict(TaskRun.MODE_CHOICES):
         raise VariableError(f"执行模式非法: {mode}")
+    if flow_node_run is not None and int(flow_attempt) < 1:
+        raise VariableError("任务流尝试序号必须大于 0")
+    if timeout_seconds is not None and int(timeout_seconds) <= 0:
+        raise VariableError("超时覆盖必须大于 0")
 
     target_hosts = normalize_target_hosts(
         target_hosts,
         required=template.engine == "ansible" and not allow_empty_targets)
     inputs = inputs or {}
     pool_id, attach = "default", None
+    resolved_concurrency_key = ""
     if template.engine == "internal":
         if not user or not user.is_active or not user.is_superuser:
             raise VariableError("内部任务仅允许有效的超级管理员执行")
@@ -47,9 +72,20 @@ def create_run(template, *, inputs=None, target_hosts=None, mode="apply",
             "TASK_ENGINE": template.engine,
             "TASK_MODE": mode,
         }
+        if flow_node_run is not None:
+            builtins["TASK_FLOW_RUN_ID"] = flow_node_run.flow_run_id
+            builtins["TASK_FLOW_NODE"] = flow_node_run.node_id
         context, sensitive, errors = build_context(template, inputs, builtins=builtins)
         if errors:
             raise VariableError("; ".join(errors))
+        if concurrency_key is not None:
+            resolved_concurrency_key = str(concurrency_key).strip()
+        elif template.concurrency_key:
+            resolved_concurrency_key = render_text(template.concurrency_key, context).strip()
+        else:
+            resolved_concurrency_key = template.resolved_concurrency_key()
+        if len(resolved_concurrency_key) > 255:
+            raise VariableError("并发键不能超过 255 个字符")
         snapshot = snapshot_context(context, sensitive)
 
     run = TaskRun.objects.create(
@@ -59,6 +95,10 @@ def create_run(template, *, inputs=None, target_hosts=None, mode="apply",
         template=template,
         template_name=template.name,
         engine=template.engine,
+        flow_node_run=flow_node_run,
+        flow_attempt=int(flow_attempt) if flow_node_run is not None else 1,
+        concurrency_key=resolved_concurrency_key,
+        timeout_seconds=int(timeout_seconds) if timeout_seconds and template.engine != "internal" else None,
         mode=mode,
         trigger_type=trigger_type,
         triggered_by=user if getattr(user, "is_authenticated", False) else None,
@@ -141,7 +181,7 @@ def mark_running(run_id: int, worker_id: str) -> bool:
 
 def finish_run(run_id: int, status: str, *, exit_code=None, summary=None,
                error=""):
-    TaskRun.objects.filter(pk=run_id, status__in=ACTIVE_STATUSES).update(
+    updated = TaskRun.objects.filter(pk=run_id, status__in=ACTIVE_STATUSES).update(
         status=status,
         exit_code=exit_code,
         summary=summary or {},
@@ -150,6 +190,9 @@ def finish_run(run_id: int, status: str, *, exit_code=None, summary=None,
         lease_expires_at=None,
         heartbeat_at=timezone.now(),
     )
+    if updated:
+        _notify_flow_node_changed(run_id)
+    return bool(updated)
 
 
 @transaction.atomic
@@ -168,6 +211,7 @@ def request_cancel(run_id: int, reason="已取消采集") -> TaskRun | None:
         run.finished_at = now
         run.lease_expires_at = None
         run.save(update_fields=["status", "cancel_requested", "finished_at", "lease_expires_at"])
+        _notify_flow_node_changed(run.pk)
         return run
     TaskRun.objects.filter(pk=run_id).update(cancel_requested=True)
     run.cancel_requested = True
