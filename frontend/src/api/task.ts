@@ -21,7 +21,8 @@ export type TaskTriggerType =
   | "schedule"
   | "webhook"
   | "api"
-  | "hook";
+  | "hook"
+  | "flow";
 export type TaskRefPolicy = "branch" | "tag" | "commit";
 export type TaskInventoryType = "static" | "dynamic" | "cmdb";
 
@@ -73,7 +74,8 @@ export const TRIGGER_LABELS: Record<TaskTriggerType, string> = {
   schedule: "定时",
   webhook: "Git Webhook",
   api: "API",
-  hook: "CMDB 触发器"
+  hook: "CMDB 触发器",
+  flow: "任务流"
 };
 
 export const REF_POLICY_LABELS: Record<TaskRefPolicy, string> = {
@@ -188,6 +190,16 @@ export const assetSyncInputs = (sourceId: number) => ({
   source_id: sourceId
 });
 
+export interface TaskOutputDef {
+  name: string;
+  label?: string;
+  type?: "any" | "string" | "text" | "number" | "bool" | "object" | "list";
+  source?: string;
+  required?: boolean;
+  sensitive?: boolean;
+  description?: string;
+}
+
 export interface TaskTemplate {
   id: number;
   project: number;
@@ -204,6 +216,7 @@ export interface TaskTemplate {
   environment: number | null;
   environment_name: string;
   variable_schema: TaskVariableDef[];
+  output_schema?: TaskOutputDef[];
   engine_options: TaskEngineOptions;
   timeout_seconds: number;
   concurrency_key: string;
@@ -272,6 +285,10 @@ export interface WorkPool {
 export interface TaskRun {
   pool: string;
   retry_of: number | null;
+  flow_node_run?: number | null;
+  flow_attempt?: number;
+  concurrency_key?: string;
+  timeout_seconds?: number | null;
   sync_run_id: number | null;
   id: number;
   project: number | null;
@@ -337,15 +354,17 @@ export interface TaskRunPrefill {
 
 export interface TaskSchedule {
   id: number;
-  template: number;
+  template: number | null;
   template_name: string;
+  flow: number | null;
+  flow_name: string;
   name: string;
   cron: string;
   timezone: string;
   enabled: boolean;
   input_overrides: Record<string, any>;
   target_hosts: TaskHostTarget[];
-  overlap_policy: "skip" | "queue" | "cancel_previous";
+  overlap_policy: "parallel" | "skip" | "queue" | "cancel_previous";
   next_run_at: string | null;
   last_run_at: string | null;
   created_by: number | null;
@@ -446,4 +465,275 @@ export const configurePool = (
 export const taskSchedules = crud<TaskSchedule>("schedules");
 
 export const runTaskScheduleNow = (id: number) =>
-  http.post<R<TaskRun>, any>(`${base}/schedules/${id}/run_now/`);
+  http.post<R<TaskRun | TaskFlowRunDetail>, any>(
+    `${base}/schedules/${id}/run_now/`
+  );
+
+// ---------------- 任务流 ----------------
+
+export type TaskFlowOverlapPolicy =
+  | "parallel"
+  | "skip"
+  | "queue"
+  | "cancel_previous";
+
+export type TaskFlowStatus =
+  | "queued"
+  | "running"
+  | "success"
+  | "partial_success"
+  | "failed"
+  | "canceled"
+  | "timeout";
+
+export type TaskFlowNodeStatus =
+  | "pending"
+  | "waiting"
+  | "retry_wait"
+  | "queued"
+  | "running"
+  | "success"
+  | "failed"
+  | "timeout"
+  | "canceled"
+  | "skipped";
+
+export const FLOW_STATUS_LABELS: Record<TaskFlowStatus, string> = {
+  queued: "排队中",
+  running: "运行中",
+  success: "成功",
+  partial_success: "部分成功",
+  failed: "失败",
+  canceled: "已取消",
+  timeout: "超时"
+};
+
+export const FLOW_STATUS_TAG_TYPE: Record<
+  TaskFlowStatus,
+  "default" | "info" | "success" | "warning" | "error"
+> = {
+  queued: "warning",
+  running: "info",
+  success: "success",
+  partial_success: "warning",
+  failed: "error",
+  canceled: "default",
+  timeout: "error"
+};
+
+export const FLOW_NODE_STATUS_LABELS: Record<TaskFlowNodeStatus, string> = {
+  pending: "待调度",
+  waiting: "延迟等待",
+  retry_wait: "重试等待",
+  queued: "排队中",
+  running: "执行中",
+  success: "成功",
+  failed: "失败",
+  timeout: "超时",
+  canceled: "已取消",
+  skipped: "已跳过"
+};
+
+export const OVERLAP_POLICY_LABELS: Record<TaskFlowOverlapPolicy, string> = {
+  parallel: "允许并行",
+  skip: "跳过",
+  queue: "排队",
+  cancel_previous: "取消上一次"
+};
+
+export type FlowNodeType = "start" | "task" | "condition" | "delay" | "end";
+
+export interface FlowGraphNode {
+  id: string;
+  type: FlowNodeType;
+  position: { x: number; y: number };
+  data: Record<string, any> & { label?: string };
+}
+
+export interface FlowGraphEdge {
+  id: string;
+  type?: string;
+  source: string;
+  target: string;
+  sourceHandle?: string;
+  targetHandle?: string;
+  data?: Record<string, any>;
+}
+
+export interface FlowGraph {
+  nodes: FlowGraphNode[];
+  edges: FlowGraphEdge[];
+}
+
+export interface FlowValidationIssue {
+  code: string;
+  message: string;
+  node_id?: string;
+  edge_id?: string;
+}
+
+export interface TaskFlow {
+  id: number;
+  project: number;
+  project_name: string;
+  code: string;
+  name: string;
+  description: string;
+  graph: FlowGraph;
+  input_schema: TaskVariableDef[];
+  output_schema: Record<string, any>;
+  enabled: boolean;
+  overlap_policy: TaskFlowOverlapPolicy;
+  overlap_key: string;
+  max_parallel_nodes: number;
+  timeout_seconds: number;
+  cancel_running_on_failure: boolean;
+  published_version: number | null;
+  published_version_number: number | null;
+  next_version: number;
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskFlowVersion {
+  id: number;
+  flow: number;
+  flow_name: string;
+  version: number;
+  description: string;
+  graph: FlowGraph;
+  input_schema: TaskVariableDef[];
+  output_schema: Record<string, any>;
+  graph_hash: string;
+  published_by: number | null;
+  published_at: string;
+  created_at: string;
+}
+
+export interface TaskFlowRun {
+  id: number;
+  flow: number;
+  flow_name: string;
+  flow_version: number;
+  version: number;
+  status: TaskFlowStatus;
+  stop_reason: string;
+  trigger_type: string;
+  triggered_by: number | null;
+  overlap_key: string;
+  overlap_policy: TaskFlowOverlapPolicy;
+  retry_of: number | null;
+  error: string;
+  node_summary: {
+    total: number;
+    finished: number;
+    success: number;
+    failed: number;
+    skipped: number;
+    running: number;
+  };
+  current_nodes: string[];
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface TaskFlowNodeRun {
+  id: number;
+  node_id: string;
+  node_name: string;
+  node_type: FlowNodeType;
+  status: TaskFlowNodeStatus;
+  config: Record<string, any>;
+  resolved_inputs: Record<string, any>;
+  resolved_targets: TaskHostTarget[];
+  outputs: Record<string, any>;
+  attempt: number;
+  wake_at: string | null;
+  reused_from: number | null;
+  error: string;
+  started_at: string | null;
+  finished_at: string | null;
+  task_run: (TaskRun & { outputs?: Record<string, any> | null }) | null;
+  attempts: Array<{
+    id: number;
+    flow_attempt: number;
+    status: string;
+    error: string;
+    commit_sha: string;
+    started_at: string | null;
+    finished_at: string | null;
+  }>;
+}
+
+export interface TaskFlowRunDetail extends TaskFlowRun {
+  inputs: Record<string, any>;
+  outputs: Record<string, any>;
+  timeout_seconds: number;
+  max_parallel_nodes: number;
+  deadline_at: string | null;
+  graph: FlowGraph;
+  nodes: TaskFlowNodeRun[];
+}
+
+export interface FlowValidateResult {
+  valid: boolean;
+  graph: FlowGraph;
+  errors: FlowValidationIssue[];
+  warnings: FlowValidationIssue[];
+}
+
+export const taskFlows = crud<TaskFlow>("flows");
+export const taskFlowVersions = crud<TaskFlowVersion>("flow-versions");
+export const taskFlowRuns = crud<TaskFlowRun>("flow-runs");
+
+export const getTaskFlowVersions = (id: number) =>
+  http.get<R<TaskFlowVersion[]>, any>(`${base}/flows/${id}/versions/`);
+
+export const publishTaskFlow = (id: number, description = "") =>
+  http.post<R<TaskFlowVersion>, any>(`${base}/flows/${id}/publish/`, {
+    data: { description }
+  });
+
+export const restoreTaskFlowVersion = (id: number, versionId: number) =>
+  http.post<R<TaskFlow>, any>(`${base}/flows/${id}/restore_version/`, {
+    data: { version_id: versionId }
+  });
+
+export const validateTaskFlow = (
+  id: number,
+  data?: Pick<TaskFlow, "graph" | "input_schema" | "output_schema">
+) =>
+  http.post<R<FlowValidateResult>, any>(
+    `${base}/flows/${id}/validate/`,
+    data ? { data } : { data: {} }
+  );
+
+export const runTaskFlow = (
+  id: number,
+  data: {
+    inputs?: Record<string, any>;
+    version_id?: number;
+    idempotency_key?: string;
+  }
+) => http.post<R<TaskFlowRunDetail>, any>(`${base}/flows/${id}/run/`, { data });
+
+export const getTaskFlowRunDetail = (id: number) =>
+  http.get<R<TaskFlowRunDetail>, any>(`${base}/flow-runs/${id}/`);
+
+export const cancelTaskFlowRun = (id: number) =>
+  http.post<R<TaskFlowRunDetail>, any>(`${base}/flow-runs/${id}/cancel/`);
+
+export const resumeTaskFlowRun = (id: number, nodeId?: string) =>
+  http.post<R<TaskFlowRunDetail>, any>(`${base}/flow-runs/${id}/resume/`, {
+    data: { node_id: nodeId || undefined }
+  });
+
+export const retryTaskFlowRun = (
+  id: number,
+  data: { inputs?: Record<string, any>; use_latest_version?: boolean }
+) =>
+  http.post<R<TaskFlowRunDetail>, any>(`${base}/flow-runs/${id}/retry/`, {
+    data
+  });

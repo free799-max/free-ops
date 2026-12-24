@@ -143,7 +143,6 @@ async function remove(row: TaskTemplate) {
 }
 
 const PlayIcon = useRenderIcon("ri:play-circle-line");
-const ScheduleIcon = useRenderIcon("ri:time-line");
 const HistoryIcon = useRenderIcon("ri:file-list-3-line");
 const EditIcon = useRenderIcon("ri:edit-2-line");
 const DeleteIcon = useRenderIcon("ri:delete-bin-6-line");
@@ -252,7 +251,7 @@ const columns = computed<DataTableColumns<TaskTemplate>>(() => [
   {
     title: "操作",
     key: "actions",
-    width: 164,
+    width: 130,
     className: "ops-col",
     align: "center",
     fixed: "right",
@@ -279,16 +278,6 @@ const columns = computed<DataTableColumns<TaskTemplate>>(() => [
           tip: "执行记录",
           type: "primary",
           onClick: () => openRuns(row)
-        }),
-        iconButton({
-          icon: ScheduleIcon,
-          tip: "定时任务",
-          type: "primary",
-          onClick: () =>
-            router.push({
-              path: "/task/schedules",
-              query: { template: row.id }
-            })
         }),
         iconButton({
           icon: EditIcon,

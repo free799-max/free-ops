@@ -22,13 +22,16 @@ import { useUserStoreHook } from "@/store/modules/user";
 import JsonEditor from "@/components/JsonEditor/index.vue";
 import {
   runTaskScheduleNow,
+  taskFlows,
   taskSchedules,
   taskTemplates,
+  OVERLAP_POLICY_LABELS,
   assetSyncInputs,
   type InternalAction,
   type TaskEngine,
   type TaskHostTarget,
-  type TaskSchedule
+  type TaskSchedule,
+  type TaskFlow
 } from "@/api/task";
 import { formatTime } from "../helpers";
 import InternalTaskInputs from "../components/InternalTaskInputs.vue";
@@ -39,11 +42,9 @@ defineOptions({ name: "TaskSchedules" });
 
 const isAdmin = computed(() => useUserStoreHook().roles.includes("admin"));
 
-const OVERLAP_OPTIONS = [
-  { label: "跳过", value: "skip" },
-  { label: "排队", value: "queue" },
-  { label: "取消上一次", value: "cancel_previous" }
-];
+const OVERLAP_OPTIONS = (
+  Object.keys(OVERLAP_POLICY_LABELS) as Array<keyof typeof OVERLAP_POLICY_LABELS>
+).map(value => ({ label: OVERLAP_POLICY_LABELS[value], value }));
 
 const TIMEZONE_OPTIONS = [
   { label: "Asia/Shanghai", value: "Asia/Shanghai" },
@@ -87,8 +88,18 @@ const dialog = ref(false);
 const editing = ref<TaskSchedule | null>(null);
 const saving = ref(false);
 const formRef = ref<FormInst | null>(null);
+const flows = ref<TaskFlow[]>([]);
+const flowOptions = computed(() =>
+  flows.value.map(item => ({
+    label: `${item.project_name} / ${item.name}${item.published_version ? "" : "（未发布）"}`,
+    value: item.id
+  }))
+);
+
 const form = reactive({
+  target_kind: "template" as "template" | "flow",
   template: null as number | null,
+  flow: null as number | null,
   name: "",
   cron: "0 2 * * *",
   timezone: "Asia/Shanghai",
@@ -118,10 +129,22 @@ const internalActionLabel = computed(() => {
 
 const rules: FormRules = {
   template: {
-    required: true,
-    type: "number",
-    message: "请选择任务模板",
-    trigger: "change"
+    trigger: "change",
+    validator: (_rule, value: number | null) => {
+      if (form.target_kind === "template" && !value)
+        return new Error("请选择任务模板");
+      if (form.target_kind === "flow" && !form.flow)
+        return new Error("请选择任务流");
+      return true;
+    }
+  },
+  flow: {
+    trigger: "change",
+    validator: (_rule, value: number | null) => {
+      if (form.target_kind === "flow" && !value)
+        return new Error("请选择任务流");
+      return true;
+    }
   },
   cron: {
     trigger: "blur",
@@ -204,32 +227,60 @@ function search() {
   load();
 }
 
+async function loadFlowOptions() {
+  try {
+    const res = await taskFlows.list({ page_size: 500, ordering: "project_id,name" });
+    flows.value = res.data?.list || [];
+  } catch {
+    flows.value = [];
+  }
+}
+
+const selectedFlow = computed(() =>
+  flows.value.find(item => item.id === form.flow) || null
+);
+
+function onTargetKindChange() {
+  form.template = null;
+  form.flow = null;
+  form.target_hosts = [];
+  form.input_overrides = {};
+  form.overlap_policy = form.target_kind === "flow" ? "parallel" : "skip";
+}
+
 function onTemplateChange() {
   form.target_hosts = [];
   form.input_overrides = {};
   if (selectedTemplateEngine.value === "internal") {
-    if (form.overlap_policy === "queue") form.overlap_policy = "skip";
+    if (form.overlap_policy === "queue" || form.overlap_policy === "parallel")
+      form.overlap_policy = "skip";
   }
 }
 
 function openCreate() {
   editing.value = null;
-  form.template = templateFilter.value;
+  const flowQuery = Number(useRoute().query.flow) || null;
+  form.target_kind = flowQuery ? "flow" : "template";
+  form.template = flowQuery ? null : templateFilter.value;
+  form.flow = flowQuery;
   form.name = "";
   form.cron = "0 2 * * *";
   form.timezone = "Asia/Shanghai";
   form.enabled = true;
-  form.overlap_policy = "skip";
-  form.input_overrides = sourceFilter.value
-    ? assetSyncInputs(sourceFilter.value)
-    : {};
+  form.overlap_policy = form.target_kind === "flow" ? "parallel" : "skip";
+  form.input_overrides =
+    form.target_kind === "template" && sourceFilter.value
+      ? assetSyncInputs(sourceFilter.value)
+      : {};
   form.target_hosts = [];
   dialog.value = true;
 }
 
 function openEdit(row: TaskSchedule) {
   editing.value = row;
+  form.target_kind = row.flow ? "flow" : "template";
   form.template = row.template;
+  form.flow = row.flow;
   form.name = row.name || "";
   form.cron = row.cron;
   form.timezone = row.timezone;
@@ -254,7 +305,8 @@ async function save() {
   saving.value = true;
   try {
     const payload: Partial<TaskSchedule> = {
-      template: form.template!,
+      template: form.target_kind === "template" ? form.template : null,
+      flow: form.target_kind === "flow" ? form.flow : null,
       name: form.name.trim(),
       cron: form.cron.trim(),
       timezone: form.timezone,
@@ -262,7 +314,7 @@ async function save() {
       overlap_policy: form.overlap_policy as TaskSchedule["overlap_policy"],
       input_overrides: form.input_overrides || {},
       target_hosts:
-        selectedTemplateEngine.value === "ansible"
+        form.target_kind === "template" && selectedTemplateEngine.value === "ansible"
           ? form.target_hosts.map(item => ({ ...item }))
           : []
     };
@@ -324,13 +376,15 @@ const columns = computed<DataTableColumns<TaskSchedule>>(() => [
     render: row => row.name || "-"
   },
   {
-    title: "任务模板",
+    title: "执行目标",
     key: "template_name",
     render: row =>
-      row.input_overrides?.module === "CMDB" &&
-      row.input_overrides?.action === "sync"
-        ? row.template_name + " · CMDB"
-        : row.template_name,
+      row.flow
+        ? `任务流 · ${row.flow_name}`
+        : row.input_overrides?.module === "CMDB" &&
+            row.input_overrides?.action === "sync"
+          ? row.template_name + " · CMDB"
+          : row.template_name,
     minWidth: 180,
     ellipsis: { tooltip: true }
   },
@@ -455,6 +509,7 @@ const columns = computed<DataTableColumns<TaskSchedule>>(() => [
 
 onMounted(() => {
   loadTemplateOptions();
+  loadFlowOptions();
   load();
 });
 </script>
@@ -570,13 +625,25 @@ onMounted(() => {
             <div class="section-title">
               <span>执行内容</span>
               <small>{{
-                selectedTemplateEngine === "internal"
-                  ? `内部操作：${internalActionLabel}`
-                  : "选择要定时执行的任务模板与参数"
+                form.target_kind === "flow"
+                  ? "定时触发已发布的任务流"
+                  : selectedTemplateEngine === "internal"
+                    ? `内部操作：${internalActionLabel}`
+                    : "选择要定时执行的任务模板与参数"
               }}</small>
             </div>
             <div class="fields-grid">
+              <n-form-item label="目标类型" class="wide">
+                <n-radio-group
+                  :value="form.target_kind"
+                  @update:value="v => { form.target_kind = v as 'template' | 'flow'; onTargetKindChange(); }"
+                >
+                  <n-radio-button value="template">任务模板</n-radio-button>
+                  <n-radio-button value="flow">任务流</n-radio-button>
+                </n-radio-group>
+              </n-form-item>
               <n-form-item
+                v-if="form.target_kind === 'template'"
                 label="任务模板"
                 path="template"
                 required
@@ -591,7 +658,22 @@ onMounted(() => {
                 />
               </n-form-item>
               <n-form-item
-                v-if="selectedTemplateEngine === 'ansible'"
+                v-else
+                label="任务流（仅已发布可保存）"
+                path="flow"
+                required
+                class="wide"
+              >
+                <n-select
+                  v-model:value="form.flow"
+                  filterable
+                  placeholder="选择要定时执行的任务流"
+                  :options="flowOptions"
+                  @update:value="() => { form.input_overrides = {}; }"
+                />
+              </n-form-item>
+              <n-form-item
+                v-if="form.target_kind === 'template' && selectedTemplateEngine === 'ansible'"
                 label="目标主机"
                 path="target_hosts"
                 required
@@ -600,7 +682,7 @@ onMounted(() => {
                 <CmdbHostSelect v-model:value="form.target_hosts" />
               </n-form-item>
               <InternalTaskInputs
-                v-if="selectedTemplateEngine === 'internal'"
+                v-if="form.target_kind === 'template' && selectedTemplateEngine === 'internal'"
                 ref="internalForm"
                 v-model="form.input_overrides"
                 :actions="selectedActions"
@@ -609,6 +691,10 @@ onMounted(() => {
               />
               <n-form-item v-else label="变量覆盖" class="wide">
                 <JsonEditor v-model="form.input_overrides" height="150px" />
+                <div v-if="form.target_kind === 'flow' && selectedFlow?.input_schema?.length" class="flow-input-hint">
+                  流程输入：
+                  {{ selectedFlow.input_schema.map(item => `${item.name}${item.required ? '（必填）' : ''}`).join('、') }}
+                </div>
               </n-form-item>
             </div>
           </section>
@@ -630,9 +716,11 @@ onMounted(() => {
                 <n-select
                   v-model:value="form.overlap_policy"
                   :options="
-                    selectedTemplateEngine === 'internal'
-                      ? OVERLAP_OPTIONS.filter(item => item.value !== 'queue')
-                      : OVERLAP_OPTIONS
+                    form.target_kind === 'flow'
+                      ? OVERLAP_OPTIONS
+                      : selectedTemplateEngine === 'internal'
+                        ? OVERLAP_OPTIONS.filter(item => item.value !== 'queue' && item.value !== 'parallel')
+                        : OVERLAP_OPTIONS.filter(item => item.value !== 'parallel')
                   "
                 />
               </n-form-item>
@@ -763,6 +851,13 @@ onMounted(() => {
   color: var(--text-secondary);
   white-space: nowrap;
   border-left: 1px solid var(--db-border);
+}
+
+.flow-input-hint {
+  width: 100%;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 .modal-body {

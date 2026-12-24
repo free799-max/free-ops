@@ -28,6 +28,7 @@ import {
   type TaskEngine,
   type TaskEngineOptions,
   type TaskEnvironment,
+  type TaskOutputDef,
   type TaskRefPolicy,
   type TaskRepository,
   type TaskTemplate,
@@ -36,6 +37,7 @@ import {
 import { entrypointLabel, entrypointPlaceholder } from "../helpers";
 import { loadTaskProjectOptions, taskProjectOptions } from "../options";
 import VariableSchemaEditor from "./VariableSchemaEditor.vue";
+import OutputSchemaEditor from "./OutputSchemaEditor.vue";
 
 defineOptions({ name: "TaskTemplateDrawer" });
 
@@ -84,7 +86,9 @@ const form = reactive({
   workdir: "",
   environment: null as number | null,
   variable_schema: [] as TaskVariableDef[],
+  output_schema: [] as TaskOutputDef[],
   timeout_seconds: 3600,
+  concurrency_key: "",
   enabled: true
 });
 
@@ -150,7 +154,9 @@ function resetForm(project: number | null) {
   form.workdir = "";
   form.environment = null;
   form.variable_schema = [];
+  form.output_schema = [];
   form.timeout_seconds = 3600;
+  form.concurrency_key = "";
   form.enabled = true;
   Object.assign(options, {
     forks: null,
@@ -174,7 +180,9 @@ function fillForm(template: TaskTemplate) {
   form.workdir = template.workdir || "";
   form.environment = template.environment;
   form.variable_schema = template.variable_schema || [];
+  form.output_schema = template.output_schema || [];
   form.timeout_seconds = template.timeout_seconds || 3600;
+  form.concurrency_key = template.concurrency_key || "";
   form.enabled = template.enabled;
 
   const opts: TaskEngineOptions = template.engine_options || {};
@@ -297,9 +305,10 @@ async function save() {
           workdir: form.workdir.trim(),
           environment: form.environment,
           variable_schema: form.variable_schema,
+          output_schema: form.output_schema,
           engine_options: buildEngineOptions(),
           timeout_seconds: form.timeout_seconds || 3600,
-          concurrency_key: "",
+          concurrency_key: form.concurrency_key.trim(),
           enabled: form.enabled
         };
     if (editing.value) {
@@ -568,6 +577,33 @@ async function save() {
           </header>
 
           <VariableSchemaEditor v-model="form.variable_schema" />
+        </section>
+
+        <section v-if="!isInternal" class="form-card">
+          <header class="form-card__head">
+            <span class="form-card__icon">
+              <n-icon :component="CodeIcon" :size="16" />
+            </span>
+            <div class="form-card__heading">
+              <h3>结构化输出（供任务流下游引用）</h3>
+              <p>
+                Ansible 写入环境变量 TASK_OUTPUT_FILE 指向的 JSON 文件；Terraform 自动读取 output
+              </p>
+            </div>
+          </header>
+          <OutputSchemaEditor v-model="form.output_schema" />
+        </section>
+
+        <section v-if="!isInternal" class="form-card">
+          <n-form-item label="并发键（可选，支持 Jinja 变量模板）">
+            <n-input
+              v-model:value="form.concurrency_key"
+              placeholder="留空按模板+环境串行，如 tfstate:{{ env }}/{{ hostname }}"
+            />
+          </n-form-item>
+          <div class="form-hint">
+            相同并发键的任务串行执行。任务流并行分支若复用同一模板，可在此或流程节点上配置按资源区分的并发键。
+          </div>
         </section>
       </n-form>
 

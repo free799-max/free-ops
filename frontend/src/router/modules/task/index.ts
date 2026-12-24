@@ -36,6 +36,25 @@ export default {
       }
     },
     {
+      path: "/task/flows",
+      name: "TaskFlows",
+      component: () => import("@/views/task/flows/index.vue"),
+      meta: {
+        icon: "ri:flow-chart",
+        title: "任务流",
+        menuGroup: "执行"
+      }
+    },
+    {
+      path: "/task/flows/:id/design",
+      name: "TaskFlowDesign",
+      component: () => import("@/views/task/flows/design/index.vue"),
+      meta: {
+        title: "任务流设计",
+        showLink: false
+      }
+    },
+    {
       path: "/task/schedules",
       name: "TaskSchedules",
       component: () => import("@/views/task/schedules/index.vue"),

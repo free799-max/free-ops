@@ -38,8 +38,9 @@ const props = withDefaults(
     show: boolean;
     runId?: number | null;
     hideSyncLink?: boolean;
+    hideRetry?: boolean;
   }>(),
-  { runId: null, hideSyncLink: false }
+  { runId: null, hideSyncLink: false, hideRetry: false }
 );
 
 const emit = defineEmits<{
@@ -335,7 +336,7 @@ function downloadLog() {
           <div class="run-toolbar-actions">
             <n-button size="small" @click="scrollToLogs">查看日志</n-button>
             <n-button
-              v-if="admin && !active && detail.template"
+              v-if="admin && !active && detail.template && !hideRetry"
               size="small"
               @click="emit('adjust', detail)"
               >调整参数执行</n-button
@@ -347,7 +348,7 @@ function downloadLog() {
               确认取消该任务？
             </n-popconfirm>
             <n-button
-              v-else-if="admin"
+              v-else-if="admin && !hideRetry"
               size="small"
               type="primary"
               @click="retry"
