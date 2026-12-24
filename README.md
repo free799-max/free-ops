@@ -45,6 +45,7 @@
 - **Terraform**：MinIO/S3 远端 state，使用 Terraform 原生锁（`use_lockfile`）
 - **Helm**：面向现有 K8s 集群，kubeconfig 从密钥库解析
 - **触发方式**：手动、API、cron 定时；Git Webhook 预留
+- **[任务流](docs/task-flow-plan.md)**：组合多个任务模板为可视化 DAG，支持串并行汇聚、条件分支、延迟、结构化输出传递、失败策略/自动重试/超时/取消、失败节点续跑、实例重叠策略与幂等防重，以及手动、API、cron 触发
 
 ### ⚙️ 系统管理
 
@@ -183,6 +184,7 @@ cd frontend && pnpm typecheck
 | `/api/cmdb/relations/` | 关系定义 |
 | `/api/cmdb/subscriptions/` | 订阅管理 |
 | `/api/cmdb/model-permissions/` `/field-permissions/`（含 `/bulk/`） | 权限配置 |
+| `/api/task/flows/` `/api/task/flow-versions/` `/api/task/flow-runs/` | 任务流定义与草稿、发布版本快照、执行实例（启动/取消/续跑/重跑） |
 | `/api/cicd/...` | 流水线 / 应用配置 / 发布 / 构建环境 |
 | `GET /api/cicd/deploy-configs/{id}/provision-context/` | 初始化弹窗上下文（默认服务名/配置文件路径、目标主机或资源清单） |
 | `POST /api/cicd/deploy-configs/{id}/provision/` | 执行配置比对 / 配置回写 / 服务初始化（默认全部目标，管理员） |
